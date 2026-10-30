@@ -29,3 +29,14 @@ qualification of the slowest case before moving on to faster cases.
 When changing order during a running batch, let the owned native game finish and
 close cleanly, then reorder subsequent launches. Keep completed evidence; do not
 restart already-passed identical-payload cases solely to change their order.
+
+## Parallel Harness Games
+
+smr-harness (`D:\PROJS\SMR\smr-harness`) runs several games at the same time, one per session (verified with four games at once). Details: `D:\PROJS\SMR\smr-harness\AGENTS.md`, "Parallel games" and "Mods per instance". When this project is tested in a live game:
+
+* Run every `smr` command for this project under its own instance, named after this project folder: `--instance super-big-map` on each command, or `SMR_INSTANCE=super-big-map` in the environment. An instance has its own game, daemon record and DAP port. The default instance (port 8165) belongs to Flood; do not use it for this project.
+* If this project's game is still running under the default instance from before this rule, finish or stop it there (`smr daemon stop` without `--instance`) before starting it under `--instance super-big-map`.
+* Games that `smr daemon list` shows under another instance are other sessions' work, not untracked processes. Never stop, reload, deploy into, or inspect them. When checking for untracked game processes, count only the ones `smr daemon list` does not show.
+* `smr deploy` enables this project's mod only in this instance's game. If the game boots with another project's mod enabled, turn it off for this game only: `smr mods off <id>` or `smr daemon start --mods-off <id>`. `smr mods list` shows what the game runs and the list every game boots with.
+* Shared by every game: the Mods folder, saves and `AppData\Surviving Mars Relaunched\crashes`. Never undeploy, overwrite or delete another project's files there, and never deploy a mod id that another session is deploying.
+* Each extra game costs CPU, GPU and memory; game-time waits run slower while several games run.
