@@ -233,6 +233,8 @@ local src = read("Code/sbm_overview_render.lua"):gsub("\r\n", "\n")
 check(src:find("OverviewRender.StepView(map)\n\t\t\t\tif SkyEnabled() then OverviewRender.StepSky(map) end", 1, true), "view, then sky, each frame")
 check(src:find("if not ((SkyEnabled() or ViewEnabled()) and map and environment == \"Surface\" and is_expanded == true) then", 1, true), "thread gate")
 check(src:find("function OverviewRender.StopSky()\n\tOverviewRender.StopView()", 1, true), "stopping the thread restores FarZ")
+check(src:find("if ViewEnabled() then OverviewRender.InstallScriptedMoveWatch() end", 1, true), "the thread installs the scripted-move watch")
+check(src:find("function OverviewRender.StopView()\n\tRestoreViewFarZ()\n\tOverviewRender.RemoveScriptedMoveWatch()", 1, true), "stopping removes it")
 local config = read("Code/sbm_config.lua")
 check(config:find("config.ZoomViewBounds = true", 1, true) and config:find("C.ZOOM_VIEW_BOUNDS = as_bool(config.ZoomViewBounds)", 1, true), "config key")
 
