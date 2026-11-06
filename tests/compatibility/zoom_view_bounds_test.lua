@@ -96,6 +96,7 @@ check(C.hr.FarZ > 700000 and C.hr.FarZ % 50000 == 0, "far map drawn: FarZ raised
 local wanted = R.ViewStatus().wanted
 check(math.abs(wanted - dist(P(409600, 941396, 120212), C.lookat)) < 1, "the player's distance is remembered")
 check(R.StepView(C.globals.terrain) == nil and C.sets == 1, "an unchanged view sets nothing more")
+check(R.ViewHeldByBounds() == true, "held short of the chosen distance: at the far limit")
 -- Panning towards the edge pulls it in further; panning back gives the distance back.
 pan(C, 409600, 600000)
 R.StepView(C.globals.terrain)
@@ -107,6 +108,7 @@ check(C.sets == 3 and math.abs(dist(C.eye, C.lookat) - wanted) < 2, "panning bac
 C.eye = P(409600, 150000, 40000)
 check(R.StepView(C.globals.terrain) == nil and C.sets == 3, "a zoom-in inside the map is left alone")
 check(math.abs(R.ViewStatus().wanted - dist(C.eye, C.lookat)) < 1, "and becomes the remembered distance")
+check(R.ViewHeldByBounds() == false, "not held: not at the far limit")
 check(C.hr.FarZ == 700000 and not C.stack["SuperBigMapZoomFarZ"], "back within vanilla's range: vanilla FarZ restored")
 -- The overview and camera transitions own the camera.
 C.eye, C.lookat = P(409600, -216156, 1029677), P(409600, 368640, 16780)

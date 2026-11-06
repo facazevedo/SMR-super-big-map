@@ -331,6 +331,12 @@ function OverviewRender.StopView()
 	view_state.wanted, view_state.set_dist = false, false
 end
 
+-- True while the camera is held short of the player's distance by the map edge: zooming out
+-- further is then "at the limit", so repeated zoom-out still enters the overview (ZoomPlus).
+function OverviewRender.ViewHeldByBounds()
+	return view_state.wanted and view_state.set_dist and view_state.wanted - view_state.set_dist > 1 or false
+end
+
 function OverviewRender.ViewStatus()
 	return { wanted = view_state.wanted, set_dist = view_state.set_dist,
 		farz = view_state.farz and view_state.farz.value or false }
