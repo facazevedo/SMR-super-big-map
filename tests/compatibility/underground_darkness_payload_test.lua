@@ -52,7 +52,8 @@ for name in p:lines() do
 	end
 end
 p:close()
-check(count == 47, "expected 47 cache bypass entries, found " .. count)
+-- Plus the 4 entries of the surface sky clamp (surface_sky_clamp_test.lua checks them by name).
+check(count == 47 + 4, "expected 47 + 4 cache bypass entries, found " .. count)
 check(nonzero == 0, "cache bypass entries must be zero bytes")
 check(not read("ShaderCache/12784368302082105887"), "the darkness shader's cache entry must not be bypassed")
 print("underground darkness payload: " .. checks .. " checks passed")

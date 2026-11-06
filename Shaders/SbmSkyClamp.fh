@@ -1,0 +1,56 @@
+#ifndef __SBM_SKY_CLAMP_FH
+#define __SBM_SKY_CLAMP_FH
+// Super Big Map: the physically based sky is computed for the camera's altitude above the
+// atmosphere base (the map's lowest point) times the lightmodel's planet scale. Vanilla's camera
+// zooms out to 600 m and stays below about 525 m over its look-at point, where the sky is the
+// Martian haze. An expanded map's Max Zoom Level lifts the camera kilometres higher, above the
+// simulated atmosphere, and the daytime sky turns black like space (measured 2026-11-06: noon sky
+// luma 98 at 260 m, 18 at 1000 m, 7 at 1200 m; vanilla 92-122 at every reachable height).
+//
+// While the mod shows an expanded surface it sets hr.MeshDebugParam2 to SBM_SKY_FLAG ("SBM2").
+// Then the sky-view lookup table and the sky pixels are computed for a camera no higher than
+// SBM_SKY_MAX_EYE_HEIGHT above the atmosphere base: below that height nothing changes, above it the
+// sky keeps the look it has at that height. Terrain aerial perspective keeps the real camera.
+// With the flag off (vanilla games, the underground, the menus) every stage is vanilla code.
+#define SBM_SKY_FLAG 1396853042
+// World metres (shader world units are metres; hr/Lua game units are centimetres).
+#define SBM_SKY_MAX_EYE_HEIGHT 500.0f
+
+bool SbmSkyClampOn()
+{
+	return MeshDebugParam2 == SBM_SKY_FLAG;
+}
+
+float SbmSkyMaxViewHeight()
+{
+	return PlanetRadius + SBM_SKY_MAX_EYE_HEIGHT * PlanetScaleRcp;
+}
+
+// Planet-space distance of the camera from the planet centre, clamped.
+float SbmSkyViewHeight(float viewHeight)
+{
+	return SbmSkyClampOn() ? min(viewHeight, SbmSkyMaxViewHeight()) : viewHeight;
+}
+
+// Planet-space camera position for sky lookups, clamped along the same vertical.
+float3 SbmSkyEyePos(float3 eyePosPlanet)
+{
+	BRANCH
+	if (!SbmSkyClampOn())
+		return eyePosPlanet;
+	const float viewHeight = length(eyePosPlanet);
+	const float maxHeight = SbmSkyMaxViewHeight();
+	return viewHeight > maxHeight ? eyePosPlanet * (maxHeight / viewHeight) : eyePosPlanet;
+}
+
+// The zenith-to-horizon angle the sky-view table is parameterized by, for a clamped height. The
+// same formula as SkyViewLutParamsToUv (AtmosphereCommon.fh), so building and lookup agree.
+float SbmSkyZenithHorizonAngle(float vanillaAngle, float viewHeight, float clampedHeight)
+{
+	BRANCH
+	if (clampedHeight >= viewHeight)
+		return vanillaAngle;
+	const float Vhorizon = sqrt(max(0.0f, clampedHeight * clampedHeight - PlanetRadius * PlanetRadius));
+	return PI - acos(Vhorizon / clampedHeight);
+}
+#endif

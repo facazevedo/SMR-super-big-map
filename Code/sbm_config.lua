@@ -508,6 +508,11 @@ config.UndergroundCompleteDarkness = true
 -- (LuaRevision / AssetsRevision as the game reports them). Any other build disables the override.
 config.UndergroundCompleteDarknessLuaRevision = 405907
 config.UndergroundCompleteDarknessAssetsRevision = 33225
+-- Expanded surfaces keep the Martian sky at the mod's extra zoom-out: the shipped atmosphere shaders
+-- (Shaders/SbmSkyClamp.fh) draw the sky for a camera no higher than 500 m above the atmosphere base,
+-- the height vanilla's own camera stays within, instead of the black space sky above it. Uses the
+-- same mount and game-build guard as the darkness shaders; off everywhere but an expanded surface.
+config.SurfaceSkyClamp = true
 -- The complete darkness would be pointless if the overview rollover still told how much open cave
 -- a dark sector holds. On expanded undergrounds the rollover's "Buildable area" reads "?" until
 -- this share of the sector's reachable ground has been lit at least once (by vehicles, buildings,
@@ -1148,6 +1153,7 @@ C.UNDERGROUND_REVEAL_ALL_DARKNESS = as_bool(config.UndergroundRevealAllDarkness)
 C.UNDERGROUND_COMPLETE_DARKNESS = as_bool(config.UndergroundCompleteDarkness)
 C.UNDERGROUND_COMPLETE_DARKNESS_LUA_REVISION = config.UndergroundCompleteDarknessLuaRevision
 C.UNDERGROUND_COMPLETE_DARKNESS_ASSETS_REVISION = config.UndergroundCompleteDarknessAssetsRevision
+C.SURFACE_SKY_CLAMP = as_bool(config.SurfaceSkyClamp)
 C.UNDERGROUND_BUILDABLE_AREA_NEEDS_SURVEY = as_bool(config.UndergroundBuildableAreaNeedsSurvey)
 C.UNDERGROUND_SURVEY_FRACTION = config.UndergroundSurveyFraction
 C.UNDERGROUND_REVEAL_ALL_ENRICHMENTS_FOR_TESTING =
