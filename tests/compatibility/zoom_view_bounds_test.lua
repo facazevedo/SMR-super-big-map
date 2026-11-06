@@ -27,7 +27,7 @@ local function load_module(opts)
 		hr = hr, const = { Scale = { m = 100 } },
 		point = P,
 		terrain = { GetMapSize = function() return W, W end },
-		camera = { GetEye = function() return cam.eye end },
+		camera = { GetEye = function() return cam.eye end, IsLocked = function() return cam.locked == true end },
 		cameraRTS = {
 			IsActive = function() return true end,
 			GetPosLookAt = function() return cam.eye, cam.lookat end,
@@ -41,6 +41,7 @@ local function load_module(opts)
 				cam.eye = P(e:x(), e:y(), e:z() + (cam.rederive_dz or 0))
 			end,
 			GetZoom = function() return cam.zoom end,
+			IsMoving = function() return cam.moving == true end,
 		},
 		IsOverviewMode = function() return cam.overview == true end,
 		table = {
@@ -167,7 +168,33 @@ check(R.StepView(C.globals.terrain) == nil and C.sets == sets_now, "a zoom-in in
 check(math.abs(R.ViewStatus().wanted - dist(C.eye, C.lookat)) < 1, "and becomes the remembered distance")
 check(R.ViewHeldByBounds() == false, "not held: not at the far limit")
 check(C.hr.FarZ == 700000 and not C.stack["SuperBigMapZoomFarZ"], "back within vanilla's range: vanilla FarZ restored")
+-- Engine camera moves (pans, the game's ViewObjectRTS "go to") are never cancelled: while the
+-- look-at point moves under IsMoving, or the camera is locked, nothing is set; after, it is.
+do
+	R.StepView(C.globals.terrain)
+	local n = C.sets
+	C.moving = true
+	pan(C, 409600, 700000)
+	player_eye(C, P(409600, 700000 + 500000, 120000)) -- far past the edge, mid-move
+	check(R.StepView(C.globals.terrain) == nil and C.sets == n, "a moving look-at (pan / go-to) is left alone")
+	pan(C, 409600, 710000)
+	check(R.StepView(C.globals.terrain) == nil and C.sets == n, "every frame of it")
+	-- A pure zoom animation (look-at still, IsMoving) is corrected.
+	check(R.StepView(C.globals.terrain) and C.sets == n + 1 and C.eye:y() <= W, "a zoom animation is corrected")
+	C.moving = false
+	C.locked = true
+	player_eye(C, P(409600, 710000 + 500000, 120000))
+	R.StepView(C.globals.terrain)
+	check(C.sets == n + 1, "a locked camera is left alone")
+	C.locked = false
+	R.StepView(C.globals.terrain)
+	check(C.sets == n + 2 and C.eye:y() <= W, "corrected once the move ends")
+	C.lookat = P(409600, 100000, 26442)
+	player_eye(C, P(409600, 150000, 40000))
+	R.StepView(C.globals.terrain) R.StepView(C.globals.terrain)
+end
 -- The overview and camera transitions own the camera.
+sets_now = C.sets
 C.eye, C.lookat = P(409600, -216156, 1029677), P(409600, 368640, 16780)
 C.overview = true
 check(R.StepView(C.globals.terrain) == nil and C.sets == sets_now, "overview: never clamped")

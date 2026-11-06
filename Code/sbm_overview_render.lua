@@ -218,7 +218,7 @@ OverviewRender.VIEW_PLAYER_JUMP = 0.10
 OverviewRender.VIEW_DIST_TOLERANCE = 0.02
 local VIEW_FARZ_KEY = "SuperBigMapZoomFarZ"
 
-local view_state = { wanted = false, set_dist = false, farz = false, zoom = nil, pending = false }
+local view_state = { wanted = false, set_dist = false, farz = false, zoom = nil, pending = false, lookat = false }
 
 local function ViewEnabled()
 	local value = Config.ZOOM_VIEW_BOUNDS
@@ -277,7 +277,7 @@ function OverviewRender.StepView(map)
 	-- The overview and camera transitions own the camera (and the overview its FarZ).
 	if (type(is_overview) == "function" and is_overview()) or Global("CameraTransitionThread")
 		or (type(rts.IsActive) == "function" and not rts.IsActive()) then
-		view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending = false, false, nil, false
+		view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending, view_state.lookat = false, false, nil, false, false
 		return nil
 	end
 	local terrain_api = Global("terrain")
@@ -288,6 +288,19 @@ function OverviewRender.StepView(map)
 	if not (eye and lookat and type(w) == "number" and type(h) == "number") then return nil end
 	local ex, ey, ez = eye:x(), eye:y(), eye:z()
 	local lx, ly, lz = lookat:x(), lookat:y(), lookat:z()
+	-- Engine camera moves (a pan, the game's ViewObjectRTS "go to" from notifications, other
+	-- scripted SetCamera with a duration) move the look-at point while IsMoving, or lock the camera;
+	-- a SetCamera now would cancel them (measured: a 3 km pan stopped after 100 m, a go-to 2.8 km
+	-- short). Leave them alone and correct once they end. A pure zoom animation (look-at still) is
+	-- still corrected every frame, so zooming out at the limit never shows the edge.
+	local last = view_state.lookat
+	view_state.lookat = { lx, ly }
+	local moving = type(rts.IsMoving) == "function" and rts.IsMoving()
+	local locked = type(camera_api.IsLocked) == "function" and camera_api.IsLocked()
+	if locked or (moving and last and (math.abs(lx - last[1]) > 1 or math.abs(ly - last[2]) > 1)) then
+		view_state.pending = false
+		return nil
+	end
 	local dx, dy, dz = ex - lx, ey - ly, ez - lz
 	local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
 	local const_tbl = Global("const")
@@ -357,7 +370,7 @@ end
 
 function OverviewRender.StopView()
 	RestoreViewFarZ()
-	view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending = false, false, nil, false
+	view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending, view_state.lookat = false, false, nil, false, false
 end
 
 -- True while the camera is held short of the player's distance by the map edge: zooming out
