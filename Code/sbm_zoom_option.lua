@@ -143,6 +143,26 @@ function ZoomOption.RefreshLanguage()
 	return false
 end
 
+-- Options objects already alive when the option is added or removed (the game creates OptionsObj
+-- outside the dialog too, e.g. GetObjectDetailsName): each caches its property list
+-- (OptionsObject.props_cache) and loaded its values before the option existed, so the page would
+-- list nothing until the dialog was rebuilt and the slider would read nil (measured live). Drop the
+-- cache and give them this save's value; a class field gives later instances the default, since a
+-- property appended after the class was built has no class default of its own.
+local function SyncLiveOptionObjects(present)
+	local opt = Global("OptionsObject")
+	if type(opt) == "table" then
+		rawset(opt, OPTION_ID, present and DefaultPercent() or nil)
+	end
+	for _, name in ipairs({ "OptionsObj", "OptionsObjOriginal" }) do
+		local obj = Global(name)
+		if type(obj) == "table" and obj ~= opt then
+			rawset(obj, "props_cache", false)
+			rawset(obj, OPTION_ID, present and ZoomOption.GetPercent() or nil)
+		end
+	end
+end
+
 -- Append the slider to the mod's options page (Options -> Mods -> Super Big Map). Idempotent (skips if an
 -- option with this id is already present, e.g. after a mod hot-reload).
 function ZoomOption.AppendOption()
@@ -185,6 +205,7 @@ function ZoomOption.AppendOption()
 			return ZoomOption.BuildHelpText(pct)
 		end,
 	}
+	SyncLiveOptionObjects(true)
 	return true
 end
 
@@ -241,6 +262,7 @@ function ZoomOption.RestoreVanillaBehavior()
 			table.remove(opt.properties, i)
 		end
 	end
+	SyncLiveOptionObjects(false)
 end
 
 -- ---------------------------------------------------------------------------------------

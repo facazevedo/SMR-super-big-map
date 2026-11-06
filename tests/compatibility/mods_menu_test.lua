@@ -157,6 +157,25 @@ check(option.name == "Maksimum Yakınlaştırma Seviyesi", "a language change re
 G.GetLanguage = function() return "English" end
 handlers.TranslationChanged()
 
+-- 5b. Options objects alive before the option existed (the game creates OptionsObj outside the
+-- dialog): their cached property list is dropped and they get this save's value; new instances
+-- inherit the default through a class field (measured live: page empty and slider at nil).
+do
+	sbm.ZoomOption.RestoreVanillaBehavior()
+	check(rawget(G.OptionsObject, "SuperBigMapMaxZoom") == nil, "removing the option removes its class default")
+	local live = { props_cache = { "stale" } }
+	G.OptionsObj = live
+	G.g_SessionOptions = { SuperBigMapMaxZoom = 600 }
+	sbm.ZoomOption.AppendOption()
+	check(live.props_cache == false, "a live options object rebuilds its property list")
+	check(live.SuperBigMapMaxZoom == 600, "and shows this save's value")
+	check(rawget(G.OptionsObject, "SuperBigMapMaxZoom") == 900, "new instances inherit the 900% default")
+	sbm.ZoomOption.RestoreVanillaBehavior()
+	check(live.props_cache == false and live.SuperBigMapMaxZoom == nil, "restore clears it from the live object too")
+	sbm.ZoomOption.AppendOption()
+	G.OptionsObj, G.g_SessionOptions = nil, nil
+end
+
 -- 6. Restore: our row and labels go, the category's own visibility comes back; another mod's
 -- later change to a decorated window is kept.
 subtitle.Text = " / OTHER MOD"
