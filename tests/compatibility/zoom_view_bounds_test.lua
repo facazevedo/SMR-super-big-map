@@ -35,7 +35,7 @@ local function load_module(opts)
 			-- re-derived from it; measured live: same ground position, raised by cam.rederive_dz
 			-- (height above terrain), 0.5-9% farther.
 			SetCamera = function(e, l, t)
-				assert(t == 0); cam.sets = cam.sets + 1
+				if t and t > 0 then cam.timed = (cam.timed or 0) + 1 else cam.sets = cam.sets + 1 end
 				cam.lookat = l
 				cam.zoom = cam.zoom_of(e)
 				cam.eye = P(e:x(), e:y(), e:z() + (cam.rederive_dz or 0))
@@ -44,6 +44,7 @@ local function load_module(opts)
 			IsMoving = function() return cam.moving == true end,
 		},
 		IsOverviewMode = function() return cam.overview == true end,
+		RealTime = function() return cam.now or 0 end,
 		table = {
 			change = function(t, key, values)
 				local e = stack[key]
@@ -168,27 +169,37 @@ check(R.StepView(C.globals.terrain) == nil and C.sets == sets_now, "a zoom-in in
 check(math.abs(R.ViewStatus().wanted - dist(C.eye, C.lookat)) < 1, "and becomes the remembered distance")
 check(R.ViewHeldByBounds() == false, "not held: not at the far limit")
 check(C.hr.FarZ == 700000 and not C.stack["SuperBigMapZoomFarZ"], "back within vanilla's range: vanilla FarZ restored")
--- Engine camera moves (pans, the game's ViewObjectRTS "go to") are never cancelled: while the
--- look-at point moves under IsMoving, or the camera is locked, nothing is set; after, it is.
+-- Scripted camera moves (a timed cameraRTS.SetCamera: the game's ViewObjectRTS "go to", scripted
+-- pans) are never cancelled; nothing is set until they end (plus a short grace), or while the
+-- camera is locked. The player's own pans and zoom animations stay corrected.
 do
 	R.StepView(C.globals.terrain)
+	check(R.InstallScriptedMoveWatch() == true, "the scripted-move watch installs")
+	local rts = C.globals.cameraRTS
+	check(R.InstallScriptedMoveWatch() == true, "installing twice keeps one wrapper")
 	local n = C.sets
-	C.moving = true
-	pan(C, 409600, 700000)
-	player_eye(C, P(409600, 700000 + 500000, 120000)) -- far past the edge, mid-move
-	check(R.StepView(C.globals.terrain) == nil and C.sets == n, "a moving look-at (pan / go-to) is left alone")
-	pan(C, 409600, 710000)
-	check(R.StepView(C.globals.terrain) == nil and C.sets == n, "every frame of it")
-	-- A pure zoom animation (look-at still, IsMoving) is corrected.
-	check(R.StepView(C.globals.terrain) and C.sets == n + 1 and C.eye:y() <= W, "a zoom animation is corrected")
-	C.moving = false
+	C.now = 1000
+	rts.SetCamera(P(409600, 700000 + 500000, 120000), P(409600, 700000, 26442), 2000) -- a scripted 2 s move
+	check(C.timed == 1, "the wrapper passes the timed call through")
+	C.lookat = P(409600, 700000, 26442); player_eye(C, P(409600, 700000 + 500000, 120000)) -- mid-move, far past the edge
+	check(R.StepView(C.globals.terrain) == nil and C.sets == n, "a scripted move is left alone")
+	C.now = 2900
+	check(R.StepView(C.globals.terrain) == nil and C.sets == n, "every frame of it, including its easing grace")
+	C.now = 3200
+	check(R.StepView(C.globals.terrain) and C.sets == n + 1 and C.eye:y() <= W, "corrected once it ends")
+	-- A player pan or zoom animation (no timed SetCamera) is corrected at once.
+	pan(C, 409600, 720000); player_eye(C, P(409600, 720000 + 500000, 120000))
+	check(R.StepView(C.globals.terrain) and C.sets == n + 2, "a player move is corrected at once")
 	C.locked = true
-	player_eye(C, P(409600, 710000 + 500000, 120000))
+	player_eye(C, P(409600, 720000 + 500000, 120000))
 	R.StepView(C.globals.terrain)
-	check(C.sets == n + 1, "a locked camera is left alone")
+	check(C.sets == n + 2, "a locked camera is left alone")
 	C.locked = false
 	R.StepView(C.globals.terrain)
-	check(C.sets == n + 2 and C.eye:y() <= W, "corrected once the move ends")
+	check(C.sets == n + 3 and C.eye:y() <= W, "corrected once unlocked")
+	R.RemoveScriptedMoveWatch()
+	check(rts.SetCamera ~= nil and R.InstallScriptedMoveWatch() == true, "the watch can be removed and installed again")
+	R.RemoveScriptedMoveWatch()
 	C.lookat = P(409600, 100000, 26442)
 	player_eye(C, P(409600, 150000, 40000))
 	R.StepView(C.globals.terrain) R.StepView(C.globals.terrain)

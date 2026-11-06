@@ -214,11 +214,13 @@ OverviewRender.VIEW_EYE_MARGIN = 0
 OverviewRender.VIEW_ZOOM_EPSILON = 1e-4
 -- A distance change above this share, not made by us, is the player's (or other code's) choice.
 OverviewRender.VIEW_PLAYER_JUMP = 0.10
+-- A scripted move counts as running this long past its duration (the last frames of its easing).
+OverviewRender.VIEW_SCRIPTED_GRACE_MS = 100
 -- Eye past the edge / room to give back below this share of the distance is left alone.
 OverviewRender.VIEW_DIST_TOLERANCE = 0.02
 local VIEW_FARZ_KEY = "SuperBigMapZoomFarZ"
 
-local view_state = { wanted = false, set_dist = false, farz = false, zoom = nil, pending = false, lookat = false }
+local view_state = { wanted = false, set_dist = false, farz = false, zoom = nil, pending = false, scripted_until = false }
 
 local function ViewEnabled()
 	local value = Config.ZOOM_VIEW_BOUNDS
@@ -265,6 +267,40 @@ local function RestoreViewFarZ()
 	view_state.farz = false
 end
 
+-- Notes every timed cameraRTS.SetCamera (the engine's scripted camera moves) so the step can stay
+-- out of its way; transparent otherwise. Installed while the expanded-surface thread runs.
+local set_camera_original = false
+local set_camera_wrapper = false
+function OverviewRender.InstallScriptedMoveWatch()
+	local rts = Global("cameraRTS")
+	if type(rts) ~= "table" or type(rts.SetCamera) ~= "function" then return false end
+	if set_camera_wrapper and rts.SetCamera == set_camera_wrapper then return true end
+	set_camera_original = rts.SetCamera
+	local original = set_camera_original
+	set_camera_wrapper = function(pos, lookat, time, ...)
+		if type(time) == "number" and time > 0 then
+			local real_time = Global("RealTime")
+			local now = type(real_time) == "function" and real_time() or nil
+			if now then
+				local ends = now + time + OverviewRender.VIEW_SCRIPTED_GRACE_MS
+				view_state.scripted_until = math.max(view_state.scripted_until or 0, ends)
+			end
+		end
+		return original(pos, lookat, time, ...)
+	end
+	rts.SetCamera = set_camera_wrapper
+	return true
+end
+
+function OverviewRender.RemoveScriptedMoveWatch()
+	local rts = Global("cameraRTS")
+	if type(rts) == "table" and set_camera_wrapper and rts.SetCamera == set_camera_wrapper and set_camera_original then
+		rts.SetCamera = set_camera_original
+	end
+	set_camera_original, set_camera_wrapper = false, false
+	view_state.scripted_until = false
+end
+
 -- One frame of the camera bounds and the far-plane distance. Returns the distance set, or nil.
 function OverviewRender.StepView(map)
 	if not ViewEnabled() then return nil end
@@ -277,7 +313,7 @@ function OverviewRender.StepView(map)
 	-- The overview and camera transitions own the camera (and the overview its FarZ).
 	if (type(is_overview) == "function" and is_overview()) or Global("CameraTransitionThread")
 		or (type(rts.IsActive) == "function" and not rts.IsActive()) then
-		view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending, view_state.lookat = false, false, nil, false, false
+		view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending = false, false, nil, false
 		return nil
 	end
 	local terrain_api = Global("terrain")
@@ -288,16 +324,15 @@ function OverviewRender.StepView(map)
 	if not (eye and lookat and type(w) == "number" and type(h) == "number") then return nil end
 	local ex, ey, ez = eye:x(), eye:y(), eye:z()
 	local lx, ly, lz = lookat:x(), lookat:y(), lookat:z()
-	-- Engine camera moves (a pan, the game's ViewObjectRTS "go to" from notifications, other
-	-- scripted SetCamera with a duration) move the look-at point while IsMoving, or lock the camera;
-	-- a SetCamera now would cancel them (measured: a 3 km pan stopped after 100 m, a go-to 2.8 km
-	-- short). Leave them alone and correct once they end. A pure zoom animation (look-at still) is
-	-- still corrected every frame, so zooming out at the limit never shows the edge.
-	local last = view_state.lookat
-	view_state.lookat = { lx, ly }
-	local moving = type(rts.IsMoving) == "function" and rts.IsMoving()
+	-- Scripted camera moves (the game's ViewObjectRTS "go to" from notifications and selection,
+	-- other SetCamera calls with a duration) are animations a SetCamera now would cancel (measured:
+	-- a 3 km pan stopped after 100 m, a go-to 2.8 km short). Leave them alone while they run, or
+	-- while the camera is locked, and correct once they end. The player's own zoom and pans are not
+	-- scripted moves and stay corrected every frame, so zooming out never shows the edge.
 	local locked = type(camera_api.IsLocked) == "function" and camera_api.IsLocked()
-	if locked or (moving and last and (math.abs(lx - last[1]) > 1 or math.abs(ly - last[2]) > 1)) then
+	local real_time = Global("RealTime")
+	local now = type(real_time) == "function" and real_time() or nil
+	if locked or (now and view_state.scripted_until and now < view_state.scripted_until) then
 		view_state.pending = false
 		return nil
 	end
@@ -370,7 +405,8 @@ end
 
 function OverviewRender.StopView()
 	RestoreViewFarZ()
-	view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending, view_state.lookat = false, false, nil, false, false
+	OverviewRender.RemoveScriptedMoveWatch()
+	view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending = false, false, nil, false
 end
 
 -- True while the camera is held short of the player's distance by the map edge: zooming out
@@ -413,6 +449,7 @@ function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
 	local create_thread, wait_frame = Global("CreateRealTimeThread"), Global("WaitNextFrame")
 	if type(create_thread) ~= "function" or type(wait_frame) ~= "function" then return false end
 	sky_state.map = map
+	if ViewEnabled() then OverviewRender.InstallScriptedMoveWatch() end
 	sky_state.thread = create_thread(function()
 		while sky_state.map == map and Global("CurrentMap") == map do
 			if not Global("ChangingMap") then
