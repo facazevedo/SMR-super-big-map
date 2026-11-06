@@ -12,7 +12,7 @@ local function point(z) return { z = function() return z end } end
 
 local function load_module(opts)
 	opts = opts or {}
-	local world = { eye_z = 30000, sea = 1008, sets = {}, threads = {}, deleted = {} }
+	local world = { eye_z = 30000, sea = 1008, sets = {}, threads = {}, deleted = {}, params = { AtmospherePlanetScale = 12000 } }
 	local lightmodel = { atmosphere_planet_scale = 12000 }
 	local surface = { CurrentLightmodel = { lightmodel } }
 	world.surface, world.lightmodel = surface, lightmodel
@@ -23,11 +23,12 @@ local function load_module(opts)
 		GetSceneParam = function(view, name)
 			assert(view == 1)
 			if name == "AtmosphereSeaLevel" then return world.sea end
-			return world.params and world.params[name]
+			return world.params[name]
 		end,
 		SetSceneParam = function(view, name, value, time)
 			assert(view == 1 and time == 0)
 			world.sets[#world.sets + 1] = { name = name, value = value }
+			world.params[name] = value
 		end,
 		MulDivRound = function(a, b, c) return (a * b + c // 2) // c end,
 		CreateRealTimeThread = function(fn)
@@ -91,6 +92,12 @@ check(#W.sets == 1, "an unchanged camera sets nothing more")
 W.eye_z = 1008 + 4 * H
 step(W)
 check(last_set(W).value == 48000, "scale comes from the lightmodel (12000), not the value set before")
+-- A lightmodel change blends the live value back towards its own (here frozen mid-blend while
+-- paused, as measured live: 22000); the next frame sets the camera's scale again.
+W.params.AtmospherePlanetScale = 22000
+step(W)
+check(last_set(W).value == 48000 and W.params.AtmospherePlanetScale == 48000, "an outside write is corrected next frame")
+local writes = #W.sets
 W.globals.ChangingMap = true
 W.eye_z = 1008 + 8 * H
 step(W)
@@ -101,9 +108,9 @@ step(W)
 check(last_set(W).value == 80000, "a new lightmodel's scale is followed")
 W.eye_z = 1008 + 10
 step(W)
-check(last_set(W).value == 10000 and #W.sets == 4, "back in vanilla's range: the lightmodel's value once")
+check(last_set(W).value == 10000 and #W.sets == writes + 2, "back in vanilla's range: the lightmodel's value once")
 step(W)
-check(#W.sets == 4, "then nothing")
+check(#W.sets == writes + 2, "then nothing")
 check(R.SkyStatus().active == true and R.SkyStatus().scaled == false, "status reports the running thread")
 
 -- 3. Leaving the map: the thread ends and hands the value back.

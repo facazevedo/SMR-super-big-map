@@ -176,10 +176,13 @@ function OverviewRender.StepSky(map)
 	local scale = base and ok_sea and OverviewRender.SkyScaleFor(eye_z, sea, base,
 		OverviewRender.SKY_MAX_EYE_HEIGHT_M * guim)
 	if scale then
-		if scale ~= sky_state.scaled then
+		-- Compare with the live value, not the one set last: a lightmodel change (a new map, a
+		-- dust storm) blends the parameter back towards its own value over game time.
+		local ok_live, live = pcall(get_param, 1, OverviewRender.SKY_SCALE_PARAM)
+		if not ok_live or live ~= scale then
 			pcall(set_param, 1, OverviewRender.SKY_SCALE_PARAM, scale, 0)
-			sky_state.scaled = scale
 		end
+		sky_state.scaled = scale
 		sky_state.base = base
 		return scale
 	end
