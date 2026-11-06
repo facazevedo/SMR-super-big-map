@@ -149,6 +149,10 @@ config.OverviewViewAngleDegrees = 45
 config.OverviewFovX16_9 = 3600
 config.OverviewFovX4_3 = 3400
 config.OverviewFarZ = 12000000
+-- Keep the Martian sky at the expanded zoom-out on the surface: above 500 m (the height vanilla's
+-- own camera stays within) the atmosphere's planet scale follows the camera, so the sky is not
+-- drawn from above the simulated atmosphere (black like space). See Code/sbm_overview_render.lua.
+config.SurfaceSkyClamp = true
 
 -- Hide the dark overview map curtains around the visible map.
 config.HideOverviewCurtains = true
@@ -1080,6 +1084,7 @@ C.OVERVIEW_VIEW_ANGLE_DEGREES = config.OverviewViewAngleDegrees -- number, or fa
 C.OVERVIEW_FOV_16_9 = as_number(config.OverviewFovX16_9, 3600)
 C.OVERVIEW_FOV_4_3 = as_number(config.OverviewFovX4_3, 3400)
 C.OVERVIEW_FAR_Z = as_number(config.OverviewFarZ, 12000000)
+C.SURFACE_SKY_CLAMP = as_bool(config.SurfaceSkyClamp)
 C.HIDE_OVERVIEW_CURTAINS = as_bool(config.HideOverviewCurtains)
 
 -- Enrichment expansion pipeline: three high-level stages plus detailed controls.

@@ -124,6 +124,13 @@ local function ApplyUndergroundDarknessState(map)
 	-- vanilla UpdateRevealDarkness(map), not by whichever process-global value happened to be live.
 	State.original_enable_darkness_reveal = nil
 	State.original_enable_darkness_reveal_captured = nil
+	-- The sky at the expanded zoom-out (sbm_overview_render): follows the camera on an expanded
+	-- surface only; every other map gets the lightmodel's own planet scale back.
+	local render = SuperBigMap.OverviewRender
+	if render and type(render.ApplySkyForMap) == "function" then
+		SafeCall(render.ApplySkyForMap, map, environment,
+			State.expansion_session_active == true and IsModMap(map))
+	end
 	local darkness = SuperBigMap.UndergroundDarkness
 	local complete = false
 	if should_reveal then
@@ -1576,6 +1583,9 @@ RegisterOnce("ModUnloadLua", function(mod_id)
 	if darkness and type(darkness.Unmount) == "function" then
 		SafeCall(darkness.Unmount, "mod unloaded")
 	end
+	-- Hand the planet scale back to the lightmodel before the sky thread's code goes away.
+	local render = SuperBigMap.OverviewRender
+	if render and type(render.StopSky) == "function" then SafeCall(render.StopSky) end
 	local update_reveal = Global("UpdateRevealDarkness")
 	local map = Global("CurrentMap")
 	if map and type(update_reveal) == "function" then SafeCall(update_reveal, map) end
