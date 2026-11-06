@@ -481,6 +481,13 @@ function Lifecycle.Apply(map, rebuild, skip_buildable_rebuild)
 	if elevator_button and type(elevator_button.Show) == "function" then
 		SafeCall(elevator_button.Show)
 	end
+	-- Max Zoom Level is removed on every map that is not expanded (NormalizeVanillaRuntimeState,
+	-- including the transient maps on the way into a game), so put it back for an expanded one
+	-- (idempotent): Options -> Mods -> Super Big Map then lists it, after a new game or a load.
+	local zoom_option = SuperBigMap.ZoomOption
+	if zoom_option and type(zoom_option.ApplyModBehavior) == "function" then SafeCall(zoom_option.ApplyModBehavior) end
+	local mods_menu = SuperBigMap.ModsMenu
+	if mods_menu and type(mods_menu.Apply) == "function" then SafeCall(mods_menu.Apply, "Lifecycle.Apply") end
 	ApplyUndergroundDarknessState(map)
 	if map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 		and map.SuperBigMapUndergroundStretchDone == true

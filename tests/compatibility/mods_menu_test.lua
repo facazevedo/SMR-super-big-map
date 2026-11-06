@@ -190,6 +190,15 @@ local restore = lifecycle:match("local RESTORE_ORDER = (%b{})")
 check(apply:find('"ZoomOption",\n\t"ModsMenu",', 1, true), "applied after the zoom option")
 check(restore:find('"ModsMenu",\n\t"ZoomOption",', 1, true), "restored before it")
 check(lifecycle:find('SafeCall(mods_menu.Restore, "mod unloaded")', 1, true), "unloading removes the entry")
+-- Max Zoom Level is removed on every non-expanded map (also the transient ones on the way into a
+-- game); the expanded map's per-map apply must put it back, or the page stays empty (measured live
+-- after a new game and after a load).
+local apply_fn = lifecycle:match("function Lifecycle%.Apply%(map, rebuild, skip_buildable_rebuild%)(.-)\nend\n")
+check(apply_fn, "Lifecycle.Apply found")
+local gate = apply_fn:find('return false, "not a mod map"', 1, true)
+local readd = apply_fn:find("SafeCall(zoom_option.ApplyModBehavior)", 1, true)
+check(gate and readd and gate < readd, "an expanded map re-adds Max Zoom Level")
+check(apply_fn:find('SafeCall(mods_menu.Apply, "Lifecycle.Apply")', 1, true), "and keeps the Mods entry applied")
 local metadata = read("metadata.lua")
 check(metadata:find('"Code/sbm_zoom_option.lua",%s*"Code/sbm_mods_menu.lua",'), "loads right after the zoom option")
 local config = read("Code/sbm_config.lua")
