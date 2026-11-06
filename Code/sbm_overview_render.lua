@@ -210,9 +210,13 @@ OverviewRender.VIEW_VANILLA_MAX_DIST_M = 600
 OverviewRender.VIEW_FARZ_RAMP_M = 600
 OverviewRender.VIEW_FARZ_STEP = 50000
 OverviewRender.VIEW_EYE_MARGIN = 0
+-- A zoom-fraction change above this is the player's (our own SetCamera is adopted a frame later).
+OverviewRender.VIEW_ZOOM_EPSILON = 1e-4
+-- Eye past the edge / room to give back below this share of the distance is left alone.
+OverviewRender.VIEW_DIST_TOLERANCE = 0.02
 local VIEW_FARZ_KEY = "SuperBigMapZoomFarZ"
 
-local view_state = { wanted = false, set_dist = false, farz = false }
+local view_state = { wanted = false, set_dist = false, farz = false, zoom = nil, pending = false }
 
 local function ViewEnabled()
 	local value = Config.ZOOM_VIEW_BOUNDS
@@ -271,7 +275,7 @@ function OverviewRender.StepView(map)
 	-- The overview and camera transitions own the camera (and the overview its FarZ).
 	if (type(is_overview) == "function" and is_overview()) or Global("CameraTransitionThread")
 		or (type(rts.IsActive) == "function" and not rts.IsActive()) then
-		view_state.wanted, view_state.set_dist = false, false
+		view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending = false, false, nil, false
 		return nil
 	end
 	local terrain_api = Global("terrain")
@@ -288,23 +292,43 @@ function OverviewRender.StepView(map)
 	local guim = type(const_tbl) == "table" and type(const_tbl.Scale) == "table" and const_tbl.Scale.m or 100
 	local set = nil
 	if dist > 0 then
-		-- A distance we did not set is the player's choice (wheel, zoom animation, other code).
-		if not view_state.set_dist or math.abs(dist - view_state.set_dist) > 1 then
+		-- The player's distance changes only with the RTS zoom fraction (wheel, zoom animation, other
+		-- code). After a SetCamera the RTS re-derives the eye from its own zoom/pitch and can land
+		-- 0.5-9% off the distance set (look-at height, height above terrain; measured), so the
+		-- distance itself cannot tell. The frame after our own SetCamera adopts the fraction it made.
+		local zoom = type(rts.GetZoom) == "function" and rts.GetZoom() or nil
+		if view_state.pending then
+			view_state.pending = false
+		elseif not view_state.wanted or zoom == nil or view_state.zoom == nil
+			or math.abs(zoom - view_state.zoom) > OverviewRender.VIEW_ZOOM_EPSILON then
 			view_state.wanted = dist
 		end
+		view_state.zoom = zoom
 		local wanted = view_state.wanted
-		local s = wanted / dist
-		local min_t = math.min(1.0, 20 * guim / wanted) -- never closer than vanilla's zoom-in
-		local t = OverviewRender.EyeClampFactor(lx + dx * s, ly + dy * s, lx, ly, w, h,
-			OverviewRender.VIEW_EYE_MARGIN, min_t)
-		local target = wanted * t
-		if math.abs(target - dist) > 1 then
+		local min_t = math.min(1.0, 20 * guim / math.max(dist, 1)) -- never closer than vanilla's zoom-in
+		-- Pull in only when the eye is meaningfully off the map, so an RTS adjustment of a few
+		-- metres past the edge is not fought every frame; give distance back only when there is
+		-- clearly room for more.
+		local tol = math.max(guim, dist * OverviewRender.VIEW_DIST_TOLERANCE)
+		local target
+		local t_now = OverviewRender.EyeClampFactor(ex, ey, lx, ly, w, h, -tol, 0)
+		if t_now < 1.0 then
+			target = dist * OverviewRender.EyeClampFactor(ex, ey, lx, ly, w, h,
+				OverviewRender.VIEW_EYE_MARGIN, min_t)
+		elseif wanted > dist + tol then
+			local s = wanted / dist
+			local room = wanted * OverviewRender.EyeClampFactor(lx + dx * s, ly + dy * s, lx, ly, w, h,
+				OverviewRender.VIEW_EYE_MARGIN, 0)
+			if room > dist + tol then target = room end
+		end
+		if target and math.abs(target - dist) > 1 then
 			local f = target / dist
 			local point_fn = Global("point")
 			ex, ey, ez = math.floor(lx + dx * f + 0.5), math.floor(ly + dy * f + 0.5), math.floor(lz + dz * f + 0.5)
 			if type(point_fn) == "function" then rts.SetCamera(point_fn(ex, ey, ez), lookat, 0) end
 			dist = target
 			set = target
+			view_state.pending = true
 		end
 		view_state.set_dist = dist
 	end
@@ -328,7 +352,7 @@ end
 
 function OverviewRender.StopView()
 	RestoreViewFarZ()
-	view_state.wanted, view_state.set_dist = false, false
+	view_state.wanted, view_state.set_dist, view_state.zoom, view_state.pending = false, false, nil, false
 end
 
 -- True while the camera is held short of the player's distance by the map edge: zooming out

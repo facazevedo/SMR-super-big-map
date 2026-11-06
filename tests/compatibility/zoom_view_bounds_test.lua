@@ -15,7 +15,12 @@ end
 local W = 819200
 local function load_module(opts)
 	opts = opts or {}
-	local cam = { eye = P(409600, 300000, 30000), lookat = P(409600, 409600, 26442), sets = 0 }
+	local cam = { eye = P(409600, 300000, 30000), lookat = P(409600, 409600, 26442), sets = 0, zoom = 0.1 }
+	cam.zoom_of = function(e)
+		local l = cam.lookat
+		local d = math.sqrt((e:x() - l:x()) ^ 2 + (e:y() - l:y()) ^ 2 + (e:z() - l:z()) ^ 2)
+		return (d - 2000) / 538000
+	end
 	local hr = { FarZ = 700000 }
 	local stack = {}
 	local globals = {
@@ -26,7 +31,16 @@ local function load_module(opts)
 		cameraRTS = {
 			IsActive = function() return true end,
 			GetPosLookAt = function() return cam.eye, cam.lookat end,
-			SetCamera = function(e, l, t) assert(t == 0); cam.eye, cam.lookat = e, l; cam.sets = cam.sets + 1 end,
+			-- Like the RTS: SetCamera fixes the zoom fraction from the distance, then the eye is
+			-- re-derived from it; measured live: same ground position, raised by cam.rederive_dz
+			-- (height above terrain), 0.5-9% farther.
+			SetCamera = function(e, l, t)
+				assert(t == 0); cam.sets = cam.sets + 1
+				cam.lookat = l
+				cam.zoom = cam.zoom_of(e)
+				cam.eye = P(e:x(), e:y(), e:z() + (cam.rederive_dz or 0))
+			end,
+			GetZoom = function() return cam.zoom end,
 		},
 		IsOverviewMode = function() return cam.overview == true end,
 		table = {
@@ -57,6 +71,8 @@ local function dist(a, b)
 	return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 -- Pan: the RTS camera moves the eye with the look-at point.
+-- The player zooms: a new eye and the zoom fraction that goes with it.
+local function player_eye(cam, e) cam.eye = e; cam.zoom = cam.zoom_of(e) end
 local function pan(cam, nx, ny)
 	local e, l = cam.eye, cam.lookat
 	cam.lookat = P(nx, ny, l:z())
@@ -88,7 +104,7 @@ check(R.ViewFarZ(409600, 409600, 120000, 500000, 200000, 200000, 700000, 100) ==
 -- 3. The per-frame step. Inside the map at vanilla zoom: nothing changes.
 check(R.StepView(C.globals.terrain) == nil and C.sets == 0 and C.hr.FarZ == 700000 and not C.changes, "vanilla view: untouched")
 -- Full zoom-out at the centre, pitch 10: the eye would be 5.3 km out, beyond the +y edge.
-C.eye = P(409600, 941396, 120212)
+player_eye(C, P(409600, 941396, 120212))
 local set = R.StepView(C.globals.terrain)
 check(set and C.sets == 1 and math.abs(C.eye:y() - W) <= 1, "eye pulled back onto the edge")
 check(math.abs(C.eye:x() - 409600) <= 1 and C.lookat:y() == 409600, "along its own line of sight, look-at kept")
@@ -104,22 +120,48 @@ check(C.sets == 2 and math.abs(C.eye:y() - W) <= 1, "panning towards the edge ke
 pan(C, 409600, 100000)
 R.StepView(C.globals.terrain)
 check(C.sets == 3 and math.abs(dist(C.eye, C.lookat) - wanted) < 2, "panning back restores the chosen distance")
+-- The RTS re-derives the eye a few percent off what was set: the memory is kept, and the
+-- re-derived eye is not fought every frame.
+pan(C, 409600, 600000)
+C.rederive_dz = 8000
+R.StepView(C.globals.terrain)
+local sets_before = C.sets
+for _ = 1, 5 do R.StepView(C.globals.terrain) end
+check(C.sets == sets_before, "an RTS re-derivation a few percent off is not fought every frame")
+check(math.abs(R.ViewStatus().wanted - wanted) < 1 and R.ViewHeldByBounds() == true, "and does not replace the player's distance")
+C.rederive_dz = nil
+pan(C, 409600, 100000)
+R.StepView(C.globals.terrain)
+check(math.abs(dist(C.eye, C.lookat) - wanted) < 2, "panning back after it still restores the chosen distance")
+-- A zoom-in while held at the edge is the player's: never pushed back out.
+pan(C, 409600, 600000)
+R.StepView(C.globals.terrain)
+R.StepView(C.globals.terrain)
+local held_dist = dist(C.eye, C.lookat)
+player_eye(C, P(409600, 600000 + (C.eye:y() - 600000) // 2, 26442 + (C.eye:z() - 26442) // 2))
+R.StepView(C.globals.terrain)
+R.StepView(C.globals.terrain)
+check(dist(C.eye, C.lookat) < held_dist * 0.6, "zooming in from the edge is left alone")
+check(R.ViewHeldByBounds() == false, "and is no longer held")
+pan(C, 409600, 100000)
 -- The player zooms in: their new distance is the one remembered.
-C.eye = P(409600, 150000, 40000)
-check(R.StepView(C.globals.terrain) == nil and C.sets == 3, "a zoom-in inside the map is left alone")
+local sets_now = C.sets
+player_eye(C, P(409600, 150000, 40000))
+check(R.StepView(C.globals.terrain) == nil and C.sets == sets_now, "a zoom-in inside the map is left alone")
 check(math.abs(R.ViewStatus().wanted - dist(C.eye, C.lookat)) < 1, "and becomes the remembered distance")
 check(R.ViewHeldByBounds() == false, "not held: not at the far limit")
 check(C.hr.FarZ == 700000 and not C.stack["SuperBigMapZoomFarZ"], "back within vanilla's range: vanilla FarZ restored")
 -- The overview and camera transitions own the camera.
 C.eye, C.lookat = P(409600, -216156, 1029677), P(409600, 368640, 16780)
 C.overview = true
-check(R.StepView(C.globals.terrain) == nil and C.sets == 3, "overview: never clamped")
+check(R.StepView(C.globals.terrain) == nil and C.sets == sets_now, "overview: never clamped")
 C.overview = false
 C.globals.CameraTransitionThread = {}
-check(R.StepView(C.globals.terrain) == nil and C.sets == 3, "camera transition: never clamped")
+check(R.StepView(C.globals.terrain) == nil and C.sets == sets_now, "camera transition: never clamped")
 C.globals.CameraTransitionThread = nil
 -- Stopping restores FarZ.
-C.eye, C.lookat = P(409600, 941396, 120212), P(409600, 409600, 26442)
+C.lookat = P(409600, 409600, 26442)
+player_eye(C, P(409600, 941396, 120212))
 R.StepView(C.globals.terrain)
 check(C.hr.FarZ > 700000, "raised again")
 R.StopView()
