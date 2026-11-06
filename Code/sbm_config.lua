@@ -158,6 +158,9 @@ config.SurfaceSkyClamp = true
 -- distance comes back once it fits) and draw the far map (FarZ ramps up beyond vanilla's 600 m
 -- zoom range). Outside the overview only. See Code/sbm_overview_render.lua.
 config.ZoomViewBounds = true
+-- Options -> Mods -> Super Big Map: the mod's options page (Max Zoom Level), reached from the
+-- shared Mods list like Mute Notifications and Flood. See Code/sbm_mods_menu.lua.
+config.EnableModsMenu = true
 
 -- Hide the dark overview map curtains around the visible map.
 config.HideOverviewCurtains = true
@@ -1091,6 +1094,7 @@ C.OVERVIEW_FOV_4_3 = as_number(config.OverviewFovX4_3, 3400)
 C.OVERVIEW_FAR_Z = as_number(config.OverviewFarZ, 12000000)
 C.SURFACE_SKY_CLAMP = as_bool(config.SurfaceSkyClamp)
 C.ZOOM_VIEW_BOUNDS = as_bool(config.ZoomViewBounds)
+C.ENABLE_MODS_MENU = as_bool(config.EnableModsMenu)
 C.HIDE_OVERVIEW_CURTAINS = as_bool(config.HideOverviewCurtains)
 
 -- Enrichment expansion pipeline: three high-level stages plus detailed controls.

@@ -116,6 +116,7 @@ local SuperBigMap = {
 }
 local env = setmetatable({ SuperBigMap = SuperBigMap }, { __index = _G })
 env._G = env
+assert(loadfile("Code/sbm_localization.lua", "t", env))() -- loads before the loading UI in metadata.lua
 assert(loadfile("Code/sbm_loading_ui.lua", "t", env))()
 
 -- 1. Expansion loading: the popup is hidden under the loading box, then handed back.

@@ -63,9 +63,10 @@ local function OptimizationFailure(unit, reason, map)
 				if not (ok_ls and ls) then break end
 				if type(sleep) == "function" then sleep(500) else break end
 			end
-			pcall(create_box, nil, "Super Big Map: map generation failed",
-				tostring(unit) .. "\n\n" .. tostring(reason)
-					.. "\n\nThis map is not valid. Please start a new game.")
+			local Loc = SuperBigMap.Loc
+			pcall(create_box, nil, Loc.UI(Loc.Text("gen_failed_title")),
+				Loc.UI(tostring(unit) .. "\n\n" .. tostring(reason)
+					.. "\n\n" .. Loc.Text("gen_failed_tail")))
 		end)
 	end
 end

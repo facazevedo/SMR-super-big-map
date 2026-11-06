@@ -109,8 +109,9 @@ local function ResetForVanillaSession(source, dialog)
 	end
 end
 
+-- In the player's language (sbm_localization); the action is untranslated (ActionTranslate false).
 local function ExpandActionName()
-	return "EXPAND MAP"
+	return SuperBigMap.Loc.Text("expand_map")
 end
 
 local function UpdateExpandActionLabel(action)
@@ -658,7 +659,7 @@ local function InstallLandingDialogAction(dialog)
 			UpdateExpandActionLabel(action)
 			ApplyExpandUnderline(host or dialog)
 		end,
-		RolloverText = "Generate this new game as a stretch-expanded 20 x 20 Super Big Map.",
+		RolloverText = SuperBigMap.Loc.UI(SuperBigMap.Loc.Text("expand_rollover")),
 	}, dialog, dialog.context)
 
 	dialog.SuperBigMapExpandActionInstalled = true

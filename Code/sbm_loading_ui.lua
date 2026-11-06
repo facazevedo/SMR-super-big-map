@@ -276,10 +276,11 @@ local function ShowFreshRestartNotice()
 	if type(create_multi_choice) ~= "function" and type(wait_question) ~= "function" and type(create_box) ~= "function" then
 		return
 	end
-	local title = "Super Big Map"
-	local text = "A fresh restart is recommended to play Super Big Map."
+	local Loc = SuperBigMap.Loc
+	local title = Loc.MOD_NAME
+	local text = Loc.Text("restart_text")
 	if type(create_multi_choice) == "function" then
-		text = text .. "\n\nChoose \"Don't show again\" to hide this reminder on this computer."
+		text = text .. "\n\n" .. Loc.Text("restart_hint", Loc.Text("dont_show"))
 	end
 	local function normalize_choice(choice)
 		if choice == "ok" then return 1 end
@@ -291,14 +292,15 @@ local function ShowFreshRestartNotice()
 			local lower = string.lower(choice)
 			if lower == "choice1" or lower == "restart" then return 1 end
 			if lower == "choice2" or lower == "cancel" then return 2 end
-			if lower == "choice3" or lower == "don't show again" or lower == "dont show again" then return 3 end
+			if lower == "choice3" or lower == "don't show again" or lower == "dont show again"
+				or lower == string.lower(Loc.Text("dont_show")) then return 3 end
 		end
 		return false
 	end
 	local function wait_for_choice()
 		if type(create_multi_choice) == "function" then
 			local ok, dialog = pcall(create_multi_choice, nil, title, text, nil,
-				"Restart", "Cancel", "Don't show again")
+				Loc.Text("restart"), Loc.Text("cancel"), Loc.Text("dont_show"))
 			if ok and dialog and type(dialog.Wait) == "function" then
 				local wait_ok, choice = pcall(function() return dialog:Wait() end)
 				if wait_ok then
@@ -307,7 +309,7 @@ local function ShowFreshRestartNotice()
 			end
 		end
 		if type(wait_question) == "function" then
-			local ok, res = pcall(wait_question, nil, title, text, "Restart", "Cancel")
+			local ok, res = pcall(wait_question, nil, title, text, Loc.Text("restart"), Loc.Text("cancel"))
 			if ok then
 				return normalize_choice(res)
 			end
@@ -370,18 +372,19 @@ SuperBigMap.ShowFreshRestartNotice = ShowFreshRestartNotice
 -- the welcome popup's own title/body text
 -- instead; the popup kept re-applying its context, producing a welcome -> loading -> welcome
 -- flicker. Hiding it and drawing our own box avoids that.)
-local LOADING_TITLE = "Loading Super Big Map..."
+-- Texts come from sbm_localization in the player's language, read each time they are shown.
+local function LOADING_TITLE() return SuperBigMap.Loc.Text("loading_title") end
 -- Layout (top -> bottom): title, then the flavor tagline (BODY / idText), then the live
 -- status line on the GOLD FOOTER BUTTON at the very bottom -- the status ("what is happening.
 -- Please wait.") occupies the bottom-most position per the user's request. The status always
 -- ends with "Please wait." (SetLoadingPhase normalizes that); the default covers the window
 -- before any phase sets its message.
-local LOADING_BODY_TAGLINE = "3x more map, no extra fries."
-local LOADING_DEFAULT_STATUS = "Preparing the expanded map. Please wait."
-local UNDERGROUND_LOADING_TITLE = "Super Big Map"
-local UNDERGROUND_LOADING_BODY = "Building underground map."
-local UNDERGROUND_LOADING_STATUS = "Please Wait."
-local current_phase_body = LOADING_DEFAULT_STATUS
+local function LOADING_BODY_TAGLINE() return SuperBigMap.Loc.Text("loading_tagline") end
+local function LOADING_DEFAULT_STATUS() return SuperBigMap.Loc.Status("") end
+local function UNDERGROUND_LOADING_TITLE() return SuperBigMap.Loc.MOD_NAME end
+local function UNDERGROUND_LOADING_BODY() return SuperBigMap.Loc.Text("ug_body") end
+local function UNDERGROUND_LOADING_STATUS() return SuperBigMap.Loc.Text("please_wait") end
+local current_phase_body = false
 local loading_on_welcome = false
 local loading_presentation = "surface"
 
@@ -509,9 +512,9 @@ local loading_box_presentation = false
 
 local function LoadingPresentationText()
 	if loading_presentation == "underground" then
-		return UNDERGROUND_LOADING_TITLE, UNDERGROUND_LOADING_BODY, UNDERGROUND_LOADING_STATUS
+		return UNDERGROUND_LOADING_TITLE(), UNDERGROUND_LOADING_BODY(), UNDERGROUND_LOADING_STATUS()
 	end
-	return LOADING_TITLE, LOADING_BODY_TAGLINE, current_phase_body
+	return LOADING_TITLE(), LOADING_BODY_TAGLINE(), current_phase_body or LOADING_DEFAULT_STATUS()
 end
 
 local function LoadingBoxValid()
@@ -949,17 +952,12 @@ end
 -- recreate -> no flicker); if the box isn't up yet, it's stored so the next box creation
 -- uses it. Callers pass a short present-tense description of the current work.
 function SuperBigMap.SetLoadingPhase(message)
-	local text = tostring(message or "")
-	text = text:gsub("%s+$", "")
-	if text == "" then
-		text = LOADING_DEFAULT_STATUS
-	elseif not text:find("[Pp]lease wait%.?$") then
-		if not text:find("[%.!%?]$") then text = text .. "." end
-		text = text .. " Please wait."
-	end
+	-- Callers report the English phase; Loc.Status gives "<phase>. Please wait." in the player's
+	-- language (the default line for an empty message).
+	local text = SuperBigMap.Loc.Status(message)
 	current_phase_body = text
 	local display_text = loading_presentation == "underground"
-		and UNDERGROUND_LOADING_STATUS or text
+		and UNDERGROUND_LOADING_STATUS() or text
 	-- Live-update the FOOTER BUTTON (bottom-most): set the Ok action's name and rebuild the
 	-- action bar (no box recreate -> no flicker). MarsMessageQuestionBox uses the same
 	-- action-name + UpdateActionViews pattern.

@@ -1,6 +1,8 @@
--- Super Big Map -- "Max Zoom Level" in-game option (Options / Display).
+-- Super Big Map -- "Max Zoom Level" in-game option (Options -> Mods -> Super Big Map).
 --
--- Adds a slider to the vanilla Options / Display menu that controls how far the
+-- Adds a slider to the mod's own options page (sbm_mods_menu opens it from the shared Mods
+-- list; the page is the vanilla options properties page for ZoomOption.CATEGORY_ID; it was in
+-- Options / Display until 1223) that controls how far the
 -- camera can zoom out. The value is PER-SAVEGAME: it is stored with storage =
 -- "session", which the engine keeps in GameVar("g_SessionOptions") -- a table
 -- serialized into the savegame and restored on load (confirmed in the local game
@@ -118,12 +120,30 @@ end
 -- watcher below), so the number tracks the drag in real time.
 function ZoomOption.BuildHelpText(pct)
 	pct = (type(pct) == "number") and math.floor(pct + 0.5) or DefaultPercent()
-	return as_text(string.format(
-		"Current zoom level: %d%%\n\nDefault Zoom Level (10x10 grid): %d%%\n\nRecommended Zoom level for a 20x20 grid: %d%%\n\nZoom settings are saved separately for each savegame.",
-		pct, MinPercent(), DefaultPercent()))
+	return as_text(SuperBigMap.Loc.Text("zoom_help", pct, MinPercent(), DefaultPercent()))
 end
 
--- Append the slider to the in-game Options / Display list. Idempotent (skips if an
+-- The page in Options -> Mods -> Super Big Map that lists this option (sbm_mods_menu). Not a
+-- top-level Options category: the vanilla properties page shows every option whose category is
+-- the page's id, and Apply/Back/Default work per category (OptionsObject.lua ApplyOptions).
+ZoomOption.CATEGORY_ID = "SuperBigMap"
+
+local function OptionName()
+	return as_text(SuperBigMap.Loc.Text("max_zoom"))
+end
+
+-- A language change: the option's name is a plain string, so set it again.
+function ZoomOption.RefreshLanguage()
+	local opt = Global("OptionsObject")
+	if type(opt) ~= "table" or type(opt.properties) ~= "table" then return false end
+	for i = 1, #opt.properties do
+		local p = opt.properties[i]
+		if type(p) == "table" and p.id == OPTION_ID then p.name = OptionName() return true end
+	end
+	return false
+end
+
+-- Append the slider to the mod's options page (Options -> Mods -> Super Big Map). Idempotent (skips if an
 -- option with this id is already present, e.g. after a mod hot-reload).
 function ZoomOption.AppendOption()
 	if not Enabled() then return false end
@@ -138,15 +158,10 @@ function ZoomOption.AppendOption()
 		end
 	end
 
-	local Untranslated = Global("Untranslated")
-	local function label(text)
-		return (type(Untranslated) == "function") and Untranslated(text) or text
-	end
-
 	opt.properties[#opt.properties + 1] = {
-		name = label("Max Zoom Level"),
+		name = OptionName(),
 		id = OPTION_ID,
-		category = "Display",
+		category = ZoomOption.CATEGORY_ID, -- Options -> Mods -> Super Big Map
 		storage = "session",          -- per-savegame (GameVar g_SessionOptions), NOT global
 		editor = "number",
 		slider = true,
@@ -155,7 +170,7 @@ function ZoomOption.AppendOption()
 		step = StepPercent(),
 		snap_offset = StepPercent(),
 		default = DefaultPercent(),
-		SortKey = 5000,               -- after the stock Display options
+		SortKey = 5000,
 		-- Per-save setting: only meaningful inside a game, so hide it with no game loaded
 		-- (the same guard the engine uses for in-game game-rule options).
 		no_edit = function() return not rawget(_G, "Game") end,

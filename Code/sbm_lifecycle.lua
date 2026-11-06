@@ -531,6 +531,7 @@ local APPLY_ORDER = {
 	"OverviewCurtains",
 	"OverviewRender",
 	"ZoomOption",
+	"ModsMenu",
 	"ZoomPlusIntegration",
 	"MapBounds",
 	"RocketRules",
@@ -546,6 +547,7 @@ local RESTORE_ORDER = {
 	"RocketRules",
 	"MapBounds",
 	"ZoomPlusIntegration",
+	"ModsMenu",
 	"ZoomOption",
 	"OverviewRender",
 	"OverviewCurtains",
@@ -1586,6 +1588,9 @@ RegisterOnce("ModUnloadLua", function(mod_id)
 	-- Hand the planet scale back to the lightmodel before the sky thread's code goes away.
 	local render = SuperBigMap.OverviewRender
 	if render and type(render.StopSky) == "function" then SafeCall(render.StopSky) end
+	-- And take the mod's entry out of Options -> Mods.
+	local mods_menu = SuperBigMap.ModsMenu
+	if mods_menu and type(mods_menu.Restore) == "function" then SafeCall(mods_menu.Restore, "mod unloaded") end
 	local update_reveal = Global("UpdateRevealDarkness")
 	local map = Global("CurrentMap")
 	if map and type(update_reveal) == "function" then SafeCall(update_reveal, map) end

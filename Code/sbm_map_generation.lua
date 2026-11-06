@@ -14112,9 +14112,9 @@ local function ShowDeferredUndergroundAccessFailure(reason)
 	if type(create_box) ~= "function" then return end
 	local untranslated = Global("Untranslated")
 	local wrap = type(untranslated) == "function" and untranslated or function(s) return s end
-	pcall(create_box, nil, wrap("Super Big Map"), wrap(
-		"The underground could not be prepared safely, so elevator access remains blocked."
-		.. "\n\n" .. tostring(reason or "Unknown error")))
+	local Loc = SuperBigMap.Loc
+	pcall(create_box, nil, wrap(Loc.MOD_NAME), wrap(Loc.Text("ug_blocked_elevator")
+		.. "\n\n" .. tostring(reason or Loc.Text("unknown_error"))))
 end
 
 -- DroneBase recreates its NightLightLight attachments from OnTransferToMapDone. Vanilla normally
@@ -14943,9 +14943,9 @@ local function PatchDeferredUndergroundAccess(source)
 			if type(create_box) == "function" then
 				local untranslated = Global("Untranslated")
 				local wrap = type(untranslated) == "function" and untranslated or function(s) return s end
-				pcall(create_box, nil, wrap("Super Big Map"), wrap(
-					"The underground could not be prepared safely, so access remains blocked. "
-					.. "\n\n" .. tostring(reason or "Unknown error")))
+				local Loc = SuperBigMap.Loc
+				pcall(create_box, nil, wrap(Loc.MOD_NAME), wrap(Loc.Text("ug_blocked")
+					.. "\n\n" .. tostring(reason or Loc.Text("unknown_error"))))
 			end
 		end
 
@@ -15160,9 +15160,9 @@ local function HandleDeferredUndergroundMapChange(map_slot, map)
 			if type(create_box) == "function" then
 				local untranslated = Global("Untranslated")
 				local wrap = type(untranslated) == "function" and untranslated or function(s) return s end
-				pcall(create_box, nil, wrap("Super Big Map"), wrap(
-					"The underground first-access route bypassed its preparation gate, and recovery failed. "
-					.. "\n\n" .. tostring(err or "Unknown error")))
+				local Loc = SuperBigMap.Loc
+				pcall(create_box, nil, wrap(Loc.MOD_NAME), wrap(Loc.Text("ug_bypass_failed")
+					.. "\n\n" .. tostring(err or Loc.Text("unknown_error"))))
 			end
 		end
 	end)

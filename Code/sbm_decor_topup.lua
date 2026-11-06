@@ -1017,8 +1017,9 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 					if type(sleep) ~= "function" then break end
 					sleep(500)
 				end
-				pcall(message, nil, "Super Big Map: map generation failed", stats.error
-					.. "\n\nThis map is not valid. Please start a new game.")
+				local Loc = SuperBigMap.Loc
+				pcall(message, nil, Loc.UI(Loc.Text("gen_failed_title")), Loc.UI(tostring(stats.error)
+					.. "\n\n" .. Loc.Text("gen_failed_tail")))
 			end)
 		end
 		return false, stats
