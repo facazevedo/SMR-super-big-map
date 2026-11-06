@@ -38,11 +38,6 @@
 -- compiles them from the mounted sources (shipped config hr.EnableShaderCompilation = 1); every
 -- other shader still comes from the cache. The engine mounts a mod's own BinAssets/Materials
 -- over the game's the same way. Nothing in the game install is modified.
---
--- The same mount carries the surface sky clamp (SbmSkyClamp.fh, AtmosphereSimulation.fx,
--- AtmosphereComposition.fx; 4 more bypass entries: the sky-view table build with and without
--- multiple scattering, the sky pass with and without motion vectors). Gated on the second value
--- SBM2 of the same constant, set only while an expanded surface is current; see SetSkyClamp.
 
 local SuperBigMap = rawget(_G, "SuperBigMap")
 if type(SuperBigMap) ~= "table" then
@@ -66,16 +61,11 @@ Darkness.SHADER_LABEL = "SuperBigMapShaders"
 Darkness.CACHE_LABEL = "SuperBigMapShaderCache"
 -- Must equal SBM_MARK_FLAG in Shaders/SbmReflectionMark.fh ("SBM1").
 Darkness.MARK_FLAG = 1396853041
--- Must equal SBM_SKY_FLAG in Shaders/SbmSkyClamp.fh ("SBM2"). The surface sky clamp shares the
--- mount and the per-frame constant: SBM1 on an expanded underground, SBM2 on an expanded surface,
--- 0 everywhere else. Each value replaces only the other one, never a foreign value.
-Darkness.SKY_FLAG = 1396853042
 -- Every shipped source must be present, or the reflection chain would decode marks it never
 -- receives (harmless) or, worse, mark entries nothing decodes.
 Darkness.SHADER_FILES = {
 	"SbmReflectionMark.fh", "Reflections.fx", "ReflectionDenoising.fx",
 	"ReflectionConvolution.fx", "ApplyReflections.fx",
-	"SbmSkyClamp.fh", "AtmosphereSimulation.fx", "AtmosphereComposition.fx",
 }
 
 local function cfg_bool(key, default)
@@ -227,15 +217,13 @@ function Darkness.SetMarking(on)
 	end
 	if on == true and Darkness.Enabled() and Darkness.Active() then
 		if hr.MeshDebugParam2 ~= Darkness.MARK_FLAG then
-			-- The surface sky flag is the mod's own: an Elevator ride replaces it.
-			if hr.MeshDebugParam2 ~= 0 and hr.MeshDebugParam2 ~= Darkness.SKY_FLAG then
+			if hr.MeshDebugParam2 ~= 0 then
 				State.underground_darkness_marking = false
 				State.underground_darkness_marking_reason = "hr.MeshDebugParam2 in use: " .. tostring(hr.MeshDebugParam2)
 				return false
 			end
 			hr.MeshDebugParam2 = Darkness.MARK_FLAG
 		end
-		State.surface_sky_clamp = false
 		State.underground_darkness_marking = hr.MeshDebugParam2 == Darkness.MARK_FLAG
 		State.underground_darkness_marking_reason = State.underground_darkness_marking and "on"
 			or "hr.MeshDebugParam2 did not keep the flag"
@@ -272,55 +260,10 @@ function Darkness.ApplyForMap(map, environment, is_mod_map)
 	return Darkness.VANILLA_STRENGTH
 end
 
--- Surface sky clamp (Shaders/SbmSkyClamp.fh). The mod's Max Zoom Level lifts the camera above the
--- simulated atmosphere, where vanilla's sky turns black like space; with SBM2 set the sky is drawn
--- for a camera no higher than 500 m above the atmosphere base (vanilla's own camera stays below
--- about 525 m). Below that height every pixel is vanilla.
-function Darkness.SkyClampEnabled()
-	return cfg_bool("SURFACE_SKY_CLAMP", true)
-end
-
--- Switch the clamp on or off; same rules as SetMarking: on needs programs built from the mounted
--- sources and a free constant (0, or the mod's own mark flag), confirmed by reading it back.
-function Darkness.SetSkyClamp(on)
-	local State = SuperBigMap.State or {}
-	local hr = Global("hr")
-	if type(hr) ~= "table" or type(hr.MeshDebugParam2) ~= "number" then
-		State.surface_sky_clamp = false
-		return on ~= true
-	end
-	if on == true and Darkness.SkyClampEnabled() and Darkness.Active() then
-		if hr.MeshDebugParam2 ~= Darkness.SKY_FLAG then
-			if hr.MeshDebugParam2 ~= 0 and hr.MeshDebugParam2 ~= Darkness.MARK_FLAG then
-				State.surface_sky_clamp = false
-				State.surface_sky_clamp_reason = "hr.MeshDebugParam2 in use: " .. tostring(hr.MeshDebugParam2)
-				return false
-			end
-			hr.MeshDebugParam2 = Darkness.SKY_FLAG
-		end
-		State.underground_darkness_marking = false
-		State.surface_sky_clamp = hr.MeshDebugParam2 == Darkness.SKY_FLAG
-		State.surface_sky_clamp_reason = State.surface_sky_clamp and "on"
-			or "hr.MeshDebugParam2 did not keep the flag"
-		return State.surface_sky_clamp
-	end
-	if hr.MeshDebugParam2 == Darkness.SKY_FLAG then hr.MeshDebugParam2 = 0 end
-	State.surface_sky_clamp = false
-	State.surface_sky_clamp_reason = on == true and "programs not from the mount or disabled" or "off"
-	return on ~= true
-end
-
--- The clamp for the map now current: on only for an expanded surface. Call before the darkness
--- step, so an underground finds the constant free.
-function Darkness.ApplySkyForMap(map, environment, is_mod_map)
-	return Darkness.SetSkyClamp(environment == "Surface" and is_mod_map == true)
-end
-
 -- Remove both mounts and switch the marks off. The programs the renderer built stay in memory
 -- until the game restarts; with the flag off they run their vanilla code paths.
 function Darkness.Unmount(reason)
 	local State = SuperBigMap.State or {}
-	Darkness.SetSkyClamp(false)
 	Darkness.SetMarking(false)
 	local unmount = real_global_function("UnmountByLabel")
 	local removed = 0
@@ -342,7 +285,6 @@ function Darkness.ApplyModBehavior()
 end
 
 function Darkness.RestoreVanillaBehavior()
-	Darkness.SetSkyClamp(false)
 	Darkness.SetMarking(false)
 	return true
 end
@@ -352,7 +294,6 @@ function Darkness.Status()
 	return {
 		enabled = Darkness.Enabled(), mounted = Darkness.Mounted(), active = Darkness.Active(),
 		marking = (SuperBigMap.State or {}).underground_darkness_marking == true,
-		sky_clamp = (SuperBigMap.State or {}).surface_sky_clamp == true,
 		shader_mounts = count_mounts(Darkness.SHADER_LABEL),
 		cache_mounts = count_mounts(Darkness.CACHE_LABEL),
 		reveal_strength_mod = Darkness.RevealStrength(nil, true),

@@ -125,12 +125,6 @@ local function ApplyUndergroundDarknessState(map)
 	State.original_enable_darkness_reveal = nil
 	State.original_enable_darkness_reveal_captured = nil
 	local darkness = SuperBigMap.UndergroundDarkness
-	-- Surface sky clamp first: on for an expanded surface, off otherwise, so an underground below
-	-- finds the shared shader constant free for its darkness marks.
-	if darkness and type(darkness.ApplySkyForMap) == "function" then
-		SafeCall(darkness.ApplySkyForMap, map, environment,
-			State.expansion_session_active == true and IsModMap(map))
-	end
 	local complete = false
 	if should_reveal then
 		hr.EnableDarknessReveal = 0
