@@ -212,6 +212,8 @@ OverviewRender.VIEW_FARZ_STEP = 50000
 OverviewRender.VIEW_EYE_MARGIN = 0
 -- A zoom-fraction change above this is the player's (our own SetCamera is adopted a frame later).
 OverviewRender.VIEW_ZOOM_EPSILON = 1e-4
+-- A distance change above this share, not made by us, is the player's (or other code's) choice.
+OverviewRender.VIEW_PLAYER_JUMP = 0.10
 -- Eye past the edge / room to give back below this share of the distance is left alone.
 OverviewRender.VIEW_DIST_TOLERANCE = 0.02
 local VIEW_FARZ_KEY = "SuperBigMapZoomFarZ"
@@ -292,15 +294,18 @@ function OverviewRender.StepView(map)
 	local guim = type(const_tbl) == "table" and type(const_tbl.Scale) == "table" and const_tbl.Scale.m or 100
 	local set = nil
 	if dist > 0 then
-		-- The player's distance changes only with the RTS zoom fraction (wheel, zoom animation, other
-		-- code). After a SetCamera the RTS re-derives the eye from its own zoom/pitch and can land
-		-- 0.5-9% off the distance set (look-at height, height above terrain; measured), so the
-		-- distance itself cannot tell. The frame after our own SetCamera adopts the fraction it made.
+		-- The player's distance: after our own SetCamera the RTS re-derives the eye from its zoom and
+		-- pitch and lands 0.5-9% off the distance set (raised above the terrain; measured), so the
+		-- frame after it is adopted as ours. Otherwise a change of the RTS zoom fraction (wheel,
+		-- zoom animation) or a distance jump of more than VIEW_PLAYER_JUMP (code moving the camera,
+		-- whose fraction can stay put; measured) is the player's; smaller drift (terrain following
+		-- while panning) is not.
 		local zoom = type(rts.GetZoom) == "function" and rts.GetZoom() or nil
 		if view_state.pending then
 			view_state.pending = false
-		elseif not view_state.wanted or zoom == nil or view_state.zoom == nil
-			or math.abs(zoom - view_state.zoom) > OverviewRender.VIEW_ZOOM_EPSILON then
+		elseif not view_state.wanted or not view_state.set_dist
+			or (zoom ~= nil and view_state.zoom ~= nil and math.abs(zoom - view_state.zoom) > OverviewRender.VIEW_ZOOM_EPSILON)
+			or math.abs(dist - view_state.set_dist) > view_state.set_dist * OverviewRender.VIEW_PLAYER_JUMP then
 			view_state.wanted = dist
 		end
 		view_state.zoom = zoom

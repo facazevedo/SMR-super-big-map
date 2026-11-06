@@ -133,6 +133,22 @@ C.rederive_dz = nil
 pan(C, 409600, 100000)
 R.StepView(C.globals.terrain)
 check(math.abs(dist(C.eye, C.lookat) - wanted) < 2, "panning back after it still restores the chosen distance")
+-- Code moving the camera to a very different distance with the zoom fraction unchanged (measured:
+-- SetCamera + SetZoom leaves GetZoom at 1.0) is the player's choice too.
+do
+	R.StepView(C.globals.terrain) -- the frame after our own SetCamera is adopted as ours
+	local z = C.zoom
+	C.eye = P(C.lookat:x(), C.lookat:y() + 300000, 60000) -- far, but over the map
+	R.StepView(C.globals.terrain)
+	check(C.zoom == z and math.abs(R.ViewStatus().wanted - dist(C.eye, C.lookat)) < 1, "a large code-driven distance change is adopted")
+	C.eye = P(C.eye:x(), C.eye:y(), C.eye:z() + 3000) -- terrain following: small drift
+	R.StepView(C.globals.terrain)
+	check(math.abs(R.ViewStatus().wanted - dist(C.eye, C.lookat)) > 1, "small drift does not replace the player's distance")
+	player_eye(C, P(409600, 941396, 120212))
+	pan(C, 409600, 409600)
+	R.StepView(C.globals.terrain) R.StepView(C.globals.terrain)
+	wanted = R.ViewStatus().wanted
+end
 -- A zoom-in while held at the edge is the player's: never pushed back out.
 pan(C, 409600, 600000)
 R.StepView(C.globals.terrain)
