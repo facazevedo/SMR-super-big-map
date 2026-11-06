@@ -194,7 +194,150 @@ function OverviewRender.StepSky(map)
 	return nil
 end
 
+-- The camera at the expanded zoom-out (owner request 2026-11-06, after the sky fix).
+-- 1. Vanilla keeps its camera over the terrain by geometry: the look-at point stays inside the play
+--    area and the camera is never more than 600 m from it, well inside the map's border ring. The
+--    mod's 5400 m zoom-out (and its full-map play area) let the eye leave the map, which shows the
+--    terrain's edge from outside as vertical streaks. The engine clamps only the look-at point
+--    (cameraRTS bounding box; measured), so while the view is not the overview the camera is pulled
+--    in along its own line of sight until the eye is back over the map, like a collision. The
+--    distance the player chose is remembered and given back as soon as the eye fits again.
+-- 2. Outside the overview hr.FarZ stays at vanilla's 7 km, so at the extended zoom the far part of
+--    the map was not drawn (a dark band above the terrain). Beyond vanilla's zoom range (600 m to
+--    the look-at point) FarZ ramps up to reach the farthest map corner by 1200 m; within vanilla's
+--    range it is vanilla's value. The overview keeps its own FarZ (Apply above).
+OverviewRender.VIEW_VANILLA_MAX_DIST_M = 600
+OverviewRender.VIEW_FARZ_RAMP_M = 600
+OverviewRender.VIEW_FARZ_STEP = 50000
+OverviewRender.VIEW_EYE_MARGIN = 0
+local VIEW_FARZ_KEY = "SuperBigMapZoomFarZ"
+
+local view_state = { wanted = false, set_dist = false, farz = false }
+
+local function ViewEnabled()
+	local value = Config.ZOOM_VIEW_BOUNDS
+	if value == nil then return true end
+	return value == true
+end
+
+-- Pure: the largest fraction t (min_t <= t <= 1) of the look-at -> eye segment that keeps the
+-- eye's ground position inside [margin, w - margin] x [margin, h - margin].
+function OverviewRender.EyeClampFactor(ex, ey, lx, ly, w, h, margin, min_t)
+	local t = 1.0
+	local function axis(e, l, lo, hi)
+		if e > hi and e ~= l then t = math.min(t, (hi - l) / (e - l)) end
+		if e < lo and e ~= l then t = math.min(t, (lo - l) / (e - l)) end
+	end
+	axis(ex + 0.0, lx + 0.0, margin, w - margin)
+	axis(ey + 0.0, ly + 0.0, margin, h - margin)
+	return math.max(t, min_t or 0.0)
+end
+
+-- Pure: the FarZ for an eye at (ex, ey, ez) that is dist from its look-at point, on a w x h map.
+-- vanilla_far within vanilla's zoom range; beyond it a ramp to the farthest map corner.
+function OverviewRender.ViewFarZ(ex, ey, ez, dist, w, h, vanilla_far, guim)
+	local vanilla_dist = OverviewRender.VIEW_VANILLA_MAX_DIST_M * guim
+	local k = (dist - vanilla_dist) / (OverviewRender.VIEW_FARZ_RAMP_M * guim)
+	if k <= 0 then return vanilla_far end
+	k = math.min(k, 1.0)
+	local far = 0
+	for _, c in ipairs({ { 0, 0 }, { w, 0 }, { 0, h }, { w, h } }) do
+		local dx, dy = c[1] - ex, c[2] - ey
+		far = math.max(far, math.sqrt(dx * dx + dy * dy + ez * ez))
+	end
+	if far <= vanilla_far then return vanilla_far end
+	local step = OverviewRender.VIEW_FARZ_STEP
+	local value = vanilla_far + k * (far - vanilla_far)
+	return math.floor((value + step - 1) / step) * step
+end
+
+local function RestoreViewFarZ()
+	local hr, table_api = Global("hr"), Global("table")
+	if view_state.farz and type(hr) == "table" and table_api and type(table_api.restore) == "function" then
+		pcall(table_api.restore, hr, VIEW_FARZ_KEY, true)
+	end
+	view_state.farz = false
+end
+
+-- One frame of the camera bounds and the far-plane distance. Returns the distance set, or nil.
+function OverviewRender.StepView(map)
+	if not ViewEnabled() then return nil end
+	local camera_api, rts = Global("camera"), Global("cameraRTS")
+	local is_overview = Global("IsOverviewMode")
+	if type(camera_api) ~= "table" or type(rts) ~= "table" or type(rts.GetPosLookAt) ~= "function"
+		or type(rts.SetCamera) ~= "function" then
+		return nil
+	end
+	-- The overview and camera transitions own the camera (and the overview its FarZ).
+	if (type(is_overview) == "function" and is_overview()) or Global("CameraTransitionThread")
+		or (type(rts.IsActive) == "function" and not rts.IsActive()) then
+		view_state.wanted, view_state.set_dist = false, false
+		return nil
+	end
+	local terrain_api = Global("terrain")
+	if type(terrain_api) ~= "table" or type(terrain_api.GetMapSize) ~= "function" then return nil end
+	local w, h = terrain_api.GetMapSize(map)
+	local eye = camera_api.GetEye()
+	local _, lookat = rts.GetPosLookAt()
+	if not (eye and lookat and type(w) == "number" and type(h) == "number") then return nil end
+	local ex, ey, ez = eye:x(), eye:y(), eye:z()
+	local lx, ly, lz = lookat:x(), lookat:y(), lookat:z()
+	local dx, dy, dz = ex - lx, ey - ly, ez - lz
+	local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+	local const_tbl = Global("const")
+	local guim = type(const_tbl) == "table" and type(const_tbl.Scale) == "table" and const_tbl.Scale.m or 100
+	local set = nil
+	if dist > 0 then
+		-- A distance we did not set is the player's choice (wheel, zoom animation, other code).
+		if not view_state.set_dist or math.abs(dist - view_state.set_dist) > 1 then
+			view_state.wanted = dist
+		end
+		local wanted = view_state.wanted
+		local s = wanted / dist
+		local min_t = math.min(1.0, 20 * guim / wanted) -- never closer than vanilla's zoom-in
+		local t = OverviewRender.EyeClampFactor(lx + dx * s, ly + dy * s, lx, ly, w, h,
+			OverviewRender.VIEW_EYE_MARGIN, min_t)
+		local target = wanted * t
+		if math.abs(target - dist) > 1 then
+			local f = target / dist
+			local point_fn = Global("point")
+			ex, ey, ez = math.floor(lx + dx * f + 0.5), math.floor(ly + dy * f + 0.5), math.floor(lz + dz * f + 0.5)
+			if type(point_fn) == "function" then rts.SetCamera(point_fn(ex, ey, ez), lookat, 0) end
+			dist = target
+			set = target
+		end
+		view_state.set_dist = dist
+	end
+	local hr, table_api = Global("hr"), Global("table")
+	if type(hr) == "table" and table_api and type(table_api.change) == "function" then
+		local base = view_state.farz and view_state.farz.base or hr.FarZ
+		if type(base) == "number" then
+			local farz = OverviewRender.ViewFarZ(ex, ey, ez, dist, w, h, base, guim)
+			if farz > base then
+				if not view_state.farz or view_state.farz.value ~= farz then
+					pcall(table_api.change, hr, VIEW_FARZ_KEY, { FarZ = farz })
+					view_state.farz = { base = base, value = farz }
+				end
+			elseif view_state.farz then
+				RestoreViewFarZ()
+			end
+		end
+	end
+	return set
+end
+
+function OverviewRender.StopView()
+	RestoreViewFarZ()
+	view_state.wanted, view_state.set_dist = false, false
+end
+
+function OverviewRender.ViewStatus()
+	return { wanted = view_state.wanted, set_dist = view_state.set_dist,
+		farz = view_state.farz and view_state.farz.value or false }
+end
+
 function OverviewRender.StopSky()
+	OverviewRender.StopView()
 	local thread = sky_state.thread
 	sky_state.thread, sky_state.map = false, false
 	local delete_thread = Global("DeleteThread")
@@ -213,7 +356,7 @@ end
 
 -- On for an expanded surface, off (lightmodel value restored) for every other map.
 function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
-	if not (SkyEnabled() and map and environment == "Surface" and is_expanded == true) then
+	if not ((SkyEnabled() or ViewEnabled()) and map and environment == "Surface" and is_expanded == true) then
 		OverviewRender.StopSky()
 		return false
 	end
@@ -224,7 +367,11 @@ function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
 	sky_state.map = map
 	sky_state.thread = create_thread(function()
 		while sky_state.map == map and Global("CurrentMap") == map do
-			if not Global("ChangingMap") then OverviewRender.StepSky(map) end
+			if not Global("ChangingMap") then
+				-- Camera first: the sky follows the eye where the view step leaves it.
+				OverviewRender.StepView(map)
+				if SkyEnabled() then OverviewRender.StepSky(map) end
+			end
 			wait_frame(1)
 		end
 		if sky_state.map == map then

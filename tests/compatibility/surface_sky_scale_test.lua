@@ -43,7 +43,7 @@ local function load_module(opts)
 	world.globals = globals
 	local SuperBigMap = {
 		Engine = { Global = function(name) return globals[name] end },
-		Config = { SURFACE_SKY_CLAMP = opts.enabled, OVERVIEW_FAR_Z = 12000000 },
+		Config = { SURFACE_SKY_CLAMP = opts.enabled, ZOOM_VIEW_BOUNDS = opts.view, OVERVIEW_FAR_Z = 12000000 },
 	}
 	local env = setmetatable({ SuperBigMap = SuperBigMap }, { __index = _G })
 	env._G = env
@@ -143,8 +143,13 @@ local n = #W.sets
 R.StopSky()
 check(#W.sets == n, "stopping twice sets nothing")
 do
-	local R2, W2 = load_module({ enabled = false })
-	check(R2.ApplySkyForMap(W2.surface, "Surface", true) == false and #W2.threads == 0, "configuration off: never started")
+	local R2, W2 = load_module({ enabled = false, view = false })
+	check(R2.ApplySkyForMap(W2.surface, "Surface", true) == false and #W2.threads == 0, "both features off: never started")
+	local R3, W3 = load_module({ enabled = false })
+	check(R3.ApplySkyForMap(W3.surface, "Surface", true) == true and #W3.threads == 1, "sky off, view on: the thread runs")
+	W3.eye_z = 1008 + 3 * H
+	step(W3)
+	check(#W3.sets == 0, "sky off: the planet scale is never set")
 end
 
 -- 5. Wiring.
