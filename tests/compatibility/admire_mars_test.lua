@@ -21,7 +21,7 @@ local function load_module(opts)
 	opts = opts or {}
 	local world = { real = 0, threads = {}, camera_calls = {}, props = { LookatDistZoomOut = 20000.0 }, overview = true, mars = true,
 		frozen = {}, destroyed = 0, eye = P(409600, -216156, 1037749), lookat = P(409600, 368640, 24852) }
-	world.hr = { NearZ = 1000, FarZ = 12000000 }
+	world.hr = { NearZ = 1000, FarZ = 12000000, Shadowmap = 1 }
 	-- The game's overview dialog class (its wheel and keys reach these methods).
 	world.exits, world.shortcuts = 0, 0
 	local overview_class = {
@@ -153,6 +153,9 @@ check(out.lookat == look0, "still looking at the same point")
 check(W4.frozen[1] == true, "the globe frozen for the animation")
 check(W4.props.LookatDistZoomOut == 20000 * 6 * 1.25, "the overview's distance cap raised for the animation")
 check(W4.hr.FarZ > 12000000, "the far plane raised so Mars is not cut off")
+-- reShadowmapMath.cpp(183) "p.z + edge.z*t - fMinHeight < 0.0015f" fired as the map started to hide
+-- (owner report 2026-11-07, "when I tried the second zoom out"; reproduced live, gone with this).
+check(W4.hr.Shadowmap == 0, "sun shadows off from the start of the stage (the engine's shadow maths cannot take its view volume)")
 check(A4.IsHidden() == false and W4.hr.NearZ == 1000, "the map still shown while it shrinks")
 run(W4, 1600)
 check(A4.IsHidden() == true and W4.hr.NearZ > 1000, "at the turn: the map hidden (the near plane past it)")
@@ -162,6 +165,7 @@ check(run(W4, 3000) == "dead", "the animation ends")
 local last = W4.camera_calls[#W4.camera_calls]
 check(W4.props.LookatDistZoomOut == 20000 and last.pos == eye0 and last.time == 0, "the cap given back (and the zoom re-applied)")
 check(W4.hr.FarZ == 12000000 and W4.frozen[#W4.frozen] == false and not A4.IsAnimating(), "far plane back, globe free")
+check(W4.hr.Shadowmap == 0, "shadows stay off while Mars is admired")
 A4.Step(true)
 local near_here = W4.hr.NearZ
 local far_map = 0
@@ -183,6 +187,7 @@ check(A4.IsHidden() == true and W4.hr.NearZ > 1000, "still hidden while the came
 run(W4, 300)
 check(A4.IsHidden() == false and W4.hr.NearZ == 1000, "at the turn: the map back (the game's near plane)")
 check(run(W4, 3000) == "dead" and W4.props.LookatDistZoomOut == 20000, "ends with everything given back")
+check(W4.hr.Shadowmap == 1, "shadows back with the map")
 
 -- 5. Leaving the overview mid-animation or while admiring: everything back at once.
 local A5, W5 = load_module()
@@ -191,8 +196,8 @@ A5.Toggle()
 run(W5, 400)
 W5.overview = false
 check(run(W5, 200) == "dead", "the animation stops as the overview is left")
-check(A5.IsHidden() == false and W5.hr.NearZ == 1000 and W5.hr.FarZ == 12000000 and W5.props.LookatDistZoomOut == 20000,
-	"near plane, far plane and the cap given back")
+check(A5.IsHidden() == false and W5.hr.NearZ == 1000 and W5.hr.FarZ == 12000000 and W5.props.LookatDistZoomOut == 20000
+	and W5.hr.Shadowmap == 1, "near plane, far plane, shadows and the cap given back")
 local calls = #W5.camera_calls
 check(W5.camera_calls[calls].time == 1600, "the camera left to the game (not moved again)")
 check(W5.frozen[#W5.frozen] == false, "the globe free")
@@ -203,14 +208,15 @@ run(W6, 4000)
 check(A6.IsHidden() == true, "admiring")
 W6.overview = false
 A6.Step(true)
-check(A6.IsHidden() == false and W6.hr.NearZ == 1000, "left the overview while admiring: the map's near plane back")
+check(A6.IsHidden() == false and W6.hr.NearZ == 1000 and W6.hr.Shadowmap == 1, "left the overview while admiring: the near plane and shadows back")
 local A7, W7 = load_module()
 A7.Step(true)
 A7.Toggle()
 run(W7, 4000)
 W7.hr.NearZ = 100 -- the game set its own near plane meanwhile (leaving the overview)
+W7.hr.Shadowmap = 2 -- and its own shadow setting
 A7.Restore()
-check(W7.hr.NearZ == 100, "a near plane the game set again is left to the game")
+check(W7.hr.NearZ == 100 and W7.hr.Shadowmap == 2, "values the game set again are left to the game")
 check(A7.RestoreVanillaBehavior() == true and not A7.IsHidden(), "mod off: the map back")
 
 -- 6. Wiring.

@@ -48,7 +48,7 @@ Admire.NEAR_MARGIN = 1.05 -- the near plane this far past the map's farthest poi
 Admire.GLOBE_MARGIN = 0.97 -- and at most this share of the way to the globe's nearest point
 
 local st = { hidden = false, animating = false, thread = false, near = false, near_old = false,
-	zoom_out = false, farz = false, farz_old = false }
+	zoom_out = false, farz = false, farz_old = false, shadows = false }
 
 local function Enabled()
 	local cfg = SuperBigMap.Config or {}
@@ -134,6 +134,26 @@ local function RestoreFarZ()
 	st.farz, st.farz_old = false, false
 end
 
+-- Sun shadows off for the whole stage (the animation and Mars admired). The engine's shadow maths
+-- cannot take the stage's view volume -- the camera six times as far, the far plane beyond Mars, the
+-- near plane past the map -- and MarsDebug raised reShadowmapMath.cpp(183) "p.z + edge.z*t - fMinHeight
+-- < 0.0015f" right as the map started to hide (owner report 2026-11-07, "when I tried the second zoom
+-- out"; reproduced: the one assert of a run, logged right after the hide). Nothing on screen needs a
+-- shadow then: the map is hidden and the globe draws its own light. The game's own switch
+-- (hr.Shadowmap, which its map tools also turn off), given back when the map returns.
+local function ShadowsOff()
+	local hr = Global("hr")
+	if type(hr) ~= "table" or st.shadows then return end
+	st.shadows = { old = hr.Shadowmap }
+	hr.Shadowmap = 0
+end
+
+local function RestoreShadows()
+	local hr = Global("hr")
+	if st.shadows and type(hr) == "table" and hr.Shadowmap == 0 then hr.Shadowmap = st.shadows.old end
+	st.shadows = false
+end
+
 local function RestoreZoom(eye, lookat)
 	local rts = Global("cameraRTS")
 	if st.zoom_out and type(rts) == "table" then
@@ -176,6 +196,7 @@ function Admire.Run(hide)
 	local far = Admire.PulledBack(XYZ(eye0), XYZ(look0), Admire.PULL_BACK)
 	local far_pt = pt(math.floor(far[1] + 0.5), math.floor(far[2] + 0.5), math.floor(far[3] + 0.5))
 	Freeze(true)
+	ShadowsOff()
 	local ok_props, props = pcall(rts.GetProperties, 1)
 	local zoom_out = ok_props and type(props) == "table" and tonumber(props.LookatDistZoomOut) or nil
 	if zoom_out then
@@ -207,6 +228,7 @@ function Admire.Run(hide)
 	end
 	RestoreFarZ()
 	Freeze(false)
+	if not st.hidden then RestoreShadows() end
 	st.animating = false
 	st.thread = false
 	return ok
@@ -230,6 +252,7 @@ function Admire.Restore()
 	RestoreZoom()
 	RestoreNear()
 	RestoreFarZ()
+	RestoreShadows()
 	if st.animating or st.hidden then Freeze(false) end
 	st.hidden, st.animating = false, false
 	return true
@@ -250,7 +273,7 @@ end
 function Admire.Step(available)
 	available = available == true and Enabled() and Available()
 	if not available then
-		if st.hidden or st.animating or st.near or st.zoom_out or st.farz then Admire.Restore() end
+		if st.hidden or st.animating or st.near or st.zoom_out or st.farz or st.shadows then Admire.Restore() end
 		return false
 	end
 	if st.hidden then
