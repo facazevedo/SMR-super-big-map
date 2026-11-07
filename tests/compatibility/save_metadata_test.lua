@@ -93,7 +93,8 @@ local ok = pcall(G6.OnMsg.GatherGameMetadata, meta())
 check(ok, "the handler is protected")
 
 -- 5. Wiring: loaded with the mod, after the modules it reads.
-check(mid:find('"Code/sbm_background_option.lua",\n\t\t"Code/sbm_save_metadata.lua",', 1, true), "in the load order")
+local bg_at, sm_at = mid:find('"Code/sbm_background_option.lua"', 1, true), mid:find('"Code/sbm_save_metadata.lua"', 1, true)
+check(bg_at and sm_at and bg_at < sm_at, "in the load order")
 check(read("items.lua"):find('"Code/sbm_save_metadata.lua"', 1, true), "a mod code item")
 local src = read("Code/sbm_save_metadata.lua")
 check(src:find('Engine.ChainOnMsg("GatherGameMetadata"', 1, true), "hooks the save's metadata message")

@@ -2,11 +2,15 @@
 --
 -- Owner request 2026-11-06: "an option above Max Zoom Level that will allow to choose which
 -- background? Classic or Mars ... in a drop down list", "remember to save the option that the
--- player chooses". What surrounds the map in the overview of an expanded surface:
---   Classic -- the overview as published (origin's 1213, before any overview sky work): the
---              lightmodel's own sky, untouched by this mod.
---   Mars    -- the map floating in front of a small Mars globe, among stars and the Milky Way
---              (sbm_overview_render), the default.
+-- player chooses", then "I want 3 options for background: classic, rotating mars, static mars".
+-- What surrounds the map in the overview of an expanded surface:
+--   Classic       -- the overview as published (origin's 1213, before any overview sky work): the
+--                    lightmodel's own sky, untouched by this mod.
+--   Rotating Mars -- the map in front of a Mars globe that turns once per sol, lit from the left.
+--   Static Mars   -- a still Mars globe with the colony's longitude in the middle, the sun circling
+--                    it (sbm_overview_render), the default ("the default should be mars": the Mars
+--                    background as first built was a still globe).
+-- A choice saved by 1230-1232 as "mars" reads as Static Mars.
 -- The choice is an account option (storage = "account", AccountStorage.Options, written by the
 -- options dialog's Apply), so it is remembered for every game and across restarts. Installed and
 -- removed with Max Zoom Level: only an expanded session lists it.
@@ -22,8 +26,10 @@ local Global = Engine.Global
 local BackgroundOption = {}
 BackgroundOption.OPTION_ID = "SuperBigMapOverviewBackground"
 BackgroundOption.CLASSIC = "classic"
-BackgroundOption.MARS = "mars"
-BackgroundOption.DEFAULT = BackgroundOption.MARS
+BackgroundOption.ROTATING = "mars_rotating"
+BackgroundOption.STATIC = "mars_static"
+BackgroundOption.LEGACY_MARS = "mars"
+BackgroundOption.DEFAULT = BackgroundOption.STATIC
 -- Max Zoom Level's SortKey is 5000: the page lists by SortKey, so this one comes first.
 BackgroundOption.SORT_KEY = 4900
 
@@ -42,7 +48,7 @@ end
 local function L(key) return SuperBigMap.Loc.Text(key) end
 
 local function Valid(value)
-	return value == BackgroundOption.CLASSIC or value == BackgroundOption.MARS
+	return value == BackgroundOption.CLASSIC or value == BackgroundOption.ROTATING or value == BackgroundOption.STATIC
 end
 
 -- The saved choice (the account's options), or the default when unset or unknown. Mod code cannot
@@ -56,19 +62,29 @@ function BackgroundOption.Get()
 		local ok, v = pcall(get, OPTION_ID)
 		if ok then value = v end
 	end
+	if value == BackgroundOption.LEGACY_MARS then return BackgroundOption.STATIC end
 	if Valid(value) then return value end
 	return BackgroundOption.DEFAULT
 end
 
+-- "classic", "rotating" or "static", for the overview.
+function BackgroundOption.Mode()
+	local value = BackgroundOption.Get()
+	if value == BackgroundOption.ROTATING then return "rotating" end
+	if value == BackgroundOption.STATIC then return "static" end
+	return "classic"
+end
+
 function BackgroundOption.IsMars()
-	return BackgroundOption.Get() == BackgroundOption.MARS
+	return BackgroundOption.Get() ~= BackgroundOption.CLASSIC
 end
 
 -- The drop-down's entries, in the current language (a function: re-read on every page build).
 function BackgroundOption.Items()
 	return {
 		{ value = BackgroundOption.CLASSIC, text = as_text(L("background_classic")) },
-		{ value = BackgroundOption.MARS, text = as_text(L("background_mars")) },
+		{ value = BackgroundOption.ROTATING, text = as_text(L("background_rotating")) },
+		{ value = BackgroundOption.STATIC, text = as_text(L("background_static")) },
 	}
 end
 

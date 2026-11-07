@@ -217,8 +217,9 @@ end
 -- 85 km). It is centred on the smallest circle of view that holds all four map corners, so the
 -- whole map sits on the globe and the globe sits a little low (the map is wider at the bottom),
 -- and it always stays below the map's lowest point. It is never saved (no gofPermanent), never
--- collides, selects or casts shadows, and is removed when the overview is left. It does not turn;
--- the sun's light moves over it (GlobeShade below).
+-- collides, selects or casts shadows, and is removed when the overview is left. With the mod's globe
+-- shader (sbm_globe_shader) it carries its own sun (Rotating / Static Mars below); without it the plain
+-- entity stands still in the scene's light (GlobeShade below).
 OverviewRender.SPACE_SKY_PLANET_RADIUS_M = 10
 OverviewRender.SPACE_SKY_ATMOSPHERE_HEIGHT_M = 1500
 OverviewRender.SPACE_SKY_MIN_STARS = 3.0
@@ -364,7 +365,8 @@ function OverviewRender.GlobePlacement(eye, corners, min_z, margin, gap_factor)
 	return nil
 end
 
-local globe_state = { objects = false, center = false, radius = false, shade = false }
+local globe_state = { objects = false, renderables = false, center = false, radius = false, shade = false,
+	angle = false, sun = false, mode = false, terraform_at = false, procedural_failed = false }
 
 -- Light on the globe (owner 2026-11-06: "for the planet to become dark, I would need to see the sun
 -- rotating and making shadows on the planet behind the scenario, while Mars would not rotate. the sun
@@ -418,14 +420,17 @@ function OverviewRender.GlobeShade(sun_sin)
 end
 
 function OverviewRender.HideGlobe()
-	local objects = globe_state.objects
-	globe_state.objects, globe_state.center, globe_state.radius, globe_state.shade = false, false, false, false
-	if not objects then return false end
+	local objects, renderables = globe_state.objects, globe_state.renderables
+	globe_state.objects, globe_state.renderables = false, false
+	globe_state.center, globe_state.radius, globe_state.shade = false, false, false
+	globe_state.angle, globe_state.sun, globe_state.mode, globe_state.terraform_at = false, false, false, false
 	local done, is_valid = Global("DoneObject"), Global("IsValid")
-	for i = #objects, 1, -1 do
-		local o = objects[i]
+	local function remove(o)
 		if type(done) == "function" and (type(is_valid) ~= "function" or is_valid(o)) then pcall(done, o) end
 	end
+	for _, r in ipairs(renderables or {}) do remove(r) end
+	if not objects then return false end
+	for i = #objects, 1, -1 do remove(objects[i]) end
 	return true
 end
 
@@ -442,7 +447,62 @@ function OverviewRender.GlobeScales(ratio)
 	return scales
 end
 
-local function CreateGlobe(map, center, radius)
+-- The two Mars backgrounds (owner 2026-11-06):
+--   Rotating Mars -- "the sun should shine only from one side and mars should rotate in the speed that
+--     when a day completes, the planet has fully rotated", "maybe the sun can shine from the left side",
+--     "at noon the sun should shine directly at the scenario's longitude". The sun stays on the left;
+--     Mars turns once per sol with game time (so with the chosen game speed), prograde, and at noon
+--     the colony's longitude faces the sun.
+--   Static Mars -- "the sun will translate and mars will stay static", "the longitude of mars in the
+--     center of the screen should be the longitude of the scenario", "at noon the sun should be
+--     shining exactly from my back". Mars stands with the colony's meridian facing the camera; the sun
+--     circles Mars's axis once per sol: from behind the camera at noon, from the left (west) at dusk,
+--     behind Mars at midnight, from the right (east) at dawn.
+-- Engine facts (measured live): rotating +a about +Z turns +X into +Y (an angle around the axis
+-- grows by a); on screen, with the overview camera looking along +Y, +X is to the LEFT; the PlanetMars
+-- model has its north pole on +Z and a point of longitude L (degrees east) at angle -L around the axis
+-- (PlanetObject.fx: atan2(y, x) against -longitude). g_CurrentMapParams.longitude is in degrees east
+-- (-120 at 120W) and is saved with the game.
+
+-- Pure: minute of the sol (0..1440) from the game clock's day start and game time.
+function OverviewRender.DayMinute(game_time, day_start, minute_ms)
+	if type(game_time) ~= "number" or type(day_start) ~= "number" or type(minute_ms) ~= "number" or minute_ms <= 0 then return nil end
+	return ((game_time - day_start) / minute_ms) % 1440
+end
+
+-- Pure: the globe's spin (degrees about +Z) for a mode, colony longitude (degrees east), minute of
+-- the sol, noon minute, and the camera's direction from the globe's centre (degrees around +Z).
+function OverviewRender.GlobeSpin(mode, longitude, minute, noon, camera_azimuth)
+	longitude = type(longitude) == "number" and longitude or 0
+	if mode == "rotating" then
+		-- The sun is on the left (+X, angle 0): the colony faces it at noon, then the near side moves
+		-- left to right on screen (Mars's eastward spin), i.e. the angle decreases with time.
+		if type(minute) ~= "number" or type(noon) ~= "number" then return longitude % 360 end
+		return (longitude - 360.0 * (minute - noon) / 1440) % 360
+	end
+	-- Static: the colony's meridian faces the camera.
+	return ((camera_azimuth or -90) + longitude) % 360
+end
+
+-- Pure: the direction the sun's light travels (world axes) for a mode. view is the unit direction
+-- from the eye to the globe's centre.
+function OverviewRender.GlobeSun(mode, view, minute, noon)
+	if mode == "rotating" then return { -1.0, 0.0, 0.0 } end -- from the left (+X) towards the right
+	if type(view) ~= "table" then return { -1.0, 0.0, 0.0 } end
+	if type(minute) ~= "number" or type(noon) ~= "number" then return { view[1], view[2], view[3] } end
+	-- The sun circles in the plane of the view and the screen's horizontal: along the view (from
+	-- behind the camera) at noon, towards the screen's right (from the left, the west) at dusk,
+	-- against the view (from behind Mars: the face seen goes dark) at midnight, from the right at
+	-- dawn. (Turning about Mars's own axis instead kept the steep noon height all sol and lit the
+	-- face seen at midnight: measured live at 06:22.) The screen's right is cross(+Z, view), which
+	-- is -X for the overview camera looking along +Y.
+	local a = math.rad(360.0 * (minute - noon) / 1440)
+	local right = Unit(Cross({ 0.0, 0.0, 1.0 }, view)) or { -1.0, 0.0, 0.0 }
+	local c, s = math.cos(a), math.sin(a)
+	return { view[1] * c + right[1] * s, view[2] * c + right[2] * s, view[3] * c + right[3] * s }
+end
+
+local function CreateGlobe(map, center, radius, procedural)
 	local place, pt = Global("PlaceObject"), Global("point")
 	local const_tbl = Global("const")
 	local bsphere = Global("GetEntityBSphere")
@@ -461,20 +521,65 @@ local function CreateGlobe(map, center, radius)
 		local o = place("Shapeshifter", nil, map)
 		if not o then break end
 		objects[#objects + 1] = o
-		o:ChangeEntity(i == #scales and OverviewRender.GLOBE_ENTITY or OverviewRender.GLOBE_LINK_ENTITY)
+		local leaf = i == #scales
+		o:ChangeEntity((leaf and not procedural) and OverviewRender.GLOBE_ENTITY or OverviewRender.GLOBE_LINK_ENTITY)
 		o:ClearEnumFlags(ef)
 		if const_tbl.gofPermanent then o:ClearGameFlags(const_tbl.gofPermanent) end
 		o:SetScale(scale)
-		if parent then parent:Attach(o) else o:SetPos(pt(math.floor(center[1] + 0.5), math.floor(center[2] + 0.5), math.floor(center[3] + 0.5))) end
+		if parent then parent:Attach(o) else
+			o:SetPos(pt(math.floor(center[1] + 0.5), math.floor(center[2] + 0.5), math.floor(center[3] + 0.5)))
+			o:SetAxis(pt(0, 0, 4096))
+		end
 		parent = o
 	end
 	globe_state.objects = objects
+	if procedural and parent then
+		local shader = SuperBigMap.GlobeShader
+		local ok, list = pcall(shader.Build, map, parent)
+		if ok and type(list) == "table" and #list > 0 then
+			globe_state.renderables = list
+		else
+			-- No shader globe: the plain entity, lit by the scene.
+			for _, r in ipairs(ok and list or {}) do pcall(Global("DoneObject"), r) end
+			parent:ChangeEntity(OverviewRender.GLOBE_ENTITY)
+			globe_state.procedural_failed = tostring(ok and "no meshes" or list)
+		end
+	end
 	return #objects == #scales
 end
 
 local function XYZ(p) return { p:x() + 0.0, p:y() + 0.0, p:z() + 0.0 } end
 
--- One overview frame of the globe: placed once, moved or resized only when the view changes.
+local function ColonyLongitude()
+	local params = Global("g_CurrentMapParams")
+	local v = type(params) == "table" and params.longitude or nil
+	return type(v) == "number" and v or 0
+end
+
+local function DayMinuteNow()
+	local game_time, const_tbl = Global("GameTime"), Global("const")
+	if type(game_time) == "function" and type(const_tbl) == "table" then
+		local m = OverviewRender.DayMinute(game_time(), Global("DayStart"), const_tbl.MinuteDuration)
+		if m then return m end
+	end
+	local tod = Global("GetTimeOfDay")
+	if type(tod) == "function" then
+		local ok, h, mi = pcall(tod)
+		if ok and type(h) == "number" then return h * 60 + (mi or 0) end
+	end
+	return nil
+end
+
+local function NoonMinute()
+	local hr = Global("hr")
+	if type(hr) == "table" and type(hr.TODSunriseTime) == "number" and type(hr.TODSunsetTime) == "number" then
+		return (hr.TODSunriseTime + hr.TODSunsetTime) / 2
+	end
+	return 720
+end
+
+-- One overview frame of the globe: placed once (again when the view or the mode changes), turned and
+-- lit for its mode.
 function OverviewRender.StepGlobe(map)
 	if not GlobeEnabled() then OverviewRender.HideGlobe() return nil end
 	local camera_api, terrain_api = Global("camera"), Global("terrain")
@@ -493,22 +598,49 @@ function OverviewRender.StepGlobe(map)
 	end
 	local center_z = terrain_api.GetHeight(map, pt(w // 2, h // 2)) or min_z
 	min_z = math.min(min_z, center_z) - 200 * Guim() -- below the map's corners and centre, with room
-	local center, radius = OverviewRender.GlobePlacement(XYZ(eye), corners, min_z, OverviewRender.GLOBE_MARGIN,
+	local eye3 = XYZ(eye)
+	local center, radius = OverviewRender.GlobePlacement(eye3, corners, min_z, OverviewRender.GLOBE_MARGIN,
 		OverviewRender.GLOBE_GAP_FACTOR)
 	if not center then OverviewRender.HideGlobe() return nil end
+	local mode = OverviewRender.BackgroundMode()
+	local shader = SuperBigMap.GlobeShader
+	local procedural = type(shader) == "table" and type(shader.Ensure) == "function" and shader.Ensure() == true
 	local moved = not globe_state.center or Len(Sub(center, globe_state.center)) > 100 * Guim()
 		or math.abs(radius - globe_state.radius) > 0.002 * radius
-	if moved or not globe_state.objects then
+	if moved or not globe_state.objects or globe_state.mode ~= mode then
 		OverviewRender.HideGlobe()
-		CreateGlobe(map, center, radius)
-		globe_state.center, globe_state.radius = center, radius
+		CreateGlobe(map, center, radius, procedural)
+		globe_state.center, globe_state.radius, globe_state.mode = center, radius, mode
 	end
 	local objects = globe_state.objects
-	local leaf = objects and objects[#objects]
-	local rgb = Global("RGB")
-	if leaf and type(rgb) == "function" then
+	local root, leaf = objects and objects[1], objects and objects[#objects]
+	local minute, noon = DayMinuteNow(), NoonMinute()
+	local to_eye = Sub(eye3, center)
+	local spin = OverviewRender.GlobeSpin(mode, ColonyLongitude(), minute, noon, math.deg(math.atan(to_eye[2], to_eye[1])))
+	local angle = math.floor(spin * 60 + 0.5) % 21600 -- arc-minutes
+	if root and angle ~= globe_state.angle then
+		root:SetAngle(angle, 0)
+		globe_state.angle = angle
+	end
+	local renderables = globe_state.renderables
+	if renderables then
+		local sun = OverviewRender.GlobeSun(mode, Unit(Sub(center, eye3)), minute, noon)
+		local last = globe_state.sun
+		if not last or Dot(sun, last) < 0.99999 then
+			pcall(shader.SetLight, renderables, sun, center, radius, Guim())
+			globe_state.sun = sun
+		end
+		local now = Global("RealTime")
+		now = type(now) == "function" and now() or 0
+		if not globe_state.terraform_at or now - globe_state.terraform_at > 5000 or now < globe_state.terraform_at then
+			pcall(shader.SetTerraform, renderables, shader.Terraform())
+			globe_state.terraform_at = now
+		end
+	elseif leaf and mode == "static" then
+		-- The plain globe (no shader): the scene's light, dark at night.
+		local rgb = Global("RGB")
 		local shade = OverviewRender.GlobeShade(SunHeightNow())
-		if shade ~= globe_state.shade then
+		if type(rgb) == "function" and shade ~= globe_state.shade then
 			leaf:SetColorModifier(rgb(shade, shade, shade))
 			globe_state.shade = shade
 		end
@@ -516,13 +648,19 @@ function OverviewRender.StepGlobe(map)
 	return center, radius
 end
 
--- Options -> Mods -> Super Big Map -> Background (sbm_background_option): Mars (the default) or
--- Classic. Read every frame, so a change applies as soon as the options are applied.
-function OverviewRender.MarsBackground()
+-- Options -> Mods -> Super Big Map -> Background (sbm_background_option): "classic", "rotating" or
+-- "static" (Static Mars without the option module). Read every frame, so a change applies as soon
+-- as the options are applied.
+function OverviewRender.BackgroundMode()
 	local option = SuperBigMap.BackgroundOption
-	if type(option) ~= "table" or type(option.IsMars) ~= "function" then return true end
-	local ok, mars = pcall(option.IsMars)
-	return not ok or mars == true
+	if type(option) ~= "table" or type(option.Mode) ~= "function" then return "static" end
+	local ok, mode = pcall(option.Mode)
+	if ok and (mode == "classic" or mode == "rotating" or mode == "static") then return mode end
+	return "static"
+end
+
+function OverviewRender.MarsBackground()
+	return OverviewRender.BackgroundMode() ~= "classic"
 end
 
 -- Classic: the zoom-out rule's planet scale goes back to the lightmodel's (the published overview

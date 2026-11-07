@@ -68,6 +68,10 @@ return {
 		'CodeFileName', "Code/sbm_background_option.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_globe_shader",
+		'CodeFileName', "Code/sbm_globe_shader.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_save_metadata",
 		'CodeFileName', "Code/sbm_save_metadata.lua",
 	}),

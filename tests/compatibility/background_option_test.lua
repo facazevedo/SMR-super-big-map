@@ -1,5 +1,6 @@
 -- Options -> Mods -> Super Big Map -> Background (owner 2026-11-06): a drop-down above Max Zoom Level
--- with Classic (the overview as published: the game's own sky) and Mars (the globe, the default),
+-- with Classic (the overview as published: the game's own sky), Rotating Mars and Static Mars (the
+-- default; "the default should be mars", and the first Mars background was a still globe),
 -- saved for the account (every game, across restarts), listed only in an expanded session,
 -- translated in the nine languages, wired into the lifecycle and the load order.
 local checks = 0
@@ -48,12 +49,17 @@ local B, W = load_module()
 
 -- 1. The choice and its default.
 check(B.OPTION_ID == "SuperBigMapOverviewBackground", "option id")
-check(B.CLASSIC == "classic" and B.MARS == "mars" and B.DEFAULT == "mars", "Classic or Mars; Mars by default")
-check(B.Get() == "mars" and B.IsMars() == true, "nothing saved: Mars")
+check(B.CLASSIC == "classic" and B.ROTATING == "mars_rotating" and B.STATIC == "mars_static", "three choices")
+check(B.DEFAULT == "mars_static", "Static Mars by default")
+check(B.Get() == "mars_static" and B.IsMars() == true and B.Mode() == "static", "nothing saved: Static Mars")
+W.account.Options[B.OPTION_ID] = "mars_rotating"
+check(B.Get() == "mars_rotating" and B.IsMars() and B.Mode() == "rotating", "the saved choice: Rotating Mars")
+W.account.Options[B.OPTION_ID] = "mars"
+check(B.Get() == "mars_static" and B.Mode() == "static", "1230-1232's saved Mars reads as Static Mars")
 W.account.Options[B.OPTION_ID] = "classic"
-check(B.Get() == "classic" and B.IsMars() == false, "the saved choice: Classic")
+check(B.Get() == "classic" and B.IsMars() == false and B.Mode() == "classic", "the saved choice: Classic")
 W.account.Options[B.OPTION_ID] = "space"
-check(B.Get() == "mars", "an unknown saved value: the default")
+check(B.Get() == "mars_static", "an unknown saved value: the default")
 W.account.Options[B.OPTION_ID] = nil
 
 local src = read("Code/sbm_background_option.lua")
@@ -67,13 +73,14 @@ for _, p in ipairs(W.globals.OptionsObject.properties) do if p.id == B.OPTION_ID
 check(prop.editor == "choice" and prop.category == "SuperBigMap", "a drop-down on Options -> Mods -> Super Big Map")
 check(prop.storage == "account", "saved for the account: every game, across restarts")
 check(prop.SortKey < 5000, "listed above Max Zoom Level (SortKey 5000)")
-check(prop.default == "mars" and prop.name == "U:Background", "default Mars, named Background")
+check(prop.default == "mars_static" and prop.name == "U:Background", "default Static Mars, named Background")
 local items = prop.items()
-check(#items == 2 and items[1].value == "classic" and items[1].text == "U:Classic" and items[2].value == "mars" and items[2].text == "U:Mars",
-	"two entries: Classic, Mars")
+check(#items == 3 and items[1].value == "classic" and items[1].text == "U:Classic"
+	and items[2].value == "mars_rotating" and items[2].text == "U:Rotating Mars"
+	and items[3].value == "mars_static" and items[3].text == "U:Static Mars", "three entries: Classic, Rotating Mars, Static Mars")
 check(prop.help_text():find("Classic", 1, true) and prop.help_text():find("saved for all your games", 1, true), "help text")
-check(W.live_obj.props_cache == false and W.live_obj[B.OPTION_ID] == "mars", "live options objects re-read the page")
-check(rawget(W.globals.OptionsObject, B.OPTION_ID) == "mars", "class default for later options objects")
+check(W.live_obj.props_cache == false and W.live_obj[B.OPTION_ID] == "mars_static", "live options objects re-read the page")
+check(rawget(W.globals.OptionsObject, B.OPTION_ID) == "mars_static", "class default for later options objects")
 local n = #W.globals.OptionsObject.properties
 check(B.AppendOption() == true and #W.globals.OptionsObject.properties == n, "idempotent")
 
@@ -81,7 +88,7 @@ check(B.AppendOption() == true and #W.globals.OptionsObject.properties == n, "id
 W.language = "French"
 B.RefreshLanguage()
 check(prop.name == "U:Arrière-plan", "French name")
-check(prop.items()[1].text == "U:Classique", "French entries")
+check(prop.items()[1].text == "U:Classique" and prop.items()[2].text == "U:Mars en rotation" and prop.items()[3].text == "U:Mars fixe", "French entries")
 W.globals.OnMsg.TranslationChanged()
 W.language = "Brazilian"
 W.globals.OnMsg.TranslationChanged()
@@ -97,7 +104,7 @@ check(B2.AppendOption() == false and not B2.IsInstalled(), "switched off: not li
 local _, _, S = load_module()
 for _, language in ipairs(S.Loc.LANGUAGES) do
 	local t = S.Loc.Strings[language]
-	for _, key in ipairs({ "background", "background_classic", "background_mars", "background_help" }) do
+	for _, key in ipairs({ "background", "background_classic", "background_rotating", "background_static", "background_help" }) do
 		check(type(t[key]) == "string" and #t[key] > 0, language .. ": " .. key)
 	end
 end

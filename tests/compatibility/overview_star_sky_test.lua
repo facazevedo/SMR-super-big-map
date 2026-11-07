@@ -35,7 +35,7 @@ local function load_module(opts)
 			StarsIntensity = 0.0, MilkyWayIntensity = 0.0, StarsRotation = 2000, StarsPoleAlt = 481 } }
 	local surface = { CurrentLightmodel = { opts.lightmodel or NOON } }
 	world.surface = surface
-	local const = { Scale = { m = 100 }, DayDuration = 720000, efCollision = 1, efApplyToGrids = 2, efSelectable = 4,
+	local const = { Scale = { m = 100 }, DayDuration = 720000, MinuteDuration = 500, efCollision = 1, efApplyToGrids = 2, efSelectable = 4,
 		efSunShadow = 8, efLightShadow = 16, gofPermanent = 32 }
 	local function place(class, _, map)
 		local o = { class = class, map = map, ef = 63, gof = 63, valid = true }
@@ -90,6 +90,8 @@ local function load_module(opts)
 		GetVisualSunDir = function() return -0.7, -0.46, -0.53 end,
 		RGB = function(r, g, b) return { r = r, g = g, b = b } end,
 		CurrentMap = surface,
+		g_CurrentMapParams = { longitude = -120, latitude = 45 },
+		DayStart = 0,
 	}
 	world.globals = globals
 	local SuperBigMap = {
@@ -97,7 +99,11 @@ local function load_module(opts)
 		Config = { SURFACE_SKY_CLAMP = opts.sky, ZOOM_FAR_TERRAIN = false, OVERVIEW_STAR_SKY = opts.space,
 			OVERVIEW_MARS_GLOBE = opts.globe, OVERVIEW_FAR_Z = 12000000 },
 		-- Options -> Mods -> Super Big Map -> Background (sbm_background_option).
-		BackgroundOption = { IsMars = function() return world.mars ~= false end },
+		BackgroundOption = {
+			IsMars = function() return world.mars ~= false end,
+			Mode = function() if world.mars == false then return "classic" end return world.mode or "static" end,
+		},
+		GlobeShader = opts.shader,
 	}
 	local env = setmetatable({ SuperBigMap = SuperBigMap }, { __index = _G })
 	env._G = env
@@ -208,13 +214,15 @@ for _, o in ipairs(Wd.objects) do
 	check(o.map == Wd.surface and o.gof & 32 == 0 and o.ef & 31 == 0, "never saved, never collides, selects or casts shadows")
 	check(o.scale > 100 and o.scale <= 2047, "scaled within the engine's cap")
 end
-check(root.angle == nil and leaf.angle == nil, "the globe is never turned")
+-- Static Mars on the plain globe: turned once so the colony's meridian (120W) faces the camera,
+-- then still. The camera is straight -Y from the globe (angle -90): -90 + (-120) = -210 = 150 deg.
+check(root.axis and root.axis.Z == 4096 and root.angle == 150 * 60 and leaf.angle == nil, "static: the colony's meridian faces the camera")
 check(leaf.color and leaf.color.r == 100 and leaf.color.g == 100 and leaf.color.b == 100, "day: lit by the game's sun as it is")
 check(Wd.params.StarsPoleAlt == 900 and Wd.params.StarsRotation == 3000, "overview: the Milky Way turned behind the globe")
 local made = #Wd.objects
 Wd.time = 360000 + 7200
 step(Wd)
-check(#Wd.objects == made and root.angle == nil and Wd.params.StarsRotation == 3000, "time passes: nothing turns, nothing re-created")
+check(#Wd.objects == made and root.angle == 150 * 60 and Wd.params.StarsRotation == 3000, "time passes: Mars stays put, nothing re-created")
 Wd.hour, Wd.minute = 2, 4
 step(Wd)
 check(leaf.color.r == 12 and #Wd.objects == made, "night: the face goes dark")
@@ -244,6 +252,99 @@ check(#rotations >= 2 and rotations[1] == 3000 and rotations[#rotations] == 2000
 for k = 2, #rotations - 1 do check(rotations[k] == 3000, "the star field never moves in the overview") end
 check(Wd.params.StarsPoleAlt == 481, "leaving: the lightmodel's pole")
 Wd.globals.CameraTransitionThread, Wd.overview = nil, false
+
+-- 5a. Rotating Mars and Static Mars (owner 2026-11-06), the pure rules.
+-- The minute of the sol from the game clock's day start.
+check(R.DayMinute(540000 + 29 * 500, 540000, 500) == 29, "29 game minutes after midnight")
+check(R.DayMinute(540000 + 1440 * 500 + 30 * 500, 540000, 500) == 30, "wraps at the next midnight")
+check(R.DayMinute(1, nil, 500) == nil, "no day start: none")
+-- Rotating: at noon the colony's longitude faces the sun (on the left, +X, angle 0); one turn per
+-- sol, the near side moving left to right (the angle decreases).
+local L = -120
+local function colony_angle(spin) return (-L + spin) % 360 end -- the colony sits at -L on the model
+check(colony_angle(R.GlobeSpin("rotating", L, 720, 720)) == 0, "rotating, noon: the colony faces the sun")
+check(colony_angle(R.GlobeSpin("rotating", L, 1080, 720)) == 270, "rotating, dusk: the colony faces the camera (-90)")
+check(colony_angle(R.GlobeSpin("rotating", L, 0, 720)) == 180, "rotating, midnight: the colony on the far right, in the dark")
+check(colony_angle(R.GlobeSpin("rotating", L, 360, 720)) == 90, "rotating, dawn: the colony behind, coming round")
+check(math.abs(R.GlobeSpin("rotating", L, 720 + 1440, 720) - R.GlobeSpin("rotating", L, 720, 720)) < 1e-9, "one full turn per sol")
+local a1, a2 = R.GlobeSpin("rotating", L, 800, 720), R.GlobeSpin("rotating", L, 801, 720)
+check(math.abs(((a1 - a2) % 360) - 0.25) < 1e-9, "a quarter degree per game minute, driven by game time (so by game speed)")
+-- Static: the colony's meridian faces the camera, whatever the time.
+check(colony_angle(R.GlobeSpin("static", L, 0, 720, -90)) == 270 and colony_angle(R.GlobeSpin("static", L, 900, 720, -90)) == 270,
+	"static: the colony's longitude in the middle, all sol")
+check((-70 + R.GlobeSpin("static", 70, 0, 720, -90)) % 360 == 270, "a colony at 70E: its own longitude faces the camera")
+check(R.GlobeSpin("static", 70, 0, 720, -90) ~= R.GlobeSpin("static", L, 0, 720, -90), "a different longitude turns Mars differently")
+-- The sun on the globe (the direction its light travels; +X is the screen's left).
+local function near(a, b) return math.abs(a[1] - b[1]) < 1e-9 and math.abs(a[2] - b[2]) < 1e-9 and math.abs(a[3] - b[3]) < 1e-9 end
+check(near(R.GlobeSun("rotating", nil, 0, 720), { -1, 0, 0 }) and near(R.GlobeSun("rotating", nil, 900, 720), { -1, 0, 0 }),
+	"rotating: always from the left")
+local V = { 0, 0.5, -math.sqrt(0.75) }
+check(near(R.GlobeSun("static", V, 720, 720), V), "static, noon: exactly from behind the camera")
+check(near(R.GlobeSun("static", V, 1080, 720), { -1, 0, 0 }), "static, dusk: from the left (west)")
+check(near(R.GlobeSun("static", V, 0, 720), { 0, -0.5, math.sqrt(0.75) }), "static, midnight: from behind Mars (the face seen is dark)")
+check(near(R.GlobeSun("static", V, 360, 720), { 1, 0, 0 }), "static, dawn: from the right (east)")
+local seen = { -V[1], -V[2], -V[3] } -- the face the camera sees
+local function lit(sun) return -(sun[1] * seen[1] + sun[2] * seen[2] + sun[3] * seen[3]) end
+check(lit(R.GlobeSun("static", V, 0, 720)) < 0, "static, midnight: the face seen is not lit (measured live: it was, turning about +Z)")
+
+-- 5a'. The shader globe in the frame thread: built from the globe shader, turned and lit per mode.
+do
+	local calls = { built = 0, light = {}, terraform = 0 }
+	local fake = {
+		Ensure = function() return true end,
+		Build = function(map, parent)
+			calls.built = calls.built + 1
+			calls.parent = parent
+			return { { valid = true, kind = "proc" }, { valid = true, kind = "proc" } }
+		end,
+		SetLight = function(list, sun, center, radius, guim) calls.light[#calls.light + 1] = { sun = sun, n = #list, radius = radius, guim = guim } end,
+		Terraform = function() return { water = 0, vegetation = 0, temperature = 0, atmosphere = 0 } end,
+		SetTerraform = function() calls.terraform = calls.terraform + 1 end,
+	}
+	local Rs, Ws = load_module({ shader = fake })
+	Ws.globals.RealTime = function() return Ws.real or 0 end
+	Ws.mode = "rotating"
+	Rs.ApplySkyForMap(Ws.surface, "Surface", true)
+	Ws.overview = true
+	Ws.time = 720 * 500 -- noon
+	step(Ws)
+	check(calls.built == 1 and live(Ws) == 3, "rotating: the chain plus the shader meshes")
+	local leaf_s = Ws.objects[3]
+	check(leaf_s.entity == "InvisibleObject" and calls.parent == leaf_s, "the plain entity is hidden; the meshes hang on the chain's end")
+	check(#calls.light == 1 and near(calls.light[1].sun, { -1, 0, 0 }) and calls.light[1].n == 2 and calls.light[1].guim == 100,
+		"rotating: lit from the left, in metres")
+	check(calls.terraform == 1, "the colony's terraforming on the globe")
+	check(Ws.objects[1].angle == 240 * 60, "rotating, noon: turned by -120 (= 240) deg, so 120W faces the sun")
+	Ws.time = 1080 * 500
+	step(Ws)
+	check(Ws.objects[1].angle == 150 * 60 and #calls.light == 1, "rotating, dusk: a quarter turn on (-210 = 150 deg); the sun did not move")
+	check(leaf_s.color == nil, "the shader globe takes no colour modifier")
+	Ws.real = 6000
+	step(Ws)
+	check(calls.terraform == 2, "terraforming refreshed every few seconds")
+	Ws.mode = "static"
+	step(Ws)
+	check(calls.built == 2 and Ws.objects[1].angle ~= nil, "switching mode builds the globe again")
+	check(#calls.light == 2 and math.abs(calls.light[2].sun[1] + 1) < 1e-6, "static at dusk: from the left")
+	Ws.time = 0
+	step(Ws)
+	check(#calls.light == 3 and calls.light[3].sun[3] > 0, "static at midnight: the light comes up from behind Mars")
+	Ws.globals.CameraTransitionThread = {}
+	step(Ws)
+	check(live(Ws) == 0, "leaving the overview removes the chain and the shader meshes")
+	-- No shader (or it failed): the plain globe, Static Mars shaded at night.
+	local nofake = { Ensure = function() return false, "test" end }
+	local Rn, Wn = load_module({ shader = nofake })
+	Rn.ApplySkyForMap(Wn.surface, "Surface", true)
+	Wn.overview = true
+	step(Wn)
+	check(live(Wn) == 3 and Wn.objects[3].entity == "PlanetMars", "no shader: the plain globe")
+	local broken = { Ensure = function() return true end, Build = function() error("engine refused") end }
+	local Rb, Wb = load_module({ shader = broken })
+	Rb.ApplySkyForMap(Wb.surface, "Surface", true)
+	Wb.overview = true
+	check(step(Wb) == "suspended" and Wb.objects[3].entity == "PlanetMars", "a failing build falls back to the plain globe")
+end
 
 -- 5b. Background: Classic is the overview as published (the game's own sky, no globe); the choice
 -- applies on the next frame, both ways.
@@ -325,6 +426,7 @@ check(config:find("config.OverviewMarsGlobe = true", 1, true) and config:find("C
 local src = read("Code/sbm_overview_render.lua"):gsub("\r\n", "\n")
 check(src:find("\tOverviewRender.RestoreSpaceSky(Global(\"CurrentMap\"))\n", 1, true), "stopping the thread restores the sky")
 check(src:find("pcall(OverviewRender.StepGlobe, map)", 1, true), "the globe step is protected")
+check(src:find("local ok, list = pcall(shader.Build, map, parent)", 1, true), "building the shader globe is protected")
 check(not src:find("GetHeight(pt(", 1, true), "terrain heights always name the map (release raises without it)")
 check(src:find("if OverviewRender.MarsBackground() then\n\t\t\t\t\t\tOverviewRender.StepSpaceSky(map)", 1, true), "the globe and star sky only with the Mars background")
 

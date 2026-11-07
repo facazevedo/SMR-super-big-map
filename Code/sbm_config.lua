@@ -162,6 +162,9 @@ config.ZoomFarTerrain = true
 -- Code/sbm_overview_render.lua.
 config.OverviewStarSky = true
 config.OverviewMarsGlobe = true
+-- The globe's own shader (GlobeShaders/SbmPlanet.fx), so Rotating / Static Mars carry their own sun
+-- while the map keeps the game's light. Off: the plain globe in the scene's light.
+config.OverviewGlobeShader = true
 -- Options -> Mods -> Super Big Map: the mod's options page (Max Zoom Level), reached from the
 -- shared Mods list like Mute Notifications and Flood. See Code/sbm_mods_menu.lua.
 config.EnableModsMenu = true
@@ -1100,6 +1103,7 @@ C.SURFACE_SKY_CLAMP = as_bool(config.SurfaceSkyClamp)
 C.ZOOM_FAR_TERRAIN = as_bool(config.ZoomFarTerrain)
 C.OVERVIEW_STAR_SKY = as_bool(config.OverviewStarSky)
 C.OVERVIEW_MARS_GLOBE = as_bool(config.OverviewMarsGlobe)
+C.OVERVIEW_GLOBE_SHADER = as_bool(config.OverviewGlobeShader)
 C.ENABLE_MODS_MENU = as_bool(config.EnableModsMenu)
 C.HIDE_OVERVIEW_CURTAINS = as_bool(config.HideOverviewCurtains)
 
