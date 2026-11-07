@@ -188,6 +188,10 @@ local function NormalizeVanillaRuntimeState(map, reason)
 	if zoom_option and type(zoom_option.RestoreVanillaBehavior) == "function" then
 		zoom_option.RestoreVanillaBehavior()
 	end
+	local background_option = SuperBigMap.BackgroundOption
+	if background_option and type(background_option.RestoreVanillaBehavior) == "function" then
+		background_option.RestoreVanillaBehavior()
+	end
 	local elevator_button = SuperBigMap.PlaceElevatorButton
 	if elevator_button and type(elevator_button.Hide) == "function" then
 		SafeCall(elevator_button.Hide)
@@ -486,6 +490,8 @@ function Lifecycle.Apply(map, rebuild, skip_buildable_rebuild)
 	-- (idempotent): Options -> Mods -> Super Big Map then lists it, after a new game or a load.
 	local zoom_option = SuperBigMap.ZoomOption
 	if zoom_option and type(zoom_option.ApplyModBehavior) == "function" then SafeCall(zoom_option.ApplyModBehavior) end
+	local background_option = SuperBigMap.BackgroundOption
+	if background_option and type(background_option.ApplyModBehavior) == "function" then SafeCall(background_option.ApplyModBehavior) end
 	local mods_menu = SuperBigMap.ModsMenu
 	if mods_menu and type(mods_menu.Apply) == "function" then SafeCall(mods_menu.Apply, "Lifecycle.Apply") end
 	ApplyUndergroundDarknessState(map)
@@ -538,6 +544,7 @@ local APPLY_ORDER = {
 	"OverviewCurtains",
 	"OverviewRender",
 	"ZoomOption",
+	"BackgroundOption",
 	"ModsMenu",
 	"ZoomPlusIntegration",
 	"MapBounds",
@@ -555,6 +562,7 @@ local RESTORE_ORDER = {
 	"MapBounds",
 	"ZoomPlusIntegration",
 	"ModsMenu",
+	"BackgroundOption",
 	"ZoomOption",
 	"OverviewRender",
 	"OverviewCurtains",

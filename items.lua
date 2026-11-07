@@ -64,6 +64,14 @@ return {
 		'CodeFileName', "Code/sbm_zoom_option.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_background_option",
+		'CodeFileName', "Code/sbm_background_option.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_save_metadata",
+		'CodeFileName', "Code/sbm_save_metadata.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_mods_menu",
 		'CodeFileName', "Code/sbm_mods_menu.lua",
 	}),

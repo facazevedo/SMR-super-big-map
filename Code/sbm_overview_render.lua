@@ -194,23 +194,58 @@ function OverviewRender.StepSky(map)
 	return nil
 end
 
--- Stars and the Milky Way around the map in the overview (owner request 2026-11-06: "I want the
--- sky to show stars and the galaxies when in overview mode", like the Invisible Terrain mod's
--- asteroid belt). The overview camera looks steeply down, so past the map's edge it sees the sky
--- below the horizon: the simulated planet and the near-black ground under the haze. The asteroid
--- lightmodel shows space there because its camera is far above a small planet (planet scale 10,
--- radius 100 km). While the expanded surface is in the overview (camera settled), the same two
--- values put the simulated camera in space, and stars / Milky Way are at least vanilla's night
--- strength (TheMartian/ColdWave nights: 3 and 7), day or night. Only the sky changes; the
--- lightmodel itself (terrain light, colors, time of day) stays. Measured at noon, 45S120W: a dark
--- surround (rgb 21,30,37) became a star field. Leaving the overview hands every value back.
-OverviewRender.SPACE_SKY_PLANET_SCALE = 10
-OverviewRender.SPACE_SKY_PLANET_RADIUS_M = 100000
+-- The overview of an expanded surface: a hazy map floating in front of a small Mars, with stars
+-- and the Milky Way around it, day or night (owner requests 2026-11-06, after the Invisible Terrain
+-- mod's asteroid belt: "show the stars and galaxies when in overview mode", then "bring the haze
+-- back while showing the stars", then "a small Mars in the background with the floating terrain as
+-- if it were a snippet zoomed of the terrain", "completely inside the image of the planet", "a bit
+-- down").
+--
+-- Sky. The overview camera looks steeply down, so past the map's edge it sees the sky below the
+-- horizon, which the physically based sky draws as its simulated planet: dark ground under haze.
+-- Three values change, only while the overview is settled: the simulated planet shrinks to 10 m
+-- (it no longer blocks those rays), the simulated atmosphere is 1.5 km deep instead of 10 km (rays
+-- into space cross little air, so space stays near black, while the short path to the terrain still
+-- carries the haze), and stars / Milky Way are at least vanilla's night strength (3 / 7). The planet
+-- scale keeps the zoom-out rule above (SkyScaleFor), so the haze on the map is the zoomed-out one.
+-- Measured at noon, 45S120W: terrain colour saturation 58 (1227: 67-79, hazy; 1228's space sky: 72),
+-- space luma 37 with a full star field (1227: no stars). 1228's asteroid values (scale 10, 100 km
+-- planet) showed the stars but took the haze away; radius 10 m alone left space dusty brown.
+--
+-- Mars. The game's PlanetMars globe (the colony-site screen's, 10 m across) is placed far behind
+-- the map, inside a chain of scaled objects (one object scales to at most 2047%, three nest to
+-- 85 km). It is centred on the smallest circle of view that holds all four map corners, so the
+-- whole map sits on the globe and the globe sits a little low (the map is wider at the bottom),
+-- and it always stays below the map's lowest point. It is never saved (no gofPermanent), never
+-- collides, selects or casts shadows, and is removed when the overview is left. It does not turn;
+-- the sun's light moves over it (GlobeShade below).
+OverviewRender.SPACE_SKY_PLANET_RADIUS_M = 10
+OverviewRender.SPACE_SKY_ATMOSPHERE_HEIGHT_M = 1500
 OverviewRender.SPACE_SKY_MIN_STARS = 3.0
 OverviewRender.SPACE_SKY_MIN_MILKY_WAY = 7.0
+-- The Milky Way beside the globe (owner 2026-11-06: "why I don't see the milky way in the sky behind
+-- mars", "the star field doesn't need to move"). The band is fixed in the game's sky (pole altitude
+-- 48.1 deg, rotation 200.0 deg in every Martian lightmodel) and fell behind the globe or out of the
+-- overview's view. A sweep of 18 orientations at night (45S120W) put it on both sides of the globe,
+-- crossing diagonally behind Mars, at pole altitude 90.0 deg and rotation 300.0 deg (tenths of a
+-- degree below). Fixed: the star field does not move.
+OverviewRender.SPACE_SKY_STARS_POLE_ALT = 900
+OverviewRender.SPACE_SKY_STARS_ROTATION = 3000
+OverviewRender.GLOBE_ENTITY = "PlanetMars"
+OverviewRender.GLOBE_LINK_ENTITY = "InvisibleObject"
+OverviewRender.GLOBE_LEVELS = 3
+OverviewRender.GLOBE_MAX_SCALE = 2047
+OverviewRender.GLOBE_MARGIN = 1.04 -- the corners' angle from the globe's centre, plus 4%
+OverviewRender.GLOBE_GAP_FACTOR = 1.5 -- globe surface behind the map: 1.5 x the eye's distance to it
 
 local function SpaceSkyEnabled()
 	local value = Config.OVERVIEW_STAR_SKY
+	if value == nil then return true end
+	return value == true
+end
+
+local function GlobeEnabled()
+	local value = Config.OVERVIEW_MARS_GLOBE
 	if value == nil then return true end
 	return value == true
 end
@@ -226,19 +261,26 @@ local function NumberProperty(lm, id)
 	return type(value) == "number" and value or nil
 end
 
--- Pure: { {param, lightmodel value, overview value}, ... } for a lightmodel, or nil.
-function OverviewRender.SpaceSkyParams(lm, guim)
+-- Pure: { {param, lightmodel value, overview value}, ... } for a lightmodel, or nil. zoom_scale is
+-- the zoom-out rule's planet scale for the current eye (nil: the lightmodel's own).
+function OverviewRender.SpaceSkyParams(lm, guim, zoom_scale)
 	local scale = NumberProperty(lm, "atmosphere_planet_scale")
 	local radius = NumberProperty(lm, "atmosphere_planet_radius")
-	if not scale or not radius then return nil end
+	local height = NumberProperty(lm, "atmosphere_height")
+	if not scale or not radius or not height then return nil end
 	local stars = NumberProperty(lm, "stars_intensity") or 0.0
 	local milky_way = NumberProperty(lm, "mw_intensity") or 0.0
+	local pole_alt = NumberProperty(lm, "stars_pole_alt") or 481
+	local rotation = NumberProperty(lm, "stars_rotation") or 0
 	return {
-		{ "AtmospherePlanetScale", scale, OverviewRender.SPACE_SKY_PLANET_SCALE },
-		-- The lightmodel stores the radius in game units; the scene parameter is in metres.
+		{ "AtmospherePlanetScale", scale, zoom_scale or scale },
+		-- The lightmodel stores lengths in game units; the scene parameters are in metres.
 		{ "AtmospherePlanetRadius", math.floor(radius / guim + 0.5), OverviewRender.SPACE_SKY_PLANET_RADIUS_M },
+		{ "AtmosphereHeight", math.floor(height / guim + 0.5), OverviewRender.SPACE_SKY_ATMOSPHERE_HEIGHT_M },
 		{ "StarsIntensity", stars, math.max(stars, OverviewRender.SPACE_SKY_MIN_STARS) },
 		{ "MilkyWayIntensity", milky_way, math.max(milky_way, OverviewRender.SPACE_SKY_MIN_MILKY_WAY) },
+		{ "StarsPoleAlt", pole_alt, OverviewRender.SPACE_SKY_STARS_POLE_ALT },
+		{ "StarsRotation", rotation, OverviewRender.SPACE_SKY_STARS_ROTATION },
 	}
 end
 
@@ -260,12 +302,228 @@ local function Guim()
 	return type(const_tbl) == "table" and type(const_tbl.Scale) == "table" and const_tbl.Scale.m or 100
 end
 
--- One overview frame: the space sky, re-set whenever a lightmodel blend moved a value back.
+-- Vectors as {x, y, z} number tables (floats), for the pure placement maths.
+local function Sub(a, b) return { a[1] - b[1], a[2] - b[2], a[3] - b[3] } end
+local function Add(a, b) return { a[1] + b[1], a[2] + b[2], a[3] + b[3] } end
+local function Mul(a, k) return { a[1] * k, a[2] * k, a[3] * k } end
+local function Dot(a, b) return a[1] * b[1] + a[2] * b[2] + a[3] * b[3] end
+local function Cross(a, b) return { a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1] } end
+local function Len(a) return math.sqrt(Dot(a, a)) end
+local function Unit(a) local l = Len(a); if l <= 0 then return nil end return Mul(a, 1.0 / l) end
+local function Angle(a, b) return math.acos(math.max(-1.0, math.min(1.0, Dot(a, b)))) end
+
+-- Pure: the narrowest cone from the eye that holds every direction (unit vectors): its axis and
+-- half-angle. Candidates are the cones through two directions (axis halfway) and through three
+-- (axis equally far from all three); the narrowest one containing all wins.
+function OverviewRender.EnclosingCone(dirs)
+	local best_axis, best_angle = nil, math.huge
+	local function try(axis)
+		if not axis then return end
+		local angle = 0
+		for _, d in ipairs(dirs) do angle = math.max(angle, Angle(axis, d)) end
+		if angle < best_angle - 1e-9 then best_axis, best_angle = axis, angle end
+	end
+	for i = 1, #dirs do
+		for j = i + 1, #dirs do
+			try(Unit(Add(dirs[i], dirs[j])))
+			for k = j + 1, #dirs do
+				local n = Unit(Cross(Sub(dirs[j], dirs[i]), Sub(dirs[k], dirs[i])))
+				if n then
+					if Dot(n, dirs[i]) < 0 then n = Mul(n, -1) end
+					try(n)
+				end
+			end
+		end
+	end
+	return best_axis, best_angle
+end
+
+-- Pure: where the globe goes for an eye and the map's corners ({x, y, z}, game units). min_z is the
+-- map's lowest point. Returns centre {x, y, z} and radius, or nil.
+function OverviewRender.GlobePlacement(eye, corners, min_z, margin, gap_factor)
+	local dirs = {}
+	for _, c in ipairs(corners) do
+		local d = Unit(Sub(c, eye))
+		if not d then return nil end
+		dirs[#dirs + 1] = d
+	end
+	local axis, angle = OverviewRender.EnclosingCone(dirs)
+	if not axis or axis[3] >= 0 then return nil end -- the globe must lie below the eye
+	local half = math.min(angle * margin, math.rad(80))
+	local s = math.sin(half)
+	-- Distance along the axis down to the map's level, then the gap behind it.
+	local to_map = (eye[3] - min_z) / -axis[3]
+	local gap = to_map * gap_factor
+	for _ = 1, 40 do
+		local L = (to_map + gap) / (1 - s) -- the near surface is at to_map + gap
+		local R = L * s
+		local center = Add(eye, Mul(axis, L))
+		if center[3] + R < min_z then return center, R end
+		gap = gap * 1.25 -- the globe would reach up into the map: push it further back
+	end
+	return nil
+end
+
+local globe_state = { objects = false, center = false, radius = false, shade = false }
+
+-- Light on the globe (owner 2026-11-06: "for the planet to become dark, I would need to see the sun
+-- rotating and making shadows on the planet behind the scenario, while Mars would not rotate. the sun
+-- would translate instead"). The globe stands still. By day the game's own sun lights it from its
+-- real direction, so the lit side follows the sun across the sol (east half at dawn, the face at
+-- noon, west at dusk: seen live). At night the game lights the scene with its night light from
+-- above, which lit the whole face blue; the real sun is then below the horizon, behind Mars, so the
+-- face turns dark: a colour modifier follows the sun's height (GetVisualSunDir, the direction to the
+-- sun) from full light at +3 degrees down to the night shade at -7 degrees. 100 is the engine's
+-- neutral modifier (RGB 100,100,100, read from the game).
+OverviewRender.GLOBE_NIGHT_SHADE = 12
+OverviewRender.GLOBE_SHADE_FULL_SIN = 0.05 -- about +3 degrees
+OverviewRender.GLOBE_SHADE_DARK_SIN = -0.12 -- about -7 degrees
+
+-- Pure: the modifier level (GLOBE_NIGHT_SHADE..100) for the sine of the sun's height.
+function OverviewRender.GlobeShade(sun_sin)
+	if type(sun_sin) ~= "number" then return 100 end
+	local lo, hi = OverviewRender.GLOBE_SHADE_DARK_SIN, OverviewRender.GLOBE_SHADE_FULL_SIN
+	local t = math.max(0.0, math.min(1.0, (sun_sin - lo) / (hi - lo)))
+	t = t * t * (3 - 2 * t)
+	local floor = OverviewRender.GLOBE_NIGHT_SHADE
+	return math.floor(floor + (100 - floor) * t + 0.5)
+end
+
+function OverviewRender.HideGlobe()
+	local objects = globe_state.objects
+	globe_state.objects, globe_state.center, globe_state.radius, globe_state.shade = false, false, false, false
+	if not objects then return false end
+	local done, is_valid = Global("DoneObject"), Global("IsValid")
+	for i = #objects, 1, -1 do
+		local o = objects[i]
+		if type(done) == "function" and (type(is_valid) ~= "function" or is_valid(o)) then pcall(done, o) end
+	end
+	return true
+end
+
+-- Per-level scale (percent) for a total ratio, the fewest levels within the engine's cap.
+function OverviewRender.GlobeScales(ratio)
+	local levels = 1
+	while levels < OverviewRender.GLOBE_LEVELS and 100.0 * ratio ^ (1.0 / levels) > OverviewRender.GLOBE_MAX_SCALE do
+		levels = levels + 1
+	end
+	local per = math.floor(100.0 * ratio ^ (1.0 / levels) + 0.5)
+	if per > OverviewRender.GLOBE_MAX_SCALE or per < 1 then return nil end
+	local scales = {}
+	for i = 1, levels do scales[i] = per end
+	return scales
+end
+
+local function CreateGlobe(map, center, radius)
+	local place, pt = Global("PlaceObject"), Global("point")
+	local const_tbl = Global("const")
+	local bsphere = Global("GetEntityBSphere")
+	if type(place) ~= "function" or type(pt) ~= "function" or type(const_tbl) ~= "table" then return false end
+	local entity_radius = 1000
+	if type(bsphere) == "function" then
+		local ok, _, r = pcall(bsphere, OverviewRender.GLOBE_ENTITY)
+		if ok and type(r) == "number" and r > 0 then entity_radius = r end
+	end
+	local scales = OverviewRender.GlobeScales(radius / entity_radius)
+	if not scales then return false end
+	local ef = (const_tbl.efCollision or 0) + (const_tbl.efApplyToGrids or 0) + (const_tbl.efSelectable or 0)
+		+ (const_tbl.efSunShadow or 0) + (const_tbl.efLightShadow or 0)
+	local objects, parent = {}, false
+	for i, scale in ipairs(scales) do
+		local o = place("Shapeshifter", nil, map)
+		if not o then break end
+		objects[#objects + 1] = o
+		o:ChangeEntity(i == #scales and OverviewRender.GLOBE_ENTITY or OverviewRender.GLOBE_LINK_ENTITY)
+		o:ClearEnumFlags(ef)
+		if const_tbl.gofPermanent then o:ClearGameFlags(const_tbl.gofPermanent) end
+		o:SetScale(scale)
+		if parent then parent:Attach(o) else o:SetPos(pt(math.floor(center[1] + 0.5), math.floor(center[2] + 0.5), math.floor(center[3] + 0.5))) end
+		parent = o
+	end
+	globe_state.objects = objects
+	return #objects == #scales
+end
+
+local function XYZ(p) return { p:x() + 0.0, p:y() + 0.0, p:z() + 0.0 } end
+
+-- One overview frame of the globe: placed once, moved or resized only when the view changes.
+function OverviewRender.StepGlobe(map)
+	if not GlobeEnabled() then OverviewRender.HideGlobe() return nil end
+	local camera_api, terrain_api = Global("camera"), Global("terrain")
+	if type(camera_api) ~= "table" or type(terrain_api) ~= "table" or type(terrain_api.GetMapSize) ~= "function"
+		or type(terrain_api.GetHeight) ~= "function" then return nil end
+	local pt = Global("point")
+	local w, h = terrain_api.GetMapSize(map)
+	local eye = camera_api.GetEye()
+	if not (eye and type(w) == "number" and type(h) == "number" and type(pt) == "function") then return nil end
+	local corners, min_z = {}, math.huge
+	for _, c in ipairs({ { 0, 0 }, { w, 0 }, { 0, h }, { w, h } }) do
+		local cx, cy = math.min(math.max(c[1], 0), w - 1), math.min(math.max(c[2], 0), h - 1)
+		local z = terrain_api.GetHeight(map, pt(cx, cy)) or 0
+		corners[#corners + 1] = { cx + 0.0, cy + 0.0, z + 0.0 }
+		min_z = math.min(min_z, z)
+	end
+	local center_z = terrain_api.GetHeight(map, pt(w // 2, h // 2)) or min_z
+	min_z = math.min(min_z, center_z) - 200 * Guim() -- below the map's corners and centre, with room
+	local center, radius = OverviewRender.GlobePlacement(XYZ(eye), corners, min_z, OverviewRender.GLOBE_MARGIN,
+		OverviewRender.GLOBE_GAP_FACTOR)
+	if not center then OverviewRender.HideGlobe() return nil end
+	local moved = not globe_state.center or Len(Sub(center, globe_state.center)) > 100 * Guim()
+		or math.abs(radius - globe_state.radius) > 0.002 * radius
+	if moved or not globe_state.objects then
+		OverviewRender.HideGlobe()
+		CreateGlobe(map, center, radius)
+		globe_state.center, globe_state.radius = center, radius
+	end
+	local objects = globe_state.objects
+	local leaf = objects and objects[#objects]
+	local sun_dir, rgb = Global("GetVisualSunDir"), Global("RGB")
+	if leaf and type(sun_dir) == "function" and type(rgb) == "function" then
+		local _, _, sun_z = sun_dir()
+		local shade = OverviewRender.GlobeShade(sun_z)
+		if shade ~= globe_state.shade then
+			leaf:SetColorModifier(rgb(shade, shade, shade))
+			globe_state.shade = shade
+		end
+	end
+	return center, radius
+end
+
+-- Options -> Mods -> Super Big Map -> Background (sbm_background_option): Mars (the default) or
+-- Classic. Read every frame, so a change applies as soon as the options are applied.
+function OverviewRender.MarsBackground()
+	local option = SuperBigMap.BackgroundOption
+	if type(option) ~= "table" or type(option.IsMars) ~= "function" then return true end
+	local ok, mars = pcall(option.IsMars)
+	return not ok or mars == true
+end
+
+-- Classic: the zoom-out rule's planet scale goes back to the lightmodel's (the published overview
+-- had no sky change at all).
+function OverviewRender.ReleaseZoomSky(map)
+	if not sky_state.scaled then return false end
+	local set_param = Global("SetSceneParam")
+	local base = LightmodelPlanetScale(map) or sky_state.base
+	if type(set_param) == "function" and base then pcall(set_param, 1, OverviewRender.SKY_SCALE_PARAM, base, 0) end
+	sky_state.scaled = false
+	return true
+end
+
+-- One overview frame: the sky, re-set whenever a lightmodel blend moved a value back.
 function OverviewRender.StepSpaceSky(map)
 	local get_param, set_param = Global("GetSceneParam"), Global("SetSceneParam")
 	if type(get_param) ~= "function" or type(set_param) ~= "function" then return nil end
 	local lm = type(map) == "table" and type(map.CurrentLightmodel) == "table" and map.CurrentLightmodel[1]
-	local params = OverviewRender.SpaceSkyParams(lm, Guim())
+	local zoom_scale = nil
+	local camera_api = Global("camera")
+	local base = NumberProperty(lm, "atmosphere_planet_scale")
+	if base and type(camera_api) == "table" and type(camera_api.GetEye) == "function" then
+		local ok_eye, eye = pcall(camera_api.GetEye)
+		local ok_sea, sea = pcall(get_param, 1, "AtmosphereSeaLevel")
+		local eye_z = ok_eye and eye and type(eye.z) == "function" and eye:z() or nil
+		zoom_scale = ok_sea and OverviewRender.SkyScaleFor(eye_z, sea, base, OverviewRender.SKY_MAX_EYE_HEIGHT_M * Guim()) or nil
+	end
+	local params = OverviewRender.SpaceSkyParams(lm, Guim(), zoom_scale)
 	if not params then return nil end
 	local set = {}
 	for _, p in ipairs(params) do
@@ -277,9 +535,11 @@ function OverviewRender.StepSpaceSky(map)
 	return set
 end
 
--- Out of the overview: each value this module still holds goes back to the lightmodel's own. A
--- value the game has already changed again (another map's lightmodel) is left to the game.
+-- Out of the overview: the globe goes, and each value this module still holds goes back to the
+-- lightmodel's own. A value the game has already changed again (another map's lightmodel) is left
+-- to the game.
 function OverviewRender.RestoreSpaceSky(map)
+	OverviewRender.HideGlobe()
 	local set = sky_state.space
 	sky_state.space = false
 	if not set then return false end
@@ -426,9 +686,16 @@ function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
 				-- overview the sky is space; elsewhere the zoom-out sky.
 				OverviewRender.StepView(map)
 				if SpaceSkyEnabled() and OverviewRender.InSettledOverview() then
-					OverviewRender.StepSpaceSky(map)
+					if OverviewRender.MarsBackground() then
+						OverviewRender.StepSpaceSky(map)
+						pcall(OverviewRender.StepGlobe, map)
+					else
+						-- Background: Classic -- the overview as published, the game's own sky.
+						if sky_state.space or globe_state.objects then OverviewRender.RestoreSpaceSky(map) end
+						OverviewRender.ReleaseZoomSky(map)
+					end
 				else
-					if sky_state.space then OverviewRender.RestoreSpaceSky(map) end
+					if sky_state.space or globe_state.objects then OverviewRender.RestoreSpaceSky(map) end
 					if SkyEnabled() then OverviewRender.StepSky(map) end
 				end
 			end

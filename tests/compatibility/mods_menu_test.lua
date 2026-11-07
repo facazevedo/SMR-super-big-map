@@ -206,8 +206,12 @@ end
 local lifecycle = read("Code/sbm_lifecycle.lua"):gsub("\r\n", "\n")
 local apply = lifecycle:match("local APPLY_ORDER = (%b{})")
 local restore = lifecycle:match("local RESTORE_ORDER = (%b{})")
-check(apply:find('"ZoomOption",\n\t"ModsMenu",', 1, true), "applied after the zoom option")
-check(restore:find('"ModsMenu",\n\t"ZoomOption",', 1, true), "restored before it")
+-- The page lists Max Zoom Level and Background: the menu comes after both, and goes before them.
+local function at(list, name) return list:find('"' .. name .. '",', 1, true) end
+check(at(apply, "ZoomOption") < at(apply, "ModsMenu") and at(apply, "BackgroundOption") < at(apply, "ModsMenu"),
+	"applied after the page's options")
+check(at(restore, "ModsMenu") < at(restore, "ZoomOption") and at(restore, "ModsMenu") < at(restore, "BackgroundOption"),
+	"restored before them")
 check(lifecycle:find('SafeCall(mods_menu.Restore, "mod unloaded")', 1, true), "unloading removes the entry")
 -- Max Zoom Level is removed on every non-expanded map (also the transient ones on the way into a
 -- game); the expanded map's per-map apply must put it back, or the page stays empty (measured live
@@ -219,7 +223,9 @@ local readd = apply_fn:find("SafeCall(zoom_option.ApplyModBehavior)", 1, true)
 check(gate and readd and gate < readd, "an expanded map re-adds Max Zoom Level")
 check(apply_fn:find('SafeCall(mods_menu.Apply, "Lifecycle.Apply")', 1, true), "and keeps the Mods entry applied")
 local metadata = read("metadata.lua")
-check(metadata:find('"Code/sbm_zoom_option.lua",%s*"Code/sbm_mods_menu.lua",'), "loads right after the zoom option")
+local z, bg, mm = metadata:find('"Code/sbm_zoom_option.lua"', 1, true), metadata:find('"Code/sbm_background_option.lua"', 1, true),
+	metadata:find('"Code/sbm_mods_menu.lua"', 1, true)
+check(z and bg and mm and z < mm and bg < mm, "loads after the page's options")
 local config = read("Code/sbm_config.lua")
 check(config:find("config.EnableModsMenu = true", 1, true) and config:find("C.ENABLE_MODS_MENU = as_bool(config.EnableModsMenu)", 1, true), "config key")
 
