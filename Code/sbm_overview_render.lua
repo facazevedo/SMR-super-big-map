@@ -225,10 +225,10 @@ OverviewRender.SPACE_SKY_ATMOSPHERE_HEIGHT_M = 1500
 -- Stars and Milky Way as a camera exposed for a sunlit planet sees them (owner 2026-11-07: "make ...
 -- sky realistic", after "is the milky way exaggerated now": it was, at the game's night strength 7
 -- with stars at 3 the band's brown dust lanes dominated and the faint stars greyed space). Fixed day
--- and night, so the lightmodel's own night values (up to 7) do not raise them; tuned live against
--- the Options menu's film (near-black space, faint stars, a faint Milky Way).
+-- and night, so the lightmodel's own night values (up to 7) do not raise them. The Milky Way: 1246's
+-- 0.4 was too faint, so "a midterm between those two" (0.4 and 7): 2.0.
 OverviewRender.SPACE_SKY_STARS = 4.0
-OverviewRender.SPACE_SKY_MILKY_WAY = 0.4
+OverviewRender.SPACE_SKY_MILKY_WAY = 2.0
 -- The Milky Way beside the globe (owner 2026-11-06: "why I don't see the milky way in the sky behind
 -- mars", "the star field doesn't need to move"). The band is fixed in the game's sky (pole altitude
 -- 48.1 deg, rotation 200.0 deg in every Martian lightmodel) and fell behind the globe or out of the
@@ -371,7 +371,14 @@ function OverviewRender.GlobePlacement(eye, corners, min_z, margin, gap_factor)
 end
 
 local globe_state = { objects = false, renderables = false, extra = false, center = false, radius = false, shade = false,
-	angle = false, sun = false, mode = false, terraform_at = false, procedural_failed = false }
+	angle = false, sun = false, mode = false, terraform_at = false, procedural_failed = false, frozen = false }
+
+-- Admire Mars (sbm_admire_mars) moves the camera to animate the map back into Mars: meanwhile the
+-- globe stays where it is instead of following the camera.
+function OverviewRender.SetGlobeFrozen(frozen)
+	globe_state.frozen = frozen == true
+	return globe_state.frozen
+end
 
 -- Light on the globe (owner 2026-11-06: "for the planet to become dark, I would need to see the sun
 -- rotating and making shadows on the planet behind the scenario, while Mars would not rotate. the sun
@@ -724,9 +731,14 @@ function OverviewRender.StepGlobe(map)
 	local center_z = terrain_api.GetHeight(map, pt(w // 2, h // 2)) or min_z
 	min_z = math.min(min_z, center_z) - 200 * Guim() -- below the map's corners and centre, with room
 	local eye3 = XYZ(eye)
-	local center, radius = OverviewRender.GlobePlacement(eye3, corners, min_z, OverviewRender.GLOBE_MARGIN,
-		OverviewRender.GLOBE_GAP_FACTOR)
-	if not center then OverviewRender.HideGlobe() return nil end
+	local center, radius
+	if globe_state.frozen and globe_state.objects and globe_state.center then
+		center, radius = globe_state.center, globe_state.radius
+	else
+		center, radius = OverviewRender.GlobePlacement(eye3, corners, min_z, OverviewRender.GLOBE_MARGIN,
+			OverviewRender.GLOBE_GAP_FACTOR)
+		if not center then OverviewRender.HideGlobe() return nil end
+	end
 	local mode = OverviewRender.BackgroundMode()
 	local shader = SuperBigMap.GlobeShader
 	local procedural = type(shader) == "table" and type(shader.Ensure) == "function" and shader.Ensure() == true
@@ -792,8 +804,10 @@ end
 -- (planet and clouds), extra objects (the cloud holder), the mode, and why a shader build fell back.
 function OverviewRender.GlobeStatus()
 	local function n(t) return type(t) == "table" and #t or 0 end
+	local c = globe_state.center
 	return { objects = n(globe_state.objects), renderables = n(globe_state.renderables), extra = n(globe_state.extra),
-		mode = globe_state.mode or false, procedural_failed = globe_state.procedural_failed or false }
+		mode = globe_state.mode or false, procedural_failed = globe_state.procedural_failed or false,
+		center = c and { c[1], c[2], c[3] } or false, radius = globe_state.radius or false, frozen = globe_state.frozen }
 end
 
 -- The colony's terraforming changed (the temporary Complete Terraforming button): read it on the
@@ -957,8 +971,15 @@ function OverviewRender.ViewStatus()
 	return { farz = view_state.farz and view_state.farz.value or false }
 end
 
+-- One frame of Admire Mars (sbm_admire_mars): its button and, while the map is hidden, the near plane.
+local function AdmireStep(available)
+	local admire = SuperBigMap.AdmireMars
+	if type(admire) == "table" and type(admire.Step) == "function" then pcall(admire.Step, available) end
+end
+
 function OverviewRender.StopSky()
 	OverviewRender.StopView()
+	AdmireStep(false)
 	local thread = sky_state.thread
 	sky_state.thread, sky_state.map = false, false
 	local delete_thread = Global("DeleteThread")
@@ -999,12 +1020,15 @@ function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
 					if OverviewRender.MarsBackground() then
 						OverviewRender.StepSpaceSky(map)
 						pcall(OverviewRender.StepGlobe, map)
+						AdmireStep(globe_state.objects and true or false)
 					else
+						AdmireStep(false)
 						-- Background: Classic -- the overview as published, the game's own sky.
 						if sky_state.space or globe_state.objects then OverviewRender.RestoreSpaceSky(map) end
 						OverviewRender.ReleaseZoomSky(map)
 					end
 				else
+					AdmireStep(false)
 					if sky_state.space or globe_state.objects then OverviewRender.RestoreSpaceSky(map) end
 					if SkyEnabled() then OverviewRender.StepSky(map) end
 				end

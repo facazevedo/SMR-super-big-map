@@ -1,0 +1,222 @@
+-- Admire Mars (Code/sbm_admire_mars.lua): the overview button that hides the map, with the camera
+-- animation that shrinks it back into Mars and brings it out again. Run from the repository root.
+local checks = 0
+local function check(cond, what)
+	checks = checks + 1
+	assert(cond, what)
+end
+local function read(path)
+	local f = assert(io.open(path, "rb"))
+	local s = f:read("*a"):gsub("\r\n", "\n")
+	f:close()
+	return s
+end
+
+local function P(x, y, z)
+	return { X = x, Y = y, Z = z or 0, x = function(self) return self.X end, y = function(self) return self.Y end,
+		z = function(self) return self.Z end }
+end
+
+local function load_module(opts)
+	opts = opts or {}
+	local world = { real = 0, threads = {}, camera_calls = {}, props = { LookatDistZoomOut = 20000.0 }, overview = true, mars = true,
+		frozen = {}, destroyed = 0, eye = P(409600, -216156, 1037749), lookat = P(409600, 368640, 24852) }
+	world.hr = { NearZ = 1000, FarZ = 12000000 }
+	local button_class = {}
+	function button_class:new(props, parent)
+		local w = props
+		w.window_state, w.visible, w.parent = "new", true, parent
+		function w:Open() self.window_state = "open" end
+		function w:SetText(t) self.Text = t end
+		function w:GetVisible() return self.visible end
+		function w:SetVisible(v) self.visible = v end
+		function w:SetTextColor() end
+		world.button = w
+		return w
+	end
+	local render = {
+		InSettledOverview = function() return world.overview end,
+		MarsBackground = function() return world.mars end,
+		GlobeStatus = function() return { center = { 409600, 2042024, -3668533 }, radius = 2400000 } end,
+		SetGlobeFrozen = function(f) world.frozen[#world.frozen + 1] = f; return f end,
+	}
+	local globals = {
+		hr = world.hr,
+		point = P,
+		box = function(...) return { ... } end,
+		RGBA = function() return 0 end,
+		terminal = { desktop = {} },
+		XTextButton = button_class,
+		RealTime = function() return world.real end,
+		WaitNextFrame = function() coroutine.yield() end,
+		CreateRealTimeThread = function(fn)
+			local co = coroutine.create(fn)
+			world.threads[#world.threads + 1] = co
+			return co
+		end,
+		DeleteThread = function(co) world.deleted = co end,
+		camera = { GetEye = function() return world.eye end },
+		cameraRTS = {
+			GetEye = function() return world.eye end,
+			GetLookAt = function() return world.lookat end,
+			GetProperties = function(view) assert(view == 1) return { LookatDistZoomOut = world.props.LookatDistZoomOut } end,
+			SetProperties = function(view, p) assert(view == 1) for k, v in pairs(p) do world.props[k] = v end end,
+			SetCamera = function(pos, lookat, time, easing)
+				world.camera_calls[#world.camera_calls + 1] = { pos = pos, lookat = lookat, time = time, easing = easing }
+				world.eye = pos
+			end,
+		},
+		terrain = {
+			GetMapSize = function(map) assert(map == "surface") return 819200, 819200 end,
+			GetHeight = function(map) assert(map == "surface") return 25000 end,
+		},
+		CurrentMap = "surface",
+		RolloverControl = false,
+		IsKindOf = function(o, class) return type(o) == "table" and o.class == class end,
+		XDestroyRolloverWindow = function() world.destroyed = world.destroyed + 1 end,
+	}
+	world.globals = globals
+	local SuperBigMap = { Config = opts.config or {}, OverviewRender = render,
+		Loc = { Text = function(key) return ({ admire_mars = "Admire Mars", show_map = "Show Map" })[key] end },
+		Engine = { Global = function(name) return globals[name] end, SafeCall = function(f, ...) return pcall(f, ...) end } }
+	local env = setmetatable({ SuperBigMap = SuperBigMap }, { __index = _G })
+	env._G = env
+	assert(loadfile("Code/sbm_admire_mars.lua", "t", env))()
+	return SuperBigMap.AdmireMars, world, SuperBigMap
+end
+
+local function dist(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2) end
+local function run(world, ms)
+	local co = world.threads[#world.threads]
+	local t_end = world.real + ms
+	while coroutine.status(co) ~= "dead" and world.real < t_end do
+		assert(coroutine.resume(co))
+		world.real = world.real + 50
+	end
+	return coroutine.status(co)
+end
+
+-- 1. Pure rules.
+local A = load_module()
+check(A.NearPlane(1500000, 3000000) == 1575000, "the near plane 5% past the map's farthest point")
+check(A.NearPlane(1500000, 1600000) == math.floor(1600000 * 0.97 + 0.5), "never closer than 97% of the way to the globe")
+check(A.NearPlane(1500000, 1500001) and A.NearPlane(1500000, 1500001) > 1500000, "squeezed: between the two")
+check(A.NearPlane(1500000, 1400000) == nil, "the globe nearer than the map: no plane")
+check(A.NearPlane(1500000, nil) == 1575000 and A.NearPlane(nil, 1) == nil, "no globe: 5% past the map; no map: nothing")
+local pb = A.PulledBack({ 10, 20, 30 }, { 0, 0, 0 }, 6)
+check(pb[1] == 60 and pb[2] == 120 and pb[3] == 180, "the eye pulled back along its line to the look-at point")
+check(A.PULL_BACK == 6 and A.TIME_OUT == 1600 and A.TIME_IN == 1400 and A.EASING == "Sin in/out", "the animation's shape")
+
+-- 2. The button: only in the settled overview with a Mars background.
+local A2, W2 = load_module()
+check(A2.Step(true) == true and W2.button and W2.button.visible and W2.button.Text == "Admire Mars", "overview with Mars: Admire Mars")
+check(W2.button.HAlign == "right" and W2.button.VAlign == "top", "top right")
+W2.mars = false
+check(A2.Step(true) == false and W2.button.visible == false, "Classic: no button")
+W2.mars, W2.overview = true, false
+check(A2.Step(true) == false and W2.button.visible == false, "outside the overview: no button")
+W2.overview = true
+check(A2.Step(false) == false and W2.button.visible == false, "no globe: no button")
+local A3, W3 = load_module({ config = { OVERVIEW_ADMIRE_BUTTON = false } })
+check(A3.Step(true) == false and W3.button == nil, "switched off in the config: never built")
+
+-- 3. Hiding: the camera pulls back, the map goes at the turn, the camera comes back.
+local A4, W4 = load_module()
+A4.Step(true)
+local eye0, look0 = W4.eye, W4.lookat
+check(A4.Toggle() == true and A4.IsAnimating() and A4.Toggle() == false, "started; a second press during the animation does nothing")
+run(W4, 100)
+local out = W4.camera_calls[1]
+check(out and out.time == 1600 and out.easing == "Sin in/out" and math.abs(dist(out.pos, look0) - 6 * dist(eye0, look0)) < 2,
+	"the camera pulls back to six times its distance")
+check(out.lookat == look0, "still looking at the same point")
+check(W4.frozen[1] == true, "the globe frozen for the animation")
+check(W4.props.LookatDistZoomOut == 20000 * 6 * 1.25, "the overview's distance cap raised for the animation")
+check(W4.hr.FarZ > 12000000, "the far plane raised so Mars is not cut off")
+check(A4.IsHidden() == false and W4.hr.NearZ == 1000, "the map still shown while it shrinks")
+run(W4, 1600)
+check(A4.IsHidden() == true and W4.hr.NearZ > 1000, "at the turn: the map hidden (the near plane past it)")
+local back = W4.camera_calls[2]
+check(back and back.pos == eye0 and back.time == 1400, "the camera comes back")
+check(run(W4, 3000) == "dead", "the animation ends")
+local last = W4.camera_calls[#W4.camera_calls]
+check(W4.props.LookatDistZoomOut == 20000 and last.pos == eye0 and last.time == 0, "the cap given back (and the zoom re-applied)")
+check(W4.hr.FarZ == 12000000 and W4.frozen[#W4.frozen] == false and not A4.IsAnimating(), "far plane back, globe free")
+A4.Step(true)
+check(W4.button.Text == "Show Map", "the button now shows the map")
+local near_here = W4.hr.NearZ
+local far_map = 0
+for _, c in ipairs({ { 0, 0 }, { 819199, 0 }, { 0, 819199 }, { 819199, 819199 } }) do
+	far_map = math.max(far_map, dist(W4.eye, P(c[1], c[2], 25000)))
+end
+check(near_here > far_map and near_here < dist(W4.eye, P(409600, 2042024, -3668533)) - 2400000, "the plane: past the map, short of Mars")
+W4.globals.RolloverControl = { class = "OverviewModeDialog" }
+A4.Step(true)
+check(W4.destroyed == 1, "a sector pop-up over the hidden map is closed")
+W4.globals.RolloverControl = { class = "XTextButton" }
+A4.Step(true)
+check(W4.destroyed == 1, "other pop-ups (the HUD's) are left alone")
+
+-- 4. Showing: the reverse; the map comes back at the turn.
+check(A4.Toggle() == true, "show started")
+run(W4, 1500)
+check(A4.IsHidden() == true and W4.hr.NearZ > 1000, "still hidden while the camera pulls back")
+run(W4, 300)
+check(A4.IsHidden() == false and W4.hr.NearZ == 1000, "at the turn: the map back (the game's near plane)")
+check(run(W4, 3000) == "dead" and W4.props.LookatDistZoomOut == 20000, "ends with everything given back")
+A4.Step(true)
+check(W4.button.Text == "Admire Mars", "the button again")
+
+-- 5. Leaving the overview mid-animation or while admiring: everything back at once.
+local A5, W5 = load_module()
+A5.Step(true)
+A5.Toggle()
+run(W5, 400)
+W5.overview = false
+check(run(W5, 200) == "dead", "the animation stops as the overview is left")
+check(A5.IsHidden() == false and W5.hr.NearZ == 1000 and W5.hr.FarZ == 12000000 and W5.props.LookatDistZoomOut == 20000,
+	"near plane, far plane and the cap given back")
+local calls = #W5.camera_calls
+check(W5.camera_calls[calls].time == 1600, "the camera left to the game (not moved again)")
+check(W5.frozen[#W5.frozen] == false, "the globe free")
+local A6, W6 = load_module()
+A6.Step(true)
+A6.Toggle()
+run(W6, 4000)
+check(A6.IsHidden() == true, "admiring")
+W6.overview = false
+A6.Step(true)
+check(A6.IsHidden() == false and W6.hr.NearZ == 1000 and W6.button.visible == false, "left the overview while admiring: the map's near plane back, no button")
+local A7, W7 = load_module()
+A7.Step(true)
+A7.Toggle()
+run(W7, 4000)
+W7.hr.NearZ = 100 -- the game set its own near plane meanwhile (leaving the overview)
+A7.Restore()
+check(W7.hr.NearZ == 100, "a near plane the game set again is left to the game")
+check(A7.RestoreVanillaBehavior() == true and W7.button.visible == false, "mod off: no button")
+
+-- 6. Wiring.
+local meta, items = read("metadata.lua"), read("items.lua")
+check(meta:find('"Code/sbm_admire_mars.lua"', 1, true) and items:find('"Code/sbm_admire_mars.lua"', 1, true), "loaded with the mod")
+check(meta:find("the Admire Mars button (top right) hides the map", 1, true), "the mod's description tells players about it")
+local lifecycle = read("Code/sbm_lifecycle.lua")
+local apply = lifecycle:match("local APPLY_ORDER = (%b{})")
+local restore = lifecycle:match("local RESTORE_ORDER = (%b{})")
+check(apply:find('"AdmireMars"', 1, true) and restore:find('"AdmireMars"', 1, true), "installed and removed with the mod")
+check(restore:find('"AdmireMars",\n\t"OverviewRender"', 1, true), "given back before the overview's rendering")
+local cfg = read("Code/sbm_config.lua")
+check(cfg:find("config.OverviewAdmireButton = true", 1, true) and cfg:find("C.OVERVIEW_ADMIRE_BUTTON = as_bool(config.OverviewAdmireButton)", 1, true),
+	"a config switch, on")
+local render = read("Code/sbm_overview_render.lua")
+check(render:find("pcall(OverviewRender.StepGlobe, map)\n\t\t\t\t\t\tAdmireStep(globe_state.objects and true or false)", 1, true),
+	"the overview's frame loop steps it after the globe")
+local _, steps = render:gsub("AdmireStep%(false%)", "")
+check(steps == 3, "every other branch (Classic, outside the overview, the map stopping) hides it")
+check(render:find("if globe_state.frozen and globe_state.objects and globe_state.center then", 1, true), "the globe's freeze")
+local loc = read("Code/sbm_localization.lua")
+local _, n_admire = loc:gsub("admire_mars = ", "")
+local _, n_show = loc:gsub("show_map = ", "")
+check(n_admire == 9 and n_show == 9, "the button's text in the nine languages")
+
+print("admire mars: " .. checks .. " checks passed")

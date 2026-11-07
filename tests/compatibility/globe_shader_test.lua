@@ -238,13 +238,22 @@ check(fx:find("#define SBM_WATER_LEVEL (SBM_GLOBE_ACTIVE ? PlanetAtmosphere : Pl
 check(fx:find("#define SBM_GLOBE_SATURATION 0.8f", 1, true)
 	and fx:find("#if defined(TERRAFORM)\n\t\tfragmentData.color = lerp(dot(fragmentData.color, float3(0.2126f, 0.7152f, 0.0722f)).xxx, fragmentData.color, SBM_GLOBE_SATURATION);", 1, true),
 	"the planet's colours softened to 80% (t9's were too strong)")
-check(fx:find("#define SBM_PLANT_REACH 0.7f", 1, true)
-	and fx:find("#define SBM_VEGETATION_EXTENT (SBM_GLOBE_ACTIVE ? SBM_PLANT_REACH : PlanetVegetation)", 1, true)
-	and fx:find("float vegetation_param = lerp(low, high, SBM_VEGETATION_EXTENT);", 1, true), "plants as far up as 70% vegetation: the heights stay desert")
-check(fx:find("if (SBM_GLOBE_ACTIVE)\n\t\twater_factor *= saturate(PlanetWater);", 1, true)
-	and fx:find("if (SBM_GLOBE_ACTIVE)\n\t\tvegetation *= saturate(PlanetVegetation);", 1, true), "seas and plants fade in everywhere with the progress")
-check(not fx:find("pow(PlanetVegetation, 1.0f)", 1, true) and not fx:find("pow(1.0 - PlanetWater, 3)", 1, true),
-	"no other use of the raw values in the extents")
+check(fx:find("if (SBM_GLOBE_ACTIVE)\n\t\twater_factor *= saturate(PlanetWater);", 1, true), "the seas fade in everywhere with the water's progress")
+check(not fx:find("pow(1.0 - PlanetWater, 3)", 1, true), "the sea's extent is a fully watered Mars's, not the raw progress")
+-- Life with height (Olympus Mons: "is it realistic that this island will stay a desert").
+check(not fx:find("SBM_PLANT_REACH", 1, true) and not fx:find("SBM_VEGETATION_EXTENT", 1, true), "no fixed plant line (1245-1247)")
+check(fx:find("const float sbm_alt = saturate((effective_height_for_water - water_height) / max(1.0f - water_height, 1e-3f));", 1, true),
+	"heights measured from the terraformed sea (0) to the highest ground (1)")
+check(fx:find("#define SBM_PLANTS_FULL 0.12f", 1, true) and fx:find("#define SBM_PLANTS_END 0.50f", 1, true)
+	and fx:find("vegetation = (1.0f - smoothstep(SBM_PLANTS_FULL, SBM_PLANTS_END, sbm_alt)) * saturate(PlanetVegetation);", 1, true),
+	"plants lush near the sea, thinning out with height, faded in with the progress")
+check(fx:find("sbm_plants = lerp(sbm_plants, SBM_TUNDRA_COLOR, smoothstep(SBM_TUNDRA_FROM, SBM_TUNDRA_TO, sbm_alt));", 1, true)
+	and fx:find("#define SBM_TUNDRA_COLOR float3(0.16f, 0.13f, 0.06f)", 1, true), "tundra's olive-brown higher up")
+check(fx:find("const float sbm_snowline = lerp(SBM_SNOW_COLD, SBM_SNOW_WARM, saturate(PlanetTemperature));", 1, true)
+	and fx:find("smoothstep(sbm_snowline, sbm_snowline + 0.08f, sbm_alt) * saturate(PlanetWater)", 1, true)
+	and fx:find("#define SBM_SNOW_COLD 0.55f", 1, true) and fx:find("#define SBM_SNOW_WARM 0.72f", 1, true),
+	"snow on the summits as the water comes; the snowline climbs as the planet warms")
+check(fx:find("float vegetation_param = lerp(low, high, PlanetVegetation);", 1, true), "the colony screen's plants: the game's own")
 check(not fx:find("SceneLights[0].DirWorld", 1, true), "the direction always comes from sbm_sun (the scene's, or the globe's)")
 check(fx:find("#if defined(TERRAFORM)", 1, true), "the terraforming code is kept")
 check(read("tests/tools/make_sbm_planet.py"):find("--from-pack", 1, true), "generated from the game's pack")

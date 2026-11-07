@@ -72,6 +72,10 @@ return {
 		'CodeFileName', "Code/sbm_globe_shader.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_admire_mars",
+		'CodeFileName', "Code/sbm_admire_mars.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_terraform_button",
 		'CodeFileName', "Code/sbm_terraform_button.lua",
 	}),

@@ -75,13 +75,22 @@ rep('''#include "PlanetAtmosphere.fh"
 // The planet's colour strength (owner 2026-11-07: "in t9 the colors are too strong"; t7 was liked).
 #define SBM_GLOBE_SATURATION 0.8f
 // Terraforming over the whole planet: the extents of a terraformed Mars (the full sea level, in
-// PlanetAtmosphere, which the planet's code does not read; plants as far up as the game's own 70%
-// vegetation, so the high plateaus and volcanoes stay desert: owner 2026-11-07 "it is ok to have
-// some desert areas ... if this is the most naturalistic thing"), faded in by the colony's progress
+// PlanetAtmosphere, which the planet's code does not read), faded in by the colony's progress
 // (PlanetWater, PlanetVegetation: 0..1).
-#define SBM_PLANT_REACH 0.7f
 #define SBM_WATER_LEVEL (SBM_GLOBE_ACTIVE ? PlanetAtmosphere : PlanetWater)
-#define SBM_VEGETATION_EXTENT (SBM_GLOBE_ACTIVE ? SBM_PLANT_REACH : PlanetVegetation)
+// Life with height (owner 2026-11-07, on Olympus Mons: "is it realistic that this island will stay a
+// desert"): the air thins and cools upwards, as on Hawaii's volcanoes, so the plants are lush from
+// the shore up to PLANTS_FULL of the way to the highest ground, thin out to nothing at PLANTS_END,
+// turn to tundra's olive-brown on the way (TUNDRA_FROM .. TUNDRA_TO), and the summits above the
+// snowline (lower while the planet is cold) take snow as the water comes. Heights are measured from
+// the sea of a terraformed Mars (0) to the highest ground (1).
+#define SBM_PLANTS_FULL 0.12f
+#define SBM_PLANTS_END 0.50f
+#define SBM_TUNDRA_FROM 0.10f
+#define SBM_TUNDRA_TO 0.40f
+#define SBM_TUNDRA_COLOR float3(0.16f, 0.13f, 0.06f)
+#define SBM_SNOW_COLD 0.55f
+#define SBM_SNOW_WARM 0.72f
 #if defined(TERRAFORM)
 #define SBM_RIM_STRENGTH PlanetCoords0.w
 #define SBM_GLOBE_ALPHA 1.0f
@@ -182,12 +191,6 @@ rep('''	FRAG_OUT(main) = float4(fragmentData.color, material_data.base_color.w);
 # scenario is only a sample of the whole planet"): the extents of a terraformed Mars, faded in.
 rep('''	float water_param = 1.0f - pow(1.0 - PlanetWater, 3);''',
     '''	float water_param = 1.0f - pow(1.0 - SBM_WATER_LEVEL, 3);''')
-rep('''	float low = pow(PlanetVegetation, 1.0f);
-	float high = pow(PlanetVegetation, 5.0f);
-	float vegetation_param = lerp(low, high, PlanetVegetation);''',
-    '''	float low = pow(SBM_VEGETATION_EXTENT, 1.0f);
-	float high = pow(SBM_VEGETATION_EXTENT, 5.0f);
-	float vegetation_param = lerp(low, high, SBM_VEGETATION_EXTENT);''')
 rep('''	float water_factor = 1.0 - REMAP_CLAMP(water_height, water_height + water_transparency_range, effective_height_for_water);
 ''',
     '''	float water_factor = 1.0 - REMAP_CLAMP(water_height, water_height + water_transparency_range, effective_height_for_water);
@@ -197,8 +200,26 @@ rep('''	float water_factor = 1.0 - REMAP_CLAMP(water_height, water_height + wate
 rep('''	vegetation = clamp(vegetation, 0, 1);
 ''',
     '''	vegetation = clamp(vegetation, 0, 1);
+	// The mod's globe: life with height (see SBM_PLANTS_FULL), faded in by the plants' progress.
+	const float sbm_alt = saturate((effective_height_for_water - water_height) / max(1.0f - water_height, 1e-3f));
 	if (SBM_GLOBE_ACTIVE)
-		vegetation *= saturate(PlanetVegetation);
+		vegetation = (1.0f - smoothstep(SBM_PLANTS_FULL, SBM_PLANTS_END, sbm_alt)) * saturate(PlanetVegetation);
+''')
+rep('''	material_data.base_color.xyz = lerp(material_data.base_color.xyz, lerp(vegetation_color_on_bottom, vegetation_color_on_top, clamp(-water_deepness * 10.0f, 0, 1) ), vegetation);''',
+    '''	float3 sbm_plants = lerp(vegetation_color_on_bottom, vegetation_color_on_top, clamp(-water_deepness * 10.0f, 0, 1) );
+	if (SBM_GLOBE_ACTIVE)
+		sbm_plants = lerp(sbm_plants, SBM_TUNDRA_COLOR, smoothstep(SBM_TUNDRA_FROM, SBM_TUNDRA_TO, sbm_alt));
+	material_data.base_color.xyz = lerp(material_data.base_color.xyz, sbm_plants, vegetation);''')
+rep('''	material_data.base_color.xyz = lerp(material_data.base_color.xyz, float3(0.83, 0.85, 0.93), ice);
+''',
+    '''	material_data.base_color.xyz = lerp(material_data.base_color.xyz, float3(0.83, 0.85, 0.93), ice);
+	if (SBM_GLOBE_ACTIVE)
+	{
+		// Snow on the summits as the water comes; the snowline climbs as the planet warms.
+		const float sbm_snowline = lerp(SBM_SNOW_COLD, SBM_SNOW_WARM, saturate(PlanetTemperature));
+		const float sbm_snow = smoothstep(sbm_snowline, sbm_snowline + 0.08f, sbm_alt) * saturate(PlanetWater);
+		material_data.base_color.xyz = lerp(material_data.base_color.xyz, float3(0.83, 0.85, 0.93), sbm_snow);
+	}
 ''')
 
 assert 'SceneLights[0].DirWorld' not in s
