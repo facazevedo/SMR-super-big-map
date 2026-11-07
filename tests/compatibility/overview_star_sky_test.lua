@@ -302,7 +302,8 @@ do
 		Build = function(map, parent)
 			calls.built = calls.built + 1
 			calls.parent = parent
-			return { { valid = true, kind = "proc" }, { valid = true, kind = "proc" } }
+			calls.holder = { valid = true, kind = "holder" }
+			return { { valid = true, kind = "proc" }, { valid = true, kind = "proc" } }, { calls.holder }
 		end,
 		SetLight = function(list, sun, center, radius, guim) calls.light[#calls.light + 1] = { sun = sun, n = #list, radius = radius, guim = guim } end,
 		Terraform = function() return { water = 0, vegetation = 0, temperature = 0, atmosphere = 0 } end,
@@ -339,6 +340,7 @@ do
 	Ws.globals.CameraTransitionThread = {}
 	step(Ws)
 	check(live(Ws) == 0, "leaving the overview removes the chain and the shader meshes")
+	check(calls.holder.valid == false, "and the cloud holder")
 	-- No shader (or it failed): the plain globe, Static Mars shaded at night.
 	local nofake = { Ensure = function() return false, "test" end }
 	local Rn, Wn = load_module({ shader = nofake })
@@ -433,7 +435,7 @@ check(config:find("config.OverviewMarsGlobe = true", 1, true) and config:find("C
 local src = read("Code/sbm_overview_render.lua"):gsub("\r\n", "\n")
 check(src:find("\tOverviewRender.RestoreSpaceSky(Global(\"CurrentMap\"))\n", 1, true), "stopping the thread restores the sky")
 check(src:find("pcall(OverviewRender.StepGlobe, map)", 1, true), "the globe step is protected")
-check(src:find("local ok, list = pcall(shader.Build, map, parent)", 1, true), "building the shader globe is protected")
+check(src:find("local ok, list, extra = pcall(shader.Build, map, parent)", 1, true), "building the shader globe is protected")
 check(not src:find("GetHeight(pt(", 1, true), "terrain heights always name the map (release raises without it)")
 check(src:find("if OverviewRender.MarsBackground() then\n\t\t\t\t\t\tOverviewRender.StepSpaceSky(map)", 1, true), "the globe and star sky only with the Mars background")
 

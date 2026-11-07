@@ -4,7 +4,7 @@
 // while the globe shows the sun the mod places (Background: Rotating Mars / Static Mars). The
 // atmosphere glow follows the globe's own centre and radius (SbmGlobe, metres) instead of the colony
 // screen's fixed planet at (0, 0, 300); SbmLook.x scales that glow and SbmLook.y the scene's ambient
-// light. The scene lightmodel's base-colour desaturation is not applied (the colony screen's lightmodel
+// light, SbmLook.z the output alpha (the cloud layer's opacity). The scene lightmodel's base-colour desaturation is not applied (the colony screen's lightmodel
 // has none). Everything else, the terraforming inputs included, is the game's shader unchanged.
 #define TANGENT_SPACE
 #define VA_TC1
@@ -276,7 +276,7 @@ BEGIN_FRAG_SHADER
 	//fragmentData.color = fragmentData.view;
 
 	DEBUG(fragment_data, fragmentData);
-	FRAG_OUT(main) = float4(fragmentData.color, material_data.base_color.w);
+	FRAG_OUT(main) = float4(fragmentData.color, material_data.base_color.w * SbmLook.z);
 	MeshDebugOverrideMainSceneColor(FRAG_OUT(main));
 
 #if defined(MOTION_DATA)

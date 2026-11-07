@@ -31,7 +31,7 @@ header = '''// Super Big Map -- the overview's Mars globe. A copy of the game's 
 // while the globe shows the sun the mod places (Background: Rotating Mars / Static Mars). The
 // atmosphere glow follows the globe's own centre and radius (SbmGlobe, metres) instead of the colony
 // screen's fixed planet at (0, 0, 300); SbmLook.x scales that glow and SbmLook.y the scene's ambient
-// light. The scene lightmodel's base-colour desaturation is not applied (the colony screen's lightmodel
+// light, SbmLook.z the output alpha (the cloud layer's opacity). The scene lightmodel's base-colour desaturation is not applied (the colony screen's lightmodel
 // has none). Everything else, the terraforming inputs included, is the game's shader unchanged.
 '''
 s = header + s
@@ -98,6 +98,11 @@ float3 SbmPlanetSurfaceSunlight(float3 skyV, float3 normal, float3 light_dir)
 rep('''	material_data.base_color.xyz = LightModelDesatBaseColor(material_data.base_color.xyz);
 ''', '''	// Super Big Map: no LightModelDesatBaseColor -- the globe keeps the colony screen's colours.
 ''')
+
+# The cloud layer (the PlanetClouds entity, blended) fades with the colony's atmosphere: SbmLook.z
+# scales the output alpha (1 for the planet itself, which is opaque).
+rep('''	FRAG_OUT(main) = float4(fragmentData.color, material_data.base_color.w);''',
+    '''	FRAG_OUT(main) = float4(fragmentData.color, material_data.base_color.w * SbmLook.z);''')
 
 assert 'SceneLights[0].DirWorld' not in s
 out = s.replace('\n', '\r\n') if crlf else s

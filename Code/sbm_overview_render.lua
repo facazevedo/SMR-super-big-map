@@ -365,7 +365,7 @@ function OverviewRender.GlobePlacement(eye, corners, min_z, margin, gap_factor)
 	return nil
 end
 
-local globe_state = { objects = false, renderables = false, center = false, radius = false, shade = false,
+local globe_state = { objects = false, renderables = false, extra = false, center = false, radius = false, shade = false,
 	angle = false, sun = false, mode = false, terraform_at = false, procedural_failed = false }
 
 -- Light on the globe (owner 2026-11-06: "for the planet to become dark, I would need to see the sun
@@ -420,8 +420,8 @@ function OverviewRender.GlobeShade(sun_sin)
 end
 
 function OverviewRender.HideGlobe()
-	local objects, renderables = globe_state.objects, globe_state.renderables
-	globe_state.objects, globe_state.renderables = false, false
+	local objects, renderables, extra = globe_state.objects, globe_state.renderables, globe_state.extra
+	globe_state.objects, globe_state.renderables, globe_state.extra = false, false, false
 	globe_state.center, globe_state.radius, globe_state.shade = false, false, false
 	globe_state.angle, globe_state.sun, globe_state.mode, globe_state.terraform_at = false, false, false, false
 	local done, is_valid = Global("DoneObject"), Global("IsValid")
@@ -429,6 +429,7 @@ function OverviewRender.HideGlobe()
 		if type(done) == "function" and (type(is_valid) ~= "function" or is_valid(o)) then pcall(done, o) end
 	end
 	for _, r in ipairs(renderables or {}) do remove(r) end
+	for i = #(extra or {}), 1, -1 do remove(extra[i]) end
 	if not objects then return false end
 	for i = #objects, 1, -1 do remove(objects[i]) end
 	return true
@@ -542,9 +543,10 @@ local function CreateGlobe(map, center, radius, procedural)
 	globe_state.objects = objects
 	if procedural and parent then
 		local shader = SuperBigMap.GlobeShader
-		local ok, list = pcall(shader.Build, map, parent)
+		local ok, list, extra = pcall(shader.Build, map, parent)
 		if ok and type(list) == "table" and #list > 0 then
 			globe_state.renderables = list
+			globe_state.extra = type(extra) == "table" and extra or false
 		else
 			-- No shader globe: the plain entity, lit by the scene.
 			for _, r in ipairs(ok and list or {}) do pcall(Global("DoneObject"), r) end
