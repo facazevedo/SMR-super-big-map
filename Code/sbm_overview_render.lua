@@ -17,6 +17,10 @@ local Global = Engine.Global
 local Config = SuperBigMap.Config or {}
 
 local OVERVIEW_FAR_Z = (type(Config.OVERVIEW_FAR_Z) == "number") and Config.OVERVIEW_FAR_Z or 12000000
+-- Sun shadows reach the whole expanded map and no further (sbm_config OverviewShadowRange): with the
+-- far plane's range the engine's shadow maths asserted (reShadowmapMath.cpp(183)) when generation
+-- switched maps under the overview camera. Measured at dawn: the map's shadows unchanged at 2,000,000.
+local OVERVIEW_SHADOW_RANGE = (type(Config.OVERVIEW_SHADOW_RANGE) == "number") and Config.OVERVIEW_SHADOW_RANGE or 2000000
 local OVERVIEW_HR_KEY = "SuperBigMapOverview"
 
 local overview_render_distance_active = false
@@ -37,7 +41,7 @@ function OverviewRender.Apply(enable)
 	if enable then
 		if overview_render_distance_active then
 			hr.FarZ = OVERVIEW_FAR_Z
-			hr.ShadowRangeOverride = OVERVIEW_FAR_Z
+			hr.ShadowRangeOverride = OVERVIEW_SHADOW_RANGE
 			hr.ShadowFadeOutRangePercent = 0
 			return
 		end
@@ -53,14 +57,14 @@ function OverviewRender.Apply(enable)
 		if table_api and type(table_api.change) == "function" then
 			changed = pcall(table_api.change, hr, OVERVIEW_HR_KEY, {
 				FarZ = OVERVIEW_FAR_Z,
-				ShadowRangeOverride = OVERVIEW_FAR_Z,
+				ShadowRangeOverride = OVERVIEW_SHADOW_RANGE,
 				ShadowFadeOutRangePercent = 0,
 			})
 		end
 
 		if not changed then
 			hr.FarZ = OVERVIEW_FAR_Z
-			hr.ShadowRangeOverride = OVERVIEW_FAR_Z
+			hr.ShadowRangeOverride = OVERVIEW_SHADOW_RANGE
 			hr.ShadowFadeOutRangePercent = 0
 		end
 		overview_render_distance_active = true

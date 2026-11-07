@@ -149,6 +149,11 @@ config.OverviewViewAngleDegrees = 45
 config.OverviewFovX16_9 = 3600
 config.OverviewFovX4_3 = 3400
 config.OverviewFarZ = 12000000
+-- The overview's sun-shadow range, apart from its far plane: the whole expanded map (its farthest
+-- point is about 1,500,000 from the overview camera) and no further. Mars casts no shadow. At the
+-- far plane's 12,000,000 the engine's shadow maths raised reShadowmapMath.cpp(183) "p.z + edge.z*t -
+-- fMinHeight < 0.0015f" when generation switched maps under the overview camera (2026-11-07).
+config.OverviewShadowRange = 2000000
 -- Keep the Martian sky at the expanded zoom-out on the surface: above 500 m (the height vanilla's
 -- own camera stays within) the atmosphere's planet scale follows the camera, so the sky is not
 -- drawn from above the simulated atmosphere (black like space). See Code/sbm_overview_render.lua.
@@ -1105,6 +1110,7 @@ C.OVERVIEW_VIEW_ANGLE_DEGREES = config.OverviewViewAngleDegrees -- number, or fa
 C.OVERVIEW_FOV_16_9 = as_number(config.OverviewFovX16_9, 3600)
 C.OVERVIEW_FOV_4_3 = as_number(config.OverviewFovX4_3, 3400)
 C.OVERVIEW_FAR_Z = as_number(config.OverviewFarZ, 12000000)
+C.OVERVIEW_SHADOW_RANGE = as_number(config.OverviewShadowRange, 2000000)
 C.SURFACE_SKY_CLAMP = as_bool(config.SurfaceSkyClamp)
 C.ZOOM_FAR_TERRAIN = as_bool(config.ZoomFarTerrain)
 C.OVERVIEW_STAR_SKY = as_bool(config.OverviewStarSky)
