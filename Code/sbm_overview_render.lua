@@ -437,9 +437,10 @@ end
 
 -- Globe pieces stored in saves (owner 2026-11-07: "old save games should work without any problem").
 -- 1233-1240 marked the chain objects as not saved, but the shader meshes (ProcRenderable, an Object)
--- were saved like any building: a 1235 autosave made in the overview held 8 meshes and 6 chain
--- objects (measured), which load as a second globe that never goes. Now the globe is taken down
--- before every save (SaveGameStart; the next frame builds it again) and, whenever an expanded surface
+-- were saved like any building: a 1235 autosave made in the overview held a whole globe, 4 meshes
+-- and 3 chain objects (measured; the game's Maps table lists each map twice, by index and by
+-- itself, so iterate it with ipairs when counting), which load as a second globe that never goes.
+-- Now the globe is taken down before every save (SaveGameStart; the next frame builds it again) and, whenever an expanded surface
 -- becomes active, anything an earlier version stored is removed: every unattached chain root -- a
 -- Shapeshifter of the globe's entities at 1000% or more (the chain's levels are about 1300%), below
 -- the map -- with everything attached to it.
