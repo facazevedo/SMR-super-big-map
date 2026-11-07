@@ -52,6 +52,15 @@ GlobeShader.ENTITY = "PlanetMars"
 GlobeShader.CLOUDS_ENTITY = "PlanetClouds"
 GlobeShader.CLOUDS_SHADER_NAME = "sbm_globe_clouds"
 GlobeShader.CLOUDS_SCALE = 101
+-- The globe's look, after the game's own terraformed Mars in the Options menu's film
+-- (Movies/GreenPlanet.ivf; owner 2026-11-07: "the dynamic background of the options menu has
+-- everything that I need", "reproduce exactly that but without prerendering"). The shader lights
+-- the globe itself (the scene's sun, sky light and ambient light overexposed it: pale land,
+-- lavender water); these are its strengths: the sun (the length of the light vector), the blue rim
+-- on the lit limb (the planet's PlanetCoords0.w), and the cloud layer's opacity at full atmosphere.
+GlobeShader.SUN_STRENGTH = 1.4
+GlobeShader.RIM_STRENGTH = 0.0
+GlobeShader.CLOUD_OPACITY = 0.35
 -- The game's precompiled PlanetObject.fx programs (Packs/ShaderCached3d12.fpk, game revision
 -- 405907), hidden so the mod's copy is compiled. tests/compatibility/globe_shader_source_test.py
 -- finds them again from the installed game and fails if they change.
@@ -171,9 +180,9 @@ function GlobeShader.Terraform()
 	}
 end
 
--- PlanetCoords0: the light's direction and this mesh's alpha (the planet opaque, the clouds as thick
--- as the atmosphere); PlanetCoords1: the globe's centre and radius in metres (> 1000 turns the mod's
--- code on in the shader).
+-- PlanetCoords0: the direction the light travels, as long as the sun is strong, and w: on the clouds
+-- their alpha (as thick as the atmosphere), on the planet the rim's strength; PlanetCoords1: the
+-- globe's centre and radius in metres (> 1000 turns the mod's code on in the shader).
 local function SetCoords(r)
 	local vec4f = Global("vec4f")
 	local sun, g = r.sbm_sun or { 0.0, 0.0, -1.0 }, r.sbm_globe or { 0.0, 0.0, 0.0, 0.0 }
@@ -189,7 +198,8 @@ function GlobeShader.SetTerraform(renderables, t)
 		m:SetUniform("PlanetVegetation", t.vegetation + 0.0)
 		m:SetUniform("PlanetTemperature", t.temperature + 0.0)
 		m:SetUniform("PlanetAtmosphere", t.atmosphere + 0.0)
-		r.sbm_opacity = r.sbm_clouds and math.max(0.0, math.min(1.0, t.atmosphere + 0.0)) or 1.0
+		r.sbm_opacity = r.sbm_clouds and math.max(0.0, math.min(1.0, t.atmosphere * GlobeShader.CLOUD_OPACITY + 0.0))
+			or GlobeShader.RIM_STRENGTH + 0.0
 		SetCoords(r)
 	end
 end
@@ -198,7 +208,8 @@ end
 -- metres as the shader works (game units / guim).
 function GlobeShader.SetLight(renderables, sun, center, radius, guim)
 	for _, r in ipairs(renderables or {}) do
-		r.sbm_sun = { sun[1], sun[2], sun[3] }
+		local k = GlobeShader.SUN_STRENGTH
+		r.sbm_sun = { sun[1] * k, sun[2] * k, sun[3] * k }
 		r.sbm_globe = { center[1] / guim, center[2] / guim, center[3] / guim, radius / guim }
 		SetCoords(r)
 	end
@@ -245,7 +256,7 @@ function GlobeShader.BuildMeshes(map, parent, entity, shader_name, list, clouds)
 			Mesh = mesh_resource,
 		}, map, nil)
 		r.sbm_clouds = clouds == true
-		r.sbm_opacity = clouds and 0.0 or 1.0
+		r.sbm_opacity = clouds and 0.0 or GlobeShader.RIM_STRENGTH + 0.0
 		-- Never saved (a ProcRenderable is saved like any Object otherwise: see sbm_overview_render).
 		if const_tbl.gofPermanent and type(r.ClearGameFlags) == "function" then pcall(r.ClearGameFlags, r, const_tbl.gofPermanent) end
 		for name, value in pairs(maps) do r.Material:SetUniform(name, value) end

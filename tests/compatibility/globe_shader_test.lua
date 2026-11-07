@@ -169,8 +169,10 @@ check(#ln == 2 and #en == 0, "no cloud entity: the planet alone")
 -- 5. The globe's values in the game's PlanetCoords uniforms.
 G.SetLight(list, { -1, 0, 0 }, { 409600, 2000000, -3600000 }, 3000000, 100)
 local u = list[1].Material.uniforms
-check(u.PlanetCoords0[1] == -1 and u.PlanetCoords0[2] == 0 and u.PlanetCoords0[3] == 0 and u.PlanetCoords0[4] == 1.0,
-	"PlanetCoords0: the light's direction, the planet opaque")
+check(G.SUN_STRENGTH == 1.4 and G.RIM_STRENGTH == 0.0 and G.CLOUD_OPACITY == 0.35,
+	"the look tuned against the Options film: sun 1.4, no rim on the planet (it turned the red limb pink), clouds at 35%")
+check(math.abs(u.PlanetCoords0[1] + 1.4) < 1e-9 and u.PlanetCoords0[2] == 0 and u.PlanetCoords0[3] == 0 and u.PlanetCoords0[4] == 0.0,
+	"PlanetCoords0: the light's direction, as long as the sun is strong; w on the planet: the rim's strength")
 check(u.PlanetCoords1[1] == 4096 and u.PlanetCoords1[3] == -36000 and u.PlanetCoords1[4] == 30000, "PlanetCoords1: centre and radius in metres")
 check(u.PlanetCoords1[4] > 1000, "a radius above 1000 m turns the mod's code on in the shader")
 check(u.SbmSun == nil and u.SbmGlobe == nil and u.SbmLook == nil, "no uniforms the game's start-up list lacks")
@@ -180,11 +182,19 @@ check(math.abs(t.water - 735 * 40 / 1000 / 100) < 1e-9 and t.vegetation == 0.2 a
 	"the colony screen's terraforming values (PlanetScene.lua)")
 G.SetTerraform(list, t)
 check(list[2].Material.uniforms.PlanetTemperature == 0.6 and list[3].Material.uniforms.PlanetWater == t.water, "applied to every mesh")
-check(list[1].Material.uniforms.PlanetCoords0[4] == 1.0 and list[3].Material.uniforms.PlanetCoords0[4] == 0.8,
-	"the planet opaque, the clouds as thick as the atmosphere (80%)")
-check(list[3].Material.uniforms.PlanetCoords0[1] == -1 and list[3].Material.uniforms.PlanetCoords1[4] == 30000, "terraforming keeps the light")
+check(list[1].Material.uniforms.PlanetCoords0[4] == 0.0 and math.abs(list[3].Material.uniforms.PlanetCoords0[4] - 0.28) < 1e-9,
+	"the planet's rim off, the clouds as thick as the atmosphere (80%) times the cloud opacity (35%)")
+check(math.abs(list[3].Material.uniforms.PlanetCoords0[1] + 1.4) < 1e-9 and list[3].Material.uniforms.PlanetCoords1[4] == 30000,
+	"terraforming keeps the light")
 G.SetLight(list, { 0, 1, 0 }, { 0, 0, 0 }, 3000000, 100)
-check(list[3].Material.uniforms.PlanetCoords0[4] == 0.8 and list[3].Material.uniforms.PlanetCoords0[2] == 1, "a light update keeps the clouds' opacity")
+check(math.abs(list[3].Material.uniforms.PlanetCoords0[4] - 0.28) < 1e-9 and math.abs(list[3].Material.uniforms.PlanetCoords0[2] - 1.4) < 1e-9,
+	"a light update keeps the clouds' opacity")
+G.SUN_STRENGTH, G.RIM_STRENGTH, G.CLOUD_OPACITY = 2.0, 0.5, 1.0
+G.SetLight(list, { 0, 0, -1 }, { 0, 0, 0 }, 3000000, 100)
+G.SetTerraform(list, t)
+check(list[1].Material.uniforms.PlanetCoords0[3] == -2.0 and list[1].Material.uniforms.PlanetCoords0[4] == 0.5
+	and list[3].Material.uniforms.PlanetCoords0[4] == 0.8, "the strengths are read when the light and terraforming are set")
+G.SUN_STRENGTH, G.RIM_STRENGTH, G.CLOUD_OPACITY = 1.4, 0.0, 0.35
 
 -- 6. The shipped shader: the game's PlanetObject.fx with guarded edits, no new uniforms.
 local fx = read("GlobeShaders/PlanetObject.fx")
@@ -192,10 +202,25 @@ check(fx:find("#define SBM_GLOBE_ACTIVE (PlanetCoords1.w > 1000.0f)", 1, true), 
 check(not fx:find("DECL_UNIFORM(float4, Sbm", 1, true) and not fx:find("SbmSun", 1, true), "no new uniforms")
 check(fx:find("if (SBM_GLOBE_ACTIVE)\n\t\tsbm_sun.DirWorld.xyz = normalize(PlanetCoords0.xyz);", 1, true), "the light from PlanetCoords0 on the globe only")
 check(fx:find("if (!SBM_GLOBE_ACTIVE)\n\t\tmaterial_data.base_color.xyz = LightModelDesatBaseColor", 1, true), "the colony screen keeps the desaturation")
-check(fx:find("const float sbm_env_scale = SBM_GLOBE_ACTIVE ? SBM_GLOBE_AMBIENT : 1.0f;", 1, true), "ambient: a quarter on the globe, full elsewhere")
+-- The globe lights itself, like the film (the scene's sun, sky light and ambient overexposed it).
+check(fx:find("\tComputeEnvLight(fragmentData.diffuse, fragmentData.specular, material_data, shading.NoV, shading.R);", 1, true),
+	"the game's ambient light, untouched for the colony screen")
 check(fx:find("const float3 skyV = ComputePlanetV(float3(0.0f, 0.0f, 300.0f), fragmentData.view);", 1, true)
-	and fx:find("SbmComputePlanetV(PlanetCoords1.xyz, PlanetCoords1.w, fragmentData.view)", 1, true), "glow: the game's, or the globe's")
-check(fx:find("base_color.w * (SBM_GLOBE_ACTIVE ? PlanetCoords0.w : 1.0f)", 1, true), "alpha: the clouds' opacity on the globe only")
+	and fx:find("fragmentData.color += PlanetSurfaceSunlight(skyV, material_data.normal);", 1, true), "the game's glow on the colony screen")
+check(fx:find("fragmentData.color = SbmGlobeLight(material_data.diffuse_color, material_data.normal, material_data.geometry_normal,", 1, true)
+	and not fx:find("SbmPlanetSurfaceSunlight", 1, true), "the globe: its own light replaces the scene's (no sky glow)")
+check(fx:find("const float gain = length(light_travel);", 1, true) and fx:find("smoothstep(-0.12f, 0.30f, ng)", 1, true),
+	"the sun's strength is the light vector's length; a soft terminator on the sphere's normal")
+check(fx:find("SBM_GLOBE_ACTIVE\n\t\t? lerp(float3(0.06f, 0.30f, 0.36f), float3(0.01f, 0.13f, 0.22f)", 1, true)
+	and fx:find(": lerp(float3(0.1f, 0.1f, 0.5f), float3(0, 0, 0.4f)", 1, true), "the film's teal seas on the globe, the game's water elsewhere")
+check(fx:find("SBM_GLOBE_ACTIVE ? float3(0.17f, 0.26f, 0.06f) : float3(0.20f, 0.20f, 0.0f)", 1, true)
+	and fx:find("SBM_GLOBE_ACTIVE ? float3(0.06f, 0.14f, 0.04f) : float3(0.0f, 0.04f, 0.0f)", 1, true), "the film's vegetation on the globe only")
+check(fx:find("#if !defined(TERRAFORM)\n\t\t// The cloud shell carries the halo", 1, true) and fx:find("#define SBM_HALO 0.4f", 1, true),
+	"the blue halo on the cloud shell, not on the planet")
+check(fx:find("#define SBM_GLOBE_ALPHA (SBM_GLOBE_ACTIVE ? PlanetCoords0.w : 1.0f)", 1, true)
+	and fx:find("#define SBM_RIM_STRENGTH PlanetCoords0.w\n#define SBM_GLOBE_ALPHA 1.0f", 1, true)
+	and fx:find("FRAG_OUT(main) = float4(fragmentData.color, sbm_alpha);", 1, true),
+	"alpha: the clouds' opacity on the globe's clouds; the planet's w is the rim (its alpha stays the texture's)")
 check(fx:find("distance = min(distance, SBM_GLOBE_ACTIVE ? 10000.0f : new_distance);", 1, true), "landing-spot marks only on the colony screen")
 check(not fx:find("SceneLights[0].DirWorld", 1, true), "the direction always comes from sbm_sun (the scene's, or the globe's)")
 check(fx:find("#if defined(TERRAFORM)", 1, true), "the terraforming code is kept")
