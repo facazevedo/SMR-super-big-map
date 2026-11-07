@@ -317,6 +317,9 @@ do
 	Ws.time = 720 * 500 -- noon
 	step(Ws)
 	check(calls.built == 1 and live(Ws) == 3, "rotating: the chain plus the shader meshes")
+	local gs = Rs.GlobeStatus()
+	check(gs.objects == 3 and gs.renderables == 2 and gs.extra == 1 and gs.mode == "rotating" and gs.procedural_failed == false,
+		"GlobeStatus reports the chain, the meshes, the cloud holder and the mode")
 	local leaf_s = Ws.objects[3]
 	check(leaf_s.entity == "InvisibleObject" and calls.parent == leaf_s, "the plain entity is hidden; the meshes hang on the chain's end")
 	check(#calls.light == 1 and near(calls.light[1].sun, { -1, 0, 0 }) and calls.light[1].n == 2 and calls.light[1].guim == 100,

@@ -664,6 +664,14 @@ function OverviewRender.BackgroundMode()
 	return "static"
 end
 
+-- How the globe is built right now (diagnostics and the release check): chain objects, shader meshes
+-- (planet and clouds), extra objects (the cloud holder), the mode, and why a shader build fell back.
+function OverviewRender.GlobeStatus()
+	local function n(t) return type(t) == "table" and #t or 0 end
+	return { objects = n(globe_state.objects), renderables = n(globe_state.renderables), extra = n(globe_state.extra),
+		mode = globe_state.mode or false, procedural_failed = globe_state.procedural_failed or false }
+end
+
 -- The colony's terraforming changed (the temporary Complete Terraforming button): read it on the
 -- next frame instead of within five seconds.
 function OverviewRender.RefreshGlobeTerraform()
