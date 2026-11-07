@@ -104,6 +104,16 @@ check(A.NearPlane(1500000, nil) == 1575000 and A.NearPlane(nil, 1) == nil, "no g
 local pb = A.PulledBack({ 10, 20, 30 }, { 0, 0, 0 }, 6)
 check(pb[1] == 60 and pb[2] == 120 and pb[3] == 180, "the eye pulled back along its line to the look-at point")
 check(A.PULL_BACK == 6 and A.TIME_OUT == 1600 and A.TIME_IN == 1400 and A.EASING == "Sin in/out", "the animation's shape")
+-- geObject.cpp(1702) "pos.z > -g_lvSaneZ & pos.z < g_lvSaneZ": the game's camera object follows the
+-- camera, so the pulled-back eye must stay in the engine's sane range (owner report 2026-11-07;
+-- SetPos measured: 8,000,000 taken, 12,000,000 refused).
+check(A.SAFE_COORDINATE == 6000000, "a safe bound below the engine's (about 8.4 million)")
+check(A.SafePullBack({ 0, 0, 500000 }, { 0, 0, 0 }, 6, 6000000) == 6, "a low camera: the full 6x")
+check(math.abs(A.SafePullBack({ 0, 0, 1400000 }, { 0, 0, 25000 }, 6, 6000000) - (5975000 / 1375000)) < 1e-9,
+	"a higher camera (as in the owner's game): capped so the eye stays at 6,000,000")
+check(math.abs(A.SafePullBack({ 0, -2000000, 100 }, { 0, 1000000, 0 }, 6, 6000000) - (7000000 / 3000000)) < 1e-9,
+	"every axis is capped (here y, going negative)")
+check(A.SafePullBack({ 0, 0, 7000000 }, { 0, 0, 0 }, 6, 6000000) == 1.0, "never closer than the camera already is")
 
 -- 2. The overview's zoom: past the overview hides the map; zooming in brings it back.
 local A2, W2, S2 = load_module()
@@ -147,11 +157,14 @@ local eye0, look0 = W4.eye, W4.lookat
 check(A4.Toggle() == true and A4.IsAnimating() and A4.Toggle() == false, "started; a second press during the animation does nothing")
 run(W4, 100)
 local out = W4.camera_calls[1]
-check(out and out.time == 1600 and out.easing == "Sin in/out" and math.abs(dist(out.pos, look0) - 6 * dist(eye0, look0)) < 2,
-	"the camera pulls back to six times its distance")
+-- This camera (the harness's: 1,037,749 high) would reach 6.1 million at 6x: capped at 6,000,000.
+local factor = (6000000 - 24852) / (1037749 - 24852)
+check(out and out.time == 1600 and out.easing == "Sin in/out" and math.abs(dist(out.pos, look0) - factor * dist(eye0, look0)) < 2,
+	"the camera pulls back as far as the engine's sane range allows (5.9x here, at most 6x)")
+check(out.pos.Z <= 6000000 and out.pos.Z >= 5999998, "the eye stops at the safe height")
 check(out.lookat == look0, "still looking at the same point")
 check(W4.frozen[1] == true, "the globe frozen for the animation")
-check(W4.props.LookatDistZoomOut == 20000 * 6 * 1.25, "the overview's distance cap raised for the animation")
+check(math.abs(W4.props.LookatDistZoomOut - 20000 * factor * 1.25) < 1e-6, "the overview's distance cap raised for the animation")
 check(W4.hr.FarZ > 12000000, "the far plane raised so Mars is not cut off")
 -- reShadowmapMath.cpp(183) "p.z + edge.z*t - fMinHeight < 0.0015f" fired as the map started to hide
 -- (owner report 2026-11-07, "when I tried the second zoom out"; reproduced live, gone with this).

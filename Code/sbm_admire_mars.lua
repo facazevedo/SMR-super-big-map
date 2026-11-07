@@ -73,6 +73,26 @@ function Admire.PulledBack(eye, lookat, k)
 	return { lookat[1] + (eye[1] - lookat[1]) * k, lookat[2] + (eye[2] - lookat[2]) * k, lookat[3] + (eye[3] - lookat[3]) * k }
 end
 
+-- The engine keeps every object within a "sane" range (geObject.cpp(1702) "pos.z > -g_lvSaneZ & pos.z
+-- < g_lvSaneZ"; SetPos refuses 12,000,000 and takes 8,000,000, measured: about 2^23). The game moves
+-- an invisible camera object (CameraObj, ActionFX.lua) to the camera on every frame, so a camera
+-- pulled back past that range raised the assert (owner report 2026-11-07, versions 1252 and 1254:
+-- a camera starting higher than the harness's, 6 times as far, went over). The pull-back is capped
+-- so the eye stays within SAFE_COORDINATE on every axis; the map still shrinks onto Mars, a little
+-- less when the cap applies.
+Admire.SAFE_COORDINATE = 6000000
+
+-- Pure: the pull-back factor (at most k) that keeps the pulled-back eye within +-limit on each axis.
+function Admire.SafePullBack(eye, lookat, k, limit)
+	local factor = k
+	for i = 1, 3 do
+		local d = eye[i] - lookat[i]
+		if d > 0 then factor = math.min(factor, (limit - lookat[i]) / d)
+		elseif d < 0 then factor = math.min(factor, (-limit - lookat[i]) / d) end
+	end
+	return math.max(1.0, factor)
+end
+
 local function XYZ(p) return { p:x() + 0.0, p:y() + 0.0, p:z() + 0.0 } end
 local function Dist(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2 + (a[3] - b[3]) ^ 2) end
 
@@ -193,7 +213,8 @@ function Admire.Run(hide)
 	if type(rts) ~= "table" or type(pt) ~= "function" then return false end
 	st.animating = true
 	local eye0, look0 = rts.GetEye(), rts.GetLookAt()
-	local far = Admire.PulledBack(XYZ(eye0), XYZ(look0), Admire.PULL_BACK)
+	local factor = Admire.SafePullBack(XYZ(eye0), XYZ(look0), Admire.PULL_BACK, Admire.SAFE_COORDINATE)
+	local far = Admire.PulledBack(XYZ(eye0), XYZ(look0), factor)
 	local far_pt = pt(math.floor(far[1] + 0.5), math.floor(far[2] + 0.5), math.floor(far[3] + 0.5))
 	Freeze(true)
 	ShadowsOff()
@@ -201,7 +222,7 @@ function Admire.Run(hide)
 	local zoom_out = ok_props and type(props) == "table" and tonumber(props.LookatDistZoomOut) or nil
 	if zoom_out then
 		st.zoom_out = zoom_out
-		pcall(rts.SetProperties, 1, { LookatDistZoomOut = zoom_out * Admire.PULL_BACK * 1.25 })
+		pcall(rts.SetProperties, 1, { LookatDistZoomOut = zoom_out * factor * 1.25 })
 	end
 	RaiseFarZ(far)
 	rts.SetCamera(far_pt, look0, Admire.TIME_OUT, Admire.EASING)
