@@ -221,4 +221,21 @@ check(config:find("config.OverviewGlobeShader = true", 1, true) and config:find(
 local src = read("Code/sbm_globe_shader.lua")
 check(src:find('local MOD_PATH = rawget(_G, "CurrentModPath")', 1, true), "the mod's folder is captured while its code loads")
 
+-- 7. The upload package carries the shader: the game packs every mod file that no ignore_files
+-- wildcard matches (GedModEditor.lua CreatePackageForUpload). Verified 2026-11-07 with DbgPackMod on
+-- the deployed 1237: 108 files packed, all identical, GlobeShaders/SbmPlanet.fx included.
+local patterns = {}
+for pattern in metadata:match("'ignore_files', (%b{})"):gmatch('"([^"]+)"') do patterns[#patterns + 1] = pattern end
+check(#patterns > 0, "ignore_files read")
+local function wildcard(file, pattern)
+	local lua_pattern = "^" .. pattern:gsub("[%.%-%+%?%(%)%[%]%^%$%%]", "%%%0"):gsub("%*", ".*") .. "$"
+	return file:find(lua_pattern) ~= nil
+end
+check(wildcard("tests/x.lua", "tests/*") and wildcard("a/.git/b", "*.git/*") and not wildcard("Code/a.lua", "tests/*"), "the wildcard rule")
+for _, file in ipairs({ "GlobeShaders/SbmPlanet.fx", "Shaders/DarknessReveal.fx", "ShaderCache/123", "Code/sbm_globe_shader.lua" }) do
+	for _, pattern in ipairs(patterns) do
+		check(not wildcard(file, pattern), file .. " is packed (not matched by " .. pattern .. ")")
+	end
+end
+
 print("globe shader: " .. checks .. " checks passed")
