@@ -13,10 +13,19 @@ local function load_module(opts)
 	local world = { language = opts.language or "English" }
 	local options_class = { properties = { { id = "SuperBigMapMaxZoom", SortKey = 5000, category = "SuperBigMap" } } }
 	local live_obj = { props_cache = { "cached" } }
+	-- The mod environment hides AccountStorage (measured live: Global returned nil, so a saved
+	-- Classic was read as Mars); the game's GetAccountStorageOptionValue is what mods can call.
+	local account = opts.account or { Options = {} }
+	world.account = account
 	local globals = {
 		OptionsObject = options_class,
 		OptionsObj = live_obj,
-		AccountStorage = opts.account or { Options = {} },
+		AccountStorage = nil,
+		GetAccountStorageOptionValue = function(id)
+			local v = account.Options[id]
+			if v ~= nil then return v end
+			return rawget(options_class, id)
+		end,
 		Untranslated = function(s) return "U:" .. s end,
 		OnMsg = {},
 	}
@@ -41,11 +50,15 @@ local B, W = load_module()
 check(B.OPTION_ID == "SuperBigMapOverviewBackground", "option id")
 check(B.CLASSIC == "classic" and B.MARS == "mars" and B.DEFAULT == "mars", "Classic or Mars; Mars by default")
 check(B.Get() == "mars" and B.IsMars() == true, "nothing saved: Mars")
-W.globals.AccountStorage.Options[B.OPTION_ID] = "classic"
+W.account.Options[B.OPTION_ID] = "classic"
 check(B.Get() == "classic" and B.IsMars() == false, "the saved choice: Classic")
-W.globals.AccountStorage.Options[B.OPTION_ID] = "space"
+W.account.Options[B.OPTION_ID] = "space"
 check(B.Get() == "mars", "an unknown saved value: the default")
-W.globals.AccountStorage.Options[B.OPTION_ID] = nil
+W.account.Options[B.OPTION_ID] = nil
+
+local src = read("Code/sbm_background_option.lua")
+check(not src:find('Global("AccountStorage")', 1, true), "never reads AccountStorage (hidden from mods)")
+check(src:find('Global("GetAccountStorageOptionValue")', 1, true), "reads the account through the game's accessor")
 
 -- 2. The drop-down on the mod's page, above Max Zoom Level, saved for the account.
 check(B.AppendOption() == true and B.IsInstalled(), "appended")

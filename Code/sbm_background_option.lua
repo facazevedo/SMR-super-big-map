@@ -45,11 +45,17 @@ local function Valid(value)
 	return value == BackgroundOption.CLASSIC or value == BackgroundOption.MARS
 end
 
--- The saved choice (the account's options), or the default when unset or unknown.
+-- The saved choice (the account's options), or the default when unset or unknown. Mod code cannot
+-- see AccountStorage itself (the mod environment hides it: measured live, Global returned nil and
+-- Classic was ignored), so it is read through the game's GetAccountStorageOptionValue
+-- (CommonLua/OptionsObject.lua), which mods can call.
 function BackgroundOption.Get()
-	local account = Global("AccountStorage")
-	local options = type(account) == "table" and account.Options or nil
-	local value = type(options) == "table" and options[OPTION_ID] or nil
+	local get = Global("GetAccountStorageOptionValue")
+	local value = nil
+	if type(get) == "function" then
+		local ok, v = pcall(get, OPTION_ID)
+		if ok then value = v end
+	end
 	if Valid(value) then return value end
 	return BackgroundOption.DEFAULT
 end

@@ -372,12 +372,40 @@ local globe_state = { objects = false, center = false, radius = false, shade = f
 -- real direction, so the lit side follows the sun across the sol (east half at dawn, the face at
 -- noon, west at dusk: seen live). At night the game lights the scene with its night light from
 -- above, which lit the whole face blue; the real sun is then below the horizon, behind Mars, so the
--- face turns dark: a colour modifier follows the sun's height (GetVisualSunDir, the direction to the
--- sun) from full light at +3 degrees down to the night shade at -7 degrees. 100 is the engine's
--- neutral modifier (RGB 100,100,100, read from the game).
+-- face turns dark: a colour modifier follows the sun's height from full light at +3 degrees down to
+-- the night shade at -7 degrees. 100 is the engine's neutral modifier (RGB 100,100,100, read from the
+-- game). The height comes from the game's time-of-day model on its clock (GetTimeOfDay, sunrise
+-- hr.TODSunriseTime 03:50, sunset hr.TODSunsetTime 20:10, peak hr.TODSunMaxElevation 60 deg; the game's
+-- IsDarkHour agrees). GetVisualSunDir is the current light's direction (the night light at night),
+-- which points down day and night (measured: z -0.53 at 02:04 and at 07:34), so it cannot tell.
 OverviewRender.GLOBE_NIGHT_SHADE = 12
 OverviewRender.GLOBE_SHADE_FULL_SIN = 0.05 -- about +3 degrees
 OverviewRender.GLOBE_SHADE_DARK_SIN = -0.12 -- about -7 degrees
+
+-- Pure: the sine of the sun's height at minute t of the day (0..1439), for sunrise/sunset minutes and
+-- the noon elevation (degrees): a sine arch by day, the same arch below the horizon by night.
+function OverviewRender.SunHeightSin(t, rise, set, max_deg)
+	if type(t) ~= "number" or type(rise) ~= "number" or type(set) ~= "number" or set <= rise then return nil end
+	max_deg = type(max_deg) == "number" and max_deg or 60
+	local day = set - rise
+	local elev
+	if t >= rise and t <= set then
+		elev = max_deg * math.sin(math.pi * (t - rise) / day)
+	else
+		local night = 1440 - day
+		elev = -max_deg * math.sin(math.pi * ((t - set) % 1440) / night)
+	end
+	return math.sin(math.rad(elev))
+end
+
+local function SunHeightNow()
+	local tod, hr = Global("GetTimeOfDay"), Global("hr")
+	if type(tod) ~= "function" or type(hr) ~= "table" then return nil end
+	local ok, h, m = pcall(tod)
+	if not ok or type(h) ~= "number" then return nil end
+	local max_elev = type(hr.TODSunMaxElevation) == "number" and hr.TODSunMaxElevation / 60.0 or 60
+	return OverviewRender.SunHeightSin(h * 60 + (m or 0), hr.TODSunriseTime, hr.TODSunsetTime, max_elev)
+end
 
 -- Pure: the modifier level (GLOBE_NIGHT_SHADE..100) for the sine of the sun's height.
 function OverviewRender.GlobeShade(sun_sin)
@@ -477,10 +505,9 @@ function OverviewRender.StepGlobe(map)
 	end
 	local objects = globe_state.objects
 	local leaf = objects and objects[#objects]
-	local sun_dir, rgb = Global("GetVisualSunDir"), Global("RGB")
-	if leaf and type(sun_dir) == "function" and type(rgb) == "function" then
-		local _, _, sun_z = sun_dir()
-		local shade = OverviewRender.GlobeShade(sun_z)
+	local rgb = Global("RGB")
+	if leaf and type(rgb) == "function" then
+		local shade = OverviewRender.GlobeShade(SunHeightNow())
 		if shade ~= globe_state.shade then
 			leaf:SetColorModifier(rgb(shade, shade, shade))
 			globe_state.shade = shade

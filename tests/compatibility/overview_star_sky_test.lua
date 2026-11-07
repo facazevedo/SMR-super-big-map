@@ -52,7 +52,7 @@ local function load_module(opts)
 		return o
 	end
 	local globals = {
-		hr = {},
+		hr = { TODSunriseTime = 230, TODSunsetTime = 1210, TODSunMaxElevation = 60 * 60 },
 		const = const,
 		point = P,
 		camera = { GetEye = function() return P(world.eye[1], world.eye[2], world.eye[3]) end },
@@ -84,8 +84,10 @@ local function load_module(opts)
 		IsValid = function(o) return type(o) == "table" and o.valid == true end,
 		GetEntityBSphere = function(e) assert(e == "PlanetMars"); return P(0, 0, 0), 1000 end,
 		GameTime = function() return world.time end,
-		-- The direction to the sun; z is the sine of its height (below the horizon at night).
-		GetVisualSunDir = function() return 0.0, -0.6, world.sun_z or 0.7 end,
+		-- The game's clock; its time-of-day model (hr) puts sunrise at 03:50 and sunset at 20:10.
+		GetTimeOfDay = function() return world.hour or 12, world.minute or 0 end,
+		-- The current light's direction points down day and night (measured), never the sun's height.
+		GetVisualSunDir = function() return -0.7, -0.46, -0.53 end,
 		RGB = function(r, g, b) return { r = r, g = g, b = b } end,
 		CurrentMap = surface,
 	}
@@ -170,6 +172,13 @@ local tw = R.GlobeShade(-0.035)
 check(tw > 12 and tw < 100, "twilight: in between")
 check(R.GlobeShade(-0.1) <= R.GlobeShade(-0.05) and R.GlobeShade(-0.05) <= R.GlobeShade(0.0), "darker as the sun sinks")
 check(R.GlobeShade(nil) == 100, "no sun: untouched")
+local function sun(h, m) return R.SunHeightSin(h * 60 + m, 230, 1210, 60) end
+check(math.abs(sun(3, 50)) < 1e-9 and math.abs(sun(20, 10)) < 1e-9, "on the horizon at sunrise and sunset")
+check(math.abs(sun(12, 0) - math.sin(math.rad(60))) < 1e-9, "60 degrees at noon")
+check(sun(7, 34) > 0.5 and R.GlobeShade(sun(7, 34)) == 100, "07:34: lit (the light-direction read made it dark here)")
+check(sun(2, 4) < -0.12 and R.GlobeShade(sun(2, 4)) == 12, "02:04: night, dark")
+check(sun(21, 0) < 0 and sun(21, 0) > sun(23, 0), "after sunset: sinking")
+check(R.SunHeightSin(600, 230, 230, 60) == nil and R.SunHeightSin(nil, 230, 1210, 60) == nil, "bad input: none")
 check(R.SPACE_SKY_STARS_POLE_ALT == 900 and R.SPACE_SKY_STARS_ROTATION == 3000, "the Milky Way across the globe (measured)")
 local mw = {}
 for _, e in ipairs(R.SpaceSkyParams(NOON, 100)) do mw[e[1]] = e end
@@ -206,10 +215,13 @@ local made = #Wd.objects
 Wd.time = 360000 + 7200
 step(Wd)
 check(#Wd.objects == made and root.angle == nil and Wd.params.StarsRotation == 3000, "time passes: nothing turns, nothing re-created")
-Wd.sun_z = -0.5
+Wd.hour, Wd.minute = 2, 4
 step(Wd)
 check(leaf.color.r == 12 and #Wd.objects == made, "night: the face goes dark")
-Wd.sun_z = 0.7
+Wd.hour, Wd.minute = 20, 20
+step(Wd)
+check(leaf.color.r > 12 and leaf.color.r < 100, "dusk: fading")
+Wd.hour, Wd.minute = 7, 34
 step(Wd)
 check(leaf.color.r == 100, "morning: lit again")
 step(Wd)
