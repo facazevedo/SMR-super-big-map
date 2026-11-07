@@ -206,7 +206,7 @@ end
 -- Three values change, only while the overview is settled: the simulated planet shrinks to 10 m
 -- (it no longer blocks those rays), the simulated atmosphere is 1.5 km deep instead of 10 km (rays
 -- into space cross little air, so space stays near black, while the short path to the terrain still
--- carries the haze), and stars / Milky Way are at least vanilla's night strength (3 / 7). The planet
+-- carries the haze), and stars / Milky Way are fixed (SPACE_SKY_STARS / _MILKY_WAY below). The planet
 -- scale keeps the zoom-out rule above (SkyScaleFor), so the haze on the map is the zoomed-out one.
 -- Measured at noon, 45S120W: terrain colour saturation 58 (1227: 67-79, hazy; 1228's space sky: 72),
 -- space luma 37 with a full star field (1227: no stars). 1228's asteroid values (scale 10, 100 km
@@ -222,8 +222,13 @@ end
 -- entity stands still in the scene's light (GlobeShade below).
 OverviewRender.SPACE_SKY_PLANET_RADIUS_M = 10
 OverviewRender.SPACE_SKY_ATMOSPHERE_HEIGHT_M = 1500
-OverviewRender.SPACE_SKY_MIN_STARS = 3.0
-OverviewRender.SPACE_SKY_MIN_MILKY_WAY = 7.0
+-- Stars and Milky Way as a camera exposed for a sunlit planet sees them (owner 2026-11-07: "make ...
+-- sky realistic", after "is the milky way exaggerated now": it was, at the game's night strength 7
+-- with stars at 3 the band's brown dust lanes dominated and the faint stars greyed space). Fixed day
+-- and night, so the lightmodel's own night values (up to 7) do not raise them; tuned live against
+-- the Options menu's film (near-black space, faint stars, a faint Milky Way).
+OverviewRender.SPACE_SKY_STARS = 4.0
+OverviewRender.SPACE_SKY_MILKY_WAY = 0.4
 -- The Milky Way beside the globe (owner 2026-11-06: "why I don't see the milky way in the sky behind
 -- mars", "the star field doesn't need to move"). The band is fixed in the game's sky (pole altitude
 -- 48.1 deg, rotation 200.0 deg in every Martian lightmodel) and fell behind the globe or out of the
@@ -278,8 +283,8 @@ function OverviewRender.SpaceSkyParams(lm, guim, zoom_scale)
 		-- The lightmodel stores lengths in game units; the scene parameters are in metres.
 		{ "AtmospherePlanetRadius", math.floor(radius / guim + 0.5), OverviewRender.SPACE_SKY_PLANET_RADIUS_M },
 		{ "AtmosphereHeight", math.floor(height / guim + 0.5), OverviewRender.SPACE_SKY_ATMOSPHERE_HEIGHT_M },
-		{ "StarsIntensity", stars, math.max(stars, OverviewRender.SPACE_SKY_MIN_STARS) },
-		{ "MilkyWayIntensity", milky_way, math.max(milky_way, OverviewRender.SPACE_SKY_MIN_MILKY_WAY) },
+		{ "StarsIntensity", stars, OverviewRender.SPACE_SKY_STARS },
+		{ "MilkyWayIntensity", milky_way, OverviewRender.SPACE_SKY_MILKY_WAY },
 		{ "StarsPoleAlt", pole_alt, OverviewRender.SPACE_SKY_STARS_POLE_ALT },
 		{ "StarsRotation", rotation, OverviewRender.SPACE_SKY_STARS_ROTATION },
 	}

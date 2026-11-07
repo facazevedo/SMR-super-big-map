@@ -146,17 +146,20 @@ local R, Wd = load_module()
 
 -- 1. The sky values: haze kept, stars shown.
 check(R.SPACE_SKY_PLANET_RADIUS_M == 10 and R.SPACE_SKY_ATMOSPHERE_HEIGHT_M == 1500, "10 m planet, 1.5 km atmosphere")
-check(R.SPACE_SKY_MIN_STARS == 3.0 and R.SPACE_SKY_MIN_MILKY_WAY == 7.0, "vanilla's night stars and Milky Way")
+check(R.SPACE_SKY_STARS == 4.0 and R.SPACE_SKY_MILKY_WAY == 0.4 and R.SPACE_SKY_MIN_MILKY_WAY == nil,
+	"a realistic sky: distinct stars, a faint Milky Way (the game's night 7 was exaggerated: brown dust lanes, grey grain)")
 check(R.SPACE_SKY_PLANET_SCALE == nil, "1228's scale 10 (it took the haze away) is gone")
 local by = {}
 for _, e in ipairs(R.SpaceSkyParams(NOON, 100, 248815)) do by[e[1]] = e end
 check(by.AtmospherePlanetScale[2] == 12000 and by.AtmospherePlanetScale[3] == 248815, "scale: the zoom-out rule's (the haze)")
 check(by.AtmospherePlanetRadius[2] == 3389500 and by.AtmospherePlanetRadius[3] == 10, "radius: game units to metres, then 10 m")
 check(by.AtmosphereHeight[2] == 10000 and by.AtmosphereHeight[3] == 1500, "height: 10 km to 1.5 km")
-check(by.StarsIntensity[3] == 3.0 and by.MilkyWayIntensity[3] == 7.0, "noon stars raised")
+check(by.StarsIntensity[3] == 4.0 and by.MilkyWayIntensity[3] == 0.4, "noon: the overview's stars and faint Milky Way")
 local n = {}
 for _, e in ipairs(R.SpaceSkyParams(NIGHT, 100)) do n[e[1]] = e end
 check(n.AtmospherePlanetScale[3] == 12000, "no zoom-out scale: the lightmodel's")
+check(n.StarsIntensity[3] == 4.0 and n.MilkyWayIntensity[3] == 0.4 and n.MilkyWayIntensity[2] == 7.0,
+	"night: the same sky, the lightmodel's Milky Way 7 not kept")
 check(R.SpaceSkyParams({ atmosphere_planet_scale = 1 }, 100) == nil, "an incomplete atmosphere: nothing")
 
 -- 2. The narrowest cone and the globe's placement for the measured overview camera.
@@ -221,7 +224,7 @@ Wd.globals.CameraTransitionThread = nil
 Wd.time = 360000
 step(Wd)
 check(Wd.params.AtmospherePlanetRadius == 10 and Wd.params.AtmosphereHeight == 1500, "overview: tiny planet, shallow air")
-check(Wd.params.StarsIntensity == 3.0 and Wd.params.MilkyWayIntensity == 7.0, "overview: stars and Milky Way")
+check(Wd.params.StarsIntensity == 4.0 and Wd.params.MilkyWayIntensity == 0.4, "overview: stars and a faint Milky Way")
 check(Wd.params.AtmospherePlanetScale > 12000, "overview: the zoom-out scale, so the map keeps its haze")
 check(live(Wd) == 3, "the globe: three linked objects")
 local root, leaf = Wd.objects[1], Wd.objects[3]
@@ -509,6 +512,7 @@ do
 	W6.overview = true
 	step(W6)
 	check(live(W6) == 3, "night: the globe too")
+	check(W6.params.MilkyWayIntensity == 0.4 and W6.params.StarsIntensity == 4.0, "night: the Milky Way lowered from the lightmodel's 7")
 	W6.params.AtmosphereHeight = 777
 	W6.globals.CurrentMap = { CurrentLightmodel = { NOON } }
 	check(step(W6) == "dead", "another map: the thread ends")
