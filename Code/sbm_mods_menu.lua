@@ -200,6 +200,11 @@ function Menu.DialogModeChanged(dialog, mode)
 		if Enabled() and Menu.InMainMenu() and background and type(background.AppendOption) == "function" then
 			SafeCall(background.AppendOption)
 		end
+		-- Planet Zoom too (an account option like Background).
+		local planet_zoom = SuperBigMap.PlanetZoomOption
+		if Enabled() and Menu.InMainMenu() and planet_zoom and type(planet_zoom.AppendOption) == "function" then
+			SafeCall(planet_zoom.AppendOption)
+		end
 		Menu.Apply("options_open")
 	end
 end

@@ -117,7 +117,7 @@ check(lifecycle:find('local background_option = SuperBigMap.BackgroundOption\n\t
 	"an expanded map lists it")
 check(lifecycle:find('if background_option and type(background_option.RestoreVanillaBehavior) == "function" then\n\t\tbackground_option.RestoreVanillaBehavior()', 1, true),
 	"any other map removes it")
-check(lifecycle:find('"ZoomOption",\n\t"BackgroundOption",\n\t"ModsMenu",', 1, true) and lifecycle:find('"ModsMenu",\n\t"BackgroundOption",\n\t"ZoomOption",', 1, true),
+check(lifecycle:find('"ZoomOption",\n\t"BackgroundOption",\n\t"PlanetZoomOption",\n\t"ModsMenu",', 1, true) and lifecycle:find('"ModsMenu",\n\t"PlanetZoomOption",\n\t"BackgroundOption",\n\t"ZoomOption",', 1, true),
 	"apply and restore orders")
 local metadata = read("metadata.lua")
 check(metadata:find('"Code/sbm_zoom_option.lua",\n\t\t"Code/sbm_background_option.lua",', 1, true), "loaded after the zoom option")

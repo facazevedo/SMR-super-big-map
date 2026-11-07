@@ -50,9 +50,16 @@ Admire.GLOBE_MARGIN = 0.97 -- and at most this share of the way to the globe's n
 local st = { hidden = false, animating = false, thread = false, near = false, near_old = false,
 	zoom_out = false, farz = false, farz_old = false, shadows = false }
 
+-- The player's Planet Zoom option (sbm_planet_zoom_option, On by default) and the config switch.
 local function Enabled()
 	local cfg = SuperBigMap.Config or {}
-	return cfg.OVERVIEW_ADMIRE_BUTTON ~= false
+	if cfg.OVERVIEW_ADMIRE_BUTTON == false then return false end
+	local option = SuperBigMap.PlanetZoomOption
+	if type(option) == "table" and type(option.Get) == "function" then
+		local ok, on = pcall(option.Get)
+		if ok and on == false then return false end
+	end
+	return true
 end
 
 -- Pure: the near plane that hides the map (its farthest point at map_far) but not the globe (its
@@ -381,7 +388,9 @@ function Admire.Uninstall()
 end
 
 function Admire.ApplyModBehavior()
-	if Enabled() then Admire.Install() end
+	-- Installed whatever Planet Zoom says now: the option is read on every zoom, so turning it On
+	-- later in the session works at once. Only the config switch keeps the hooks out entirely.
+	if (SuperBigMap.Config or {}).OVERVIEW_ADMIRE_BUTTON ~= false then Admire.Install() end
 	return true
 end
 

@@ -192,6 +192,10 @@ local function NormalizeVanillaRuntimeState(map, reason)
 	if background_option and type(background_option.RestoreVanillaBehavior) == "function" then
 		background_option.RestoreVanillaBehavior()
 	end
+	local planet_zoom_option = SuperBigMap.PlanetZoomOption
+	if planet_zoom_option and type(planet_zoom_option.RestoreVanillaBehavior) == "function" then
+		planet_zoom_option.RestoreVanillaBehavior()
+	end
 	local elevator_button = SuperBigMap.PlaceElevatorButton
 	if elevator_button and type(elevator_button.Hide) == "function" then
 		SafeCall(elevator_button.Hide)
@@ -496,6 +500,8 @@ function Lifecycle.Apply(map, rebuild, skip_buildable_rebuild)
 	if zoom_option and type(zoom_option.ApplyModBehavior) == "function" then SafeCall(zoom_option.ApplyModBehavior) end
 	local background_option = SuperBigMap.BackgroundOption
 	if background_option and type(background_option.ApplyModBehavior) == "function" then SafeCall(background_option.ApplyModBehavior) end
+	local planet_zoom_option = SuperBigMap.PlanetZoomOption
+	if planet_zoom_option and type(planet_zoom_option.ApplyModBehavior) == "function" then SafeCall(planet_zoom_option.ApplyModBehavior) end
 	local mods_menu = SuperBigMap.ModsMenu
 	if mods_menu and type(mods_menu.Apply) == "function" then SafeCall(mods_menu.Apply, "Lifecycle.Apply") end
 	ApplyUndergroundDarknessState(map)
@@ -550,6 +556,7 @@ local APPLY_ORDER = {
 	"AdmireMars",
 	"ZoomOption",
 	"BackgroundOption",
+	"PlanetZoomOption",
 	"ModsMenu",
 	"ZoomPlusIntegration",
 	"MapBounds",
@@ -567,6 +574,7 @@ local RESTORE_ORDER = {
 	"MapBounds",
 	"ZoomPlusIntegration",
 	"ModsMenu",
+	"PlanetZoomOption",
 	"BackgroundOption",
 	"ZoomOption",
 	"AdmireMars",
