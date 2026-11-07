@@ -100,7 +100,8 @@ local src = read("Code/sbm_overview_render.lua"):gsub("\r\n", "\n")
 for _, gone in ipairs({ "EyeClampFactor", "ViewHeldByBounds", "InstallScriptedMoveWatch", "rts.SetCamera" }) do
 	check(not src:find(gone, 1, true), "the camera pull-in is gone: " .. gone)
 end
-check(src:find("OverviewRender.StepView(map)\n\t\t\t\tif SkyEnabled() then OverviewRender.StepSky(map) end", 1, true), "far plane, then sky, each frame")
+check(src:find("OverviewRender.StepView(map)\n\t\t\t\tif SpaceSkyEnabled() and OverviewRender.InSettledOverview() then", 1, true)
+	and src:find("if SkyEnabled() then OverviewRender.StepSky(map) end", 1, true), "far plane, then sky, each frame")
 check(src:find("function OverviewRender.StopSky()\n\tOverviewRender.StopView()", 1, true), "stopping the thread restores FarZ")
 for _, path in ipairs({ "Code/ZoomPlus.lua", "Code/sbm_zoomplus_integration.lua" }) do
 	check(not read(path):find("AT_FAR_LIMIT", 1, true), path .. ": the pull-in's zoom-limit hook is gone")

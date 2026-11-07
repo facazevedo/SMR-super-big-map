@@ -128,7 +128,7 @@ end
 OverviewRender.SKY_MAX_EYE_HEIGHT_M = 500
 OverviewRender.SKY_SCALE_PARAM = "AtmospherePlanetScale"
 
-local sky_state = { thread = false, map = false, scaled = false, base = false }
+local sky_state = { thread = false, map = false, scaled = false, base = false, space = false }
 
 local function SkyEnabled()
 	local value = Config.SURFACE_SKY_CLAMP
@@ -192,6 +192,107 @@ function OverviewRender.StepSky(map)
 		sky_state.scaled = false
 	end
 	return nil
+end
+
+-- Stars and the Milky Way around the map in the overview (owner request 2026-11-06: "I want the
+-- sky to show stars and the galaxies when in overview mode", like the Invisible Terrain mod's
+-- asteroid belt). The overview camera looks steeply down, so past the map's edge it sees the sky
+-- below the horizon: the simulated planet and the near-black ground under the haze. The asteroid
+-- lightmodel shows space there because its camera is far above a small planet (planet scale 10,
+-- radius 100 km). While the expanded surface is in the overview (camera settled), the same two
+-- values put the simulated camera in space, and stars / Milky Way are at least vanilla's night
+-- strength (TheMartian/ColdWave nights: 3 and 7), day or night. Only the sky changes; the
+-- lightmodel itself (terrain light, colors, time of day) stays. Measured at noon, 45S120W: a dark
+-- surround (rgb 21,30,37) became a star field. Leaving the overview hands every value back.
+OverviewRender.SPACE_SKY_PLANET_SCALE = 10
+OverviewRender.SPACE_SKY_PLANET_RADIUS_M = 100000
+OverviewRender.SPACE_SKY_MIN_STARS = 3.0
+OverviewRender.SPACE_SKY_MIN_MILKY_WAY = 7.0
+
+local function SpaceSkyEnabled()
+	local value = Config.OVERVIEW_STAR_SKY
+	if value == nil then return true end
+	return value == true
+end
+
+local function NumberProperty(lm, id)
+	if type(lm) ~= "table" then return nil end
+	local value = rawget(lm, id)
+	if value == nil then value = lm[id] end
+	if value == nil and type(lm.GetProperty) == "function" then
+		local ok, v = pcall(lm.GetProperty, lm, id)
+		value = ok and v or nil
+	end
+	return type(value) == "number" and value or nil
+end
+
+-- Pure: { {param, lightmodel value, overview value}, ... } for a lightmodel, or nil.
+function OverviewRender.SpaceSkyParams(lm, guim)
+	local scale = NumberProperty(lm, "atmosphere_planet_scale")
+	local radius = NumberProperty(lm, "atmosphere_planet_radius")
+	if not scale or not radius then return nil end
+	local stars = NumberProperty(lm, "stars_intensity") or 0.0
+	local milky_way = NumberProperty(lm, "mw_intensity") or 0.0
+	return {
+		{ "AtmospherePlanetScale", scale, OverviewRender.SPACE_SKY_PLANET_SCALE },
+		-- The lightmodel stores the radius in game units; the scene parameter is in metres.
+		{ "AtmospherePlanetRadius", math.floor(radius / guim + 0.5), OverviewRender.SPACE_SKY_PLANET_RADIUS_M },
+		{ "StarsIntensity", stars, math.max(stars, OverviewRender.SPACE_SKY_MIN_STARS) },
+		{ "MilkyWayIntensity", milky_way, math.max(milky_way, OverviewRender.SPACE_SKY_MIN_MILKY_WAY) },
+	}
+end
+
+local function SameValue(a, b)
+	if type(a) ~= "number" or type(b) ~= "number" then return false end
+	return math.abs(a - b) <= 1e-4 * math.max(1, math.abs(b))
+end
+
+-- The overview proper: entered and settled (its camera transitions keep the sky they started with).
+function OverviewRender.InSettledOverview()
+	local is_overview = Global("IsOverviewMode")
+	if type(is_overview) ~= "function" then return false end
+	local ok, active = pcall(is_overview)
+	return ok and active == true and not Global("CameraTransitionThread")
+end
+
+local function Guim()
+	local const_tbl = Global("const")
+	return type(const_tbl) == "table" and type(const_tbl.Scale) == "table" and const_tbl.Scale.m or 100
+end
+
+-- One overview frame: the space sky, re-set whenever a lightmodel blend moved a value back.
+function OverviewRender.StepSpaceSky(map)
+	local get_param, set_param = Global("GetSceneParam"), Global("SetSceneParam")
+	if type(get_param) ~= "function" or type(set_param) ~= "function" then return nil end
+	local lm = type(map) == "table" and type(map.CurrentLightmodel) == "table" and map.CurrentLightmodel[1]
+	local params = OverviewRender.SpaceSkyParams(lm, Guim())
+	if not params then return nil end
+	local set = {}
+	for _, p in ipairs(params) do
+		local ok, live = pcall(get_param, 1, p[1])
+		if not ok or not SameValue(live, p[3]) then pcall(set_param, 1, p[1], p[3], 0) end
+		set[p[1]] = p[3]
+	end
+	sky_state.space = set
+	return set
+end
+
+-- Out of the overview: each value this module still holds goes back to the lightmodel's own. A
+-- value the game has already changed again (another map's lightmodel) is left to the game.
+function OverviewRender.RestoreSpaceSky(map)
+	local set = sky_state.space
+	sky_state.space = false
+	if not set then return false end
+	local get_param, set_param = Global("GetSceneParam"), Global("SetSceneParam")
+	if type(get_param) ~= "function" or type(set_param) ~= "function" then return false end
+	local lm = type(map) == "table" and type(map.CurrentLightmodel) == "table" and map.CurrentLightmodel[1]
+	local params = OverviewRender.SpaceSkyParams(lm, Guim())
+	if not params then return false end
+	for _, p in ipairs(params) do
+		local ok, live = pcall(get_param, 1, p[1])
+		if set[p[1]] ~= nil and ok and SameValue(live, set[p[1]]) then pcall(set_param, 1, p[1], p[2], 0) end
+	end
+	return true
 end
 
 -- The far map at the expanded zoom-out (owner request 2026-11-06, after the sky fix). Outside the
@@ -295,6 +396,7 @@ function OverviewRender.StopSky()
 	if thread and type(delete_thread) == "function" and thread ~= Global("CurrentThread") then
 		pcall(delete_thread, thread)
 	end
+	OverviewRender.RestoreSpaceSky(Global("CurrentMap"))
 	if sky_state.scaled then
 		local set_param = Global("SetSceneParam")
 		local base = LightmodelPlanetScale(Global("CurrentMap")) or sky_state.base
@@ -307,7 +409,8 @@ end
 
 -- On for an expanded surface, off (lightmodel value restored) for every other map.
 function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
-	if not ((SkyEnabled() or ViewEnabled()) and map and environment == "Surface" and is_expanded == true) then
+	if not ((SkyEnabled() or ViewEnabled() or SpaceSkyEnabled()) and map and environment == "Surface"
+		and is_expanded == true) then
 		OverviewRender.StopSky()
 		return false
 	end
@@ -319,9 +422,15 @@ function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
 	sky_state.thread = create_thread(function()
 		while sky_state.map == map and Global("CurrentMap") == map do
 			if not Global("ChangingMap") then
-				-- Far plane, then the sky (both follow the camera, neither moves it).
+				-- Far plane, then the sky (both follow the camera, neither moves it). In the
+				-- overview the sky is space; elsewhere the zoom-out sky.
 				OverviewRender.StepView(map)
-				if SkyEnabled() then OverviewRender.StepSky(map) end
+				if SpaceSkyEnabled() and OverviewRender.InSettledOverview() then
+					OverviewRender.StepSpaceSky(map)
+				else
+					if sky_state.space then OverviewRender.RestoreSpaceSky(map) end
+					if SkyEnabled() then OverviewRender.StepSky(map) end
+				end
 			end
 			wait_frame(1)
 		end
@@ -334,7 +443,8 @@ function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
 end
 
 function OverviewRender.SkyStatus()
-	return { active = sky_state.thread and true or false, scaled = sky_state.scaled, base = sky_state.base }
+	return { active = sky_state.thread and true or false, scaled = sky_state.scaled, base = sky_state.base,
+		space = sky_state.space and true or false }
 end
 
 -- Enabling the mod does not force the extended render distance on; that is driven

@@ -157,6 +157,9 @@ config.SurfaceSkyClamp = true
 -- whole map is drawn (outside the overview, which has its own). The camera is never moved, so it can
 -- still zoom out past the map's edge. See Code/sbm_overview_render.lua.
 config.ZoomFarTerrain = true
+-- Stars and the Milky Way around the map in the overview of an expanded surface, day or night (the
+-- simulated camera is put in space, as on the asteroid lightmodel). See Code/sbm_overview_render.lua.
+config.OverviewStarSky = true
 -- Options -> Mods -> Super Big Map: the mod's options page (Max Zoom Level), reached from the
 -- shared Mods list like Mute Notifications and Flood. See Code/sbm_mods_menu.lua.
 config.EnableModsMenu = true
@@ -1093,6 +1096,7 @@ C.OVERVIEW_FOV_4_3 = as_number(config.OverviewFovX4_3, 3400)
 C.OVERVIEW_FAR_Z = as_number(config.OverviewFarZ, 12000000)
 C.SURFACE_SKY_CLAMP = as_bool(config.SurfaceSkyClamp)
 C.ZOOM_FAR_TERRAIN = as_bool(config.ZoomFarTerrain)
+C.OVERVIEW_STAR_SKY = as_bool(config.OverviewStarSky)
 C.ENABLE_MODS_MENU = as_bool(config.EnableModsMenu)
 C.HIDE_OVERVIEW_CURTAINS = as_bool(config.HideOverviewCurtains)
 
