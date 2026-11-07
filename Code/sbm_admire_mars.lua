@@ -1,10 +1,18 @@
--- Super Big Map -- Admire Mars: a button in the overview that hides the map so the Mars behind it
--- can be seen on its own, with an animation.
+-- Super Big Map -- Admire Mars: a second overview stage, past the overview, where the map is hidden
+-- so the Mars behind it can be seen on its own, with an animation.
 --
--- Owner request 2026-11-07: "a button that will appear in overview mode that will hide the scenario
--- and let the user admire mars, so those stones and everything else should be hidden. this button
--- can be on the top right corner", "when hiding the scenario, create an animation of the scenario
--- shrinking and going back to mars. and the opposite should happen when you show the terrain again".
+-- Owner requests 2026-11-07: first a button ("hide the scenario and let the user admire mars, so
+-- those stones and everything else should be hidden"; 1248), then "instead of having a button ... a
+-- second overview mode by using the mouse wheel similarly to the normal overview so that if I use the
+-- mouse wheel beyond overview it will shrink and hide the scenario and vice versa ... just two
+-- stages, scenario present and scenario absent", with "an animation of the scenario shrinking and
+-- going back to mars. and the opposite should happen when you show the terrain again" (kept: "the
+-- shrinking and vice versa animation would still play").
+-- * Zooming out in the settled overview (the mouse wheel, or the zoom-out keys) hides the map;
+--   zooming in while it is hidden brings it back; zooming in with the map shown leaves the overview
+--   as the game does. During an animation the wheel does nothing. The overview's own hooks are
+--   patched on its class (OverviewModeDialog: CheckAboveZoomLimit, CheckBelowZoomLimit, OnShortcut;
+--   InterfaceModeDialog routes the wheel to the first two), and handed back with the mod.
 --
 -- How (measured live in MarsDebug, 2026-11-07):
 -- * Hiding: the camera's near plane (hr.NearZ) is moved past the map's farthest point and short of
@@ -17,8 +25,8 @@
 --   comes back, so Mars fills the view again. Showing the map runs it backwards. The overview caps
 --   the camera's distance (LookatDistZoomOut 20000: 2,000,000 units, measured), raised for the
 --   animation and given back afterwards; the far plane is raised so Mars is not cut off.
--- * Shown only in the settled overview with a Mars background; leaving the overview (or the map,
---   or the mod) gives every value back at once and stops an animation in flight.
+-- * Only in the settled overview with a Mars background; leaving the overview (or the map, or the
+--   mod) gives every value back at once and stops an animation in flight.
 
 local SuperBigMap = rawget(_G, "SuperBigMap")
 if type(SuperBigMap) ~= "table" then
@@ -32,7 +40,6 @@ local State = SuperBigMap.State or {}
 SuperBigMap.State = State
 
 local Admire = {}
-Admire.WINDOW_ID = "SBMAdmireMars"
 Admire.PULL_BACK = 6 -- the eye's distance to its look-at point at the turn of the animation, times this
 Admire.TIME_OUT = 1600 -- ms: the camera pulling back (the map shrinking onto Mars)
 Admire.TIME_IN = 1400 -- ms: the camera coming back
@@ -46,19 +53,6 @@ local st = { hidden = false, animating = false, thread = false, near = false, ne
 local function Enabled()
 	local cfg = SuperBigMap.Config or {}
 	return cfg.OVERVIEW_ADMIRE_BUTTON ~= false
-end
-
-local function WindowLive(window)
-	return type(window) == "table" and window.window_state ~= "destroying" and window.window_state ~= "destroyed"
-end
-
-local function Text(key, english)
-	local loc = SuperBigMap.Loc
-	if type(loc) == "table" and type(loc.Text) == "function" then
-		local ok, text = pcall(loc.Text, key)
-		if ok and type(text) == "string" then return text end
-	end
-	return english
 end
 
 -- Pure: the near plane that hides the map (its farthest point at map_far) but not the globe (its
@@ -244,58 +238,6 @@ end
 function Admire.IsHidden() return st.hidden end
 function Admire.IsAnimating() return st.animating end
 
-local function Color(r, g, b, a)
-	local rgba = Global("RGBA")
-	return type(rgba) == "function" and rgba(r, g, b, a) or 0
-end
-
-local function Existing()
-	local window = State.admire_mars_button_window
-	if WindowLive(window) then return window end
-	return nil
-end
-
-local function Build()
-	local desktop = (Global("terminal") or {}).desktop
-	local button_class, box = Global("XTextButton"), Global("box")
-	if not desktop or type(button_class) ~= "table" or type(box) ~= "function" then return nil end
-	local button = button_class:new({
-		Id = Admire.WINDOW_ID,
-		Text = Text("admire_mars", "Admire Mars"),
-		Translate = false,
-		TextStyle = "ConsoleLog",
-		HAlign = "right",
-		VAlign = "top",
-		Margins = box(0, 90, 24, 0), -- top right, below the resource bar
-		Padding = box(14, 5, 14, 5),
-		Background = Color(30, 84, 96, 235),
-		RolloverBackground = Color(44, 118, 134, 235),
-		PressedBackground = Color(22, 62, 72, 235),
-		RolloverTextColor = Color(236, 236, 238, 255),
-		DisabledTextColor = Color(236, 236, 238, 255),
-		DisabledRolloverTextColor = Color(236, 236, 238, 255),
-		ZOrder = 100000,
-		OnPress = function() Admire.Toggle() end,
-	}, desktop)
-	if WindowLive(button) and type(button.SetTextColor) == "function" then button:SetTextColor(Color(236, 236, 238, 255)) end
-	if WindowLive(button) and type(button.Open) == "function" then pcall(button.Open, button) end
-	State.admire_mars_button_window = button
-	return button
-end
-
-local function SetButton(show)
-	local button = Existing()
-	if show and not button then button = Build() end
-	if not button then return end
-	if show then
-		local text = st.hidden and Text("show_map", "Show Map") or Text("admire_mars", "Admire Mars")
-		if button.Text ~= text and type(button.SetText) == "function" then SafeCall(button.SetText, button, text) end
-	end
-	if type(button.GetVisible) ~= "function" or button:GetVisible() ~= show then
-		if type(button.SetVisible) == "function" then SafeCall(button.SetVisible, button, show) end
-	end
-end
-
 -- The overview's sector pop-ups would open over the hidden map: closed while Mars is admired.
 local function CloseSectorRollover()
 	local control, destroy, is_kind = Global("RolloverControl"), Global("XDestroyRolloverWindow"), Global("IsKindOf")
@@ -309,10 +251,8 @@ function Admire.Step(available)
 	available = available == true and Enabled() and Available()
 	if not available then
 		if st.hidden or st.animating or st.near or st.zoom_out or st.farz then Admire.Restore() end
-		SetButton(false)
 		return false
 	end
-	SetButton(true)
 	if st.hidden then
 		ApplyNear()
 		CloseSectorRollover()
@@ -320,12 +260,98 @@ function Admire.Step(available)
 	return true
 end
 
-function Admire.ApplyModBehavior() return true end
+-- Zooming out in the overview (past it): hide the map. "break" when handled.
+function Admire.OnZoomOut()
+	if not (Enabled() and Available()) then return nil end
+	if st.animating or st.hidden then return "break" end
+	Admire.Toggle()
+	return "break"
+end
+
+-- Zooming in: with the map hidden, bring it back (instead of leaving the overview).
+function Admire.OnZoomIn()
+	if st.animating then return "break" end
+	if st.hidden then
+		if Available() then Admire.Toggle() end
+		return "break"
+	end
+	return nil
+end
+
+local HOOKS = { "CheckAboveZoomLimit", "CheckBelowZoomLimit", "OnShortcut" }
+
+local function IsZoomOutShortcut(shortcut, source)
+	if source == "gamepad" then return false end
+	local get = Global("GetShortcuts")
+	if type(get) ~= "function" then return false end
+	local ok, b = pcall(get, "actionZoomOut")
+	return ok and type(b) == "table" and shortcut ~= nil and (shortcut == b[0] or shortcut == b[1] or shortcut == b[2])
+end
+
+-- The overview's zoom hooks, patched on its class (the dialog's methods resolve there). Each wrapper
+-- calls the live module, so a reload of the mod's code needs no reinstall.
+function Admire.Install()
+	local cls = Global("OverviewModeDialog")
+	if type(cls) ~= "table" then return false end
+	local saved = State.admire_overview_hooks
+	if saved and rawget(cls, "CheckAboveZoomLimit") == saved.wrappers.CheckAboveZoomLimit then return true end
+	saved = { raw = {}, effective = {}, wrappers = {} }
+	for _, name in ipairs(HOOKS) do
+		saved.raw[name] = rawget(cls, name)
+		saved.effective[name] = cls[name]
+	end
+	local function live() return SuperBigMap.AdmireMars or Admire end
+	saved.wrappers.CheckAboveZoomLimit = function(self, ...)
+		local r = live().OnZoomOut(self)
+		if r then return r end
+		local f = saved.effective.CheckAboveZoomLimit
+		if type(f) == "function" then return f(self, ...) end
+	end
+	saved.wrappers.CheckBelowZoomLimit = function(self, ...)
+		local r = live().OnZoomIn(self)
+		if r then return r end
+		local f = saved.effective.CheckBelowZoomLimit
+		if type(f) == "function" then return f(self, ...) end
+	end
+	saved.wrappers.OnShortcut = function(self, shortcut, source, ...)
+		if IsZoomOutShortcut(shortcut, source) then
+			local r = live().OnZoomOut(self)
+			if r then return r end
+		end
+		local f = saved.effective.OnShortcut
+		if type(f) == "function" then return f(self, shortcut, source, ...) end
+	end
+	for _, name in ipairs(HOOKS) do cls[name] = saved.wrappers[name] end
+	State.admire_overview_hooks = saved
+	return true
+end
+
+function Admire.Uninstall()
+	local cls, saved = Global("OverviewModeDialog"), State.admire_overview_hooks
+	if type(cls) ~= "table" or not saved then return false end
+	for _, name in ipairs(HOOKS) do
+		if rawget(cls, name) == saved.wrappers[name] then cls[name] = saved.raw[name] end
+	end
+	State.admire_overview_hooks = nil
+	return true
+end
+
+function Admire.ApplyModBehavior()
+	if Enabled() then Admire.Install() end
+	return true
+end
 
 function Admire.RestoreVanillaBehavior()
 	Admire.Restore()
-	SetButton(false)
+	Admire.Uninstall()
 	return true
+end
+
+-- The 1248 button is gone: a stale one (a code reload in a running game) is removed.
+do
+	local old = State.admire_mars_button_window
+	if type(old) == "table" and old.window_state ~= "destroyed" and type(old.delete) == "function" then pcall(old.delete, old) end
+	State.admire_mars_button_window = nil
 end
 
 SuperBigMap.AdmireMars = Admire
