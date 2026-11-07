@@ -411,3 +411,167 @@ function Diagnostics.LoadingFinish(reason, map, data, ok)
 end
 
 SuperBigMap.Diagnostics = Diagnostics
+
+-- TEMPORARY release Mars.exe check (2026-11-06, owner-requested "test the release Mars.exe",
+-- supervised). Release only (Platform.debug false): from the main menu, start one expanded game,
+-- check the sky/camera fixes, Options -> Mods -> Super Big Map with Apply, and the nine languages
+-- (process-only switch: SetLanguage/MountLanguage/LoadTranslationTables, never saved), then quit.
+-- No file is read or written; results go to the game log through the engine's print. Starts on
+-- EVERY release launch, so it is deployed only for the supervised run and reverted right after.
+do
+	local create = rawget(_G, "CreateRealTimeThread")
+	local platform = rawget(_G, "Platform")
+	if type(create) == "function" and not (platform and platform.debug) then
+		create(function()
+			local function emit(line)
+				local engine_print = Global("print")
+				if type(engine_print) == "function" then engine_print(line) else print(line) end
+				local flush = rawget(_G, "FlushLogFile")
+				if type(flush) == "function" then flush() end
+			end
+			local function log(fmt, ...) emit("[Super Big Map] Release check: " .. string.format(fmt, ...)) end
+			local names = {}
+			for _, m in ipairs(rawget(_G, "ModsLoaded") or {}) do names[#names + 1] = tostring(m.id) .. "@" .. tostring(m.version) .. "@" .. tostring(m.path) end
+			log("thread started; debug=%s mods=%s", tostring(platform and platform.debug or false), table.concat(names, ","))
+			local get_dialog = rawget(_G, "GetDialog")
+			local deadline = GetPreciseTicks() + 600000
+			while not (get_dialog and get_dialog("PGMainMenu")) or (rawget(_G, "GameState") or {}).loading do
+				if GetPreciseTicks() > deadline then log("gave up waiting for the main menu") return end
+				Sleep(500)
+			end
+			local cfg = rawget(_G, "config")
+			if cfg.SuperBigMapReleaseCheckBegun then return end
+			cfg.SuperBigMapReleaseCheckBegun = true
+			local function mod()
+				for _, m in ipairs(rawget(_G, "ModsLoaded") or {}) do
+					if m.id == "SuperBigMap" and type(m.env) == "table" and type(rawget(m.env, "SuperBigMap")) == "table" then
+						return rawget(m.env, "SuperBigMap")
+					end
+				end
+				return SuperBigMap
+			end
+			local ok, err = pcall(function()
+				local sbm = mod()
+				log("version=%s", tostring(Mods and Mods.SuperBigMap and Mods.SuperBigMap.version))
+				Sleep(3000)
+				-- 1. A new expanded game at 45S120W, as the harness starts one.
+				DoneGame()
+				NewGame({ seed_text = "sbm_release_check_45S120W" })
+				InitNewGameMissionParams()
+				LoadLastNewGameSettings("regular", { RoughTerrain = true })
+				ChangeMap("PreGame")
+				local params = g_CurrentMapParams
+				params.map = ""
+				GetOverlayValues(2700, -7200)
+				params.rocket_name, params.rocket_name_base = GenerateRocketName(true)
+				params.SuperBigMapExpandMap = true
+				local t0 = GetPreciseTicks()
+				sbm.PregameToggle.SetStartArmed(true, "release check START")
+				sbm.Lifecycle.BeginExpandedSession("release check START")
+				WaitWarnAboutSkippedMods()
+				LoadingScreenOpen("idLoadingScreen", "StartGame")
+				GenerateCurrentRandomMap()
+				LoadingScreenClose("idLoadingScreen", "StartGame")
+				local surface = Maps[1]
+				while not surface.SuperBigMapSurfacePostPipelineRevalidationComplete and not surface.SuperBigMapSurfaceStretchFailed
+					and GetPreciseTicks() - t0 < 900000 do Sleep(200) end
+				log("generation T1 %d ms complete=%s failed=%s map=%d", GetPreciseTicks() - t0,
+					tostring(surface.SuperBigMapSurfacePostPipelineRevalidationComplete), tostring(surface.SuperBigMapSurfaceStretchFailed or false),
+					terrain.GetMapSize(surface))
+				Sleep(3000)
+				for _ = 1, 20 do
+					local popup = GetDialog("PopupNotification")
+					if not popup then break end
+					popup:Close()
+					Sleep(500)
+				end
+				if IsOverviewMode() then ToggleOverviewMode() Sleep(8000) end
+				-- 2. Sky and camera at the extended zoom, then within vanilla's range.
+				local R = sbm.OverviewRender
+				local w = terrain.GetMapSize(surface)
+				local function view(zoom, pitch)
+					local la = point(w / 2, w / 2); la = la:SetZ(terrain.GetHeight(la))
+					cameraRTS.SetCamera(la + point(0, 20000, 6000), la, 0) Sleep(200)
+					cameraRTS.SetPitch(pitch) cameraRTS.SetZoom(zoom, 0) Sleep(2500)
+					local e = camera.GetEye()
+					local inside = e:x() >= 0 and e:x() <= w and e:y() >= 0 and e:y() <= w
+					local sky = R.SkyStatus()
+					log("view zoom=%.3f pitch=%d: eye=%s inside=%s held=%s farz=%d sky_active=%s scale=%d base=%s",
+						cameraRTS.GetZoom(), pitch, tostring(e), tostring(inside), tostring(R.ViewHeldByBounds()), hr.FarZ,
+						tostring(sky.active), GetSceneParam(1, "AtmospherePlanetScale"), tostring(sky.base))
+				end
+				view(1.0, 10)
+				view(0.108, 3)
+				-- 3. Options -> Mods -> Super Big Map, Apply.
+				local function find(win, pred)
+					if type(win) ~= "table" then return nil end
+					if pred(win) then return win end
+					for _, c in ipairs(win) do local f = find(c, pred) if f then return f end end
+				end
+				local function options_dialog()
+					local ig = GetDialog("IGMainMenu")
+					return ig and find(ig, function(x) return IsKindOf(x, "XDialog") and x ~= ig and (x.InternalModes or ""):find("mod_choice", 1, true) end)
+				end
+				local function menu_walk(tag)
+					SetInGameInterfaceMode("selection") Sleep(200)
+					OpenIngameMainMenu() Sleep(1500)
+					local ig = GetDialog("IGMainMenu")
+					if not ig then log("%s: in-game menu did not open", tag) return end
+					SetDialogMode(ig, "Options") Sleep(1000)
+					local dlg = options_dialog()
+					local list = dlg and find(dlg, function(x) return x.Id == "idList" end)
+					local mods_row = list and find(list, function(x) return type(x.context) == "table" and (x.context.id == "ModOptions" or x.context.id == "mods") end)
+					log("%s: options open=%s mods row=%s", tag, tostring(dlg ~= nil), mods_row and TTranslate(mods_row.Text, mods_row.context) or "MISSING")
+					if not mods_row then CloseIngameMainMenu() return end
+					mods_row:OnPress() Sleep(1000)
+					list = find(dlg, function(x) return x.Id == "idList" end)
+					local sbm_row = list and find(list, function(x) return x.Id == "idSuperBigMapModsEntry" end)
+					log("%s: mods list mode=%s sbm row=%s", tag, tostring(dlg.Mode), sbm_row and TTranslate(sbm_row.Text) or "MISSING")
+					if not sbm_row then CloseIngameMainMenu() return end
+					sbm_row:OnPress() Sleep(1000)
+					local control = find(dlg, function(x) return type(x.context) == "table" and type(x.context.prop_meta) == "table" and x.context.prop_meta.id == "SuperBigMapMaxZoom" end)
+					local obj = ResolvePropObj(dlg.context)
+					local page = GetDialogModeParam(dlg)
+					log("%s: page=%s control=%s name=%s value=%s", tag, tostring(page and page.id),
+						tostring(control and control.class), control and TTranslate(control.context.prop_meta.name) or "MISSING",
+						tostring(obj and obj:GetProperty("SuperBigMapMaxZoom")))
+					local shot = string.format("AppData/sbm_release_check_%s.png", tag)
+					local shot_ok, shot_err = pcall(function() return WriteScreenshot(shot) end)
+					log("%s: screenshot %s ok=%s %s", tag, shot, tostring(shot_ok), tostring(shot_err))
+					return dlg, obj
+				end
+				local dlg, obj = menu_walk("English")
+				if dlg and obj then
+					obj:SetProperty("SuperBigMapMaxZoom", 600) ObjModified(obj) Sleep(300)
+					local apply = dlg:ActionById("applyOptions")
+					if apply then apply:OnAction(dlg) end
+					Sleep(2000)
+					log("apply: action=%s session=%s zoomout=%s back_to=%s", tostring(apply ~= nil), tostring(g_SessionOptions.SuperBigMapMaxZoom),
+						tostring(cameraRTS.GetProperties(1).LookatDistZoomOut), tostring(dlg.Mode))
+				end
+				CloseIngameMainMenu() Sleep(1500)
+				log("after the menu closed: zoomout=%s session=%s", tostring(cameraRTS.GetProperties(1).LookatDistZoomOut), tostring(g_SessionOptions.SuperBigMapMaxZoom))
+				-- 4. The nine languages (process only).
+				local L = sbm.Loc
+				for _, language in ipairs(L.LANGUAGES) do
+					local set = SetLanguage(language)
+					MountLanguage()
+					LoadTranslationTables()
+					Sleep(800)
+					local opt
+					for _, p in ipairs(OptionsObject.properties) do if p.id == "SuperBigMapMaxZoom" then opt = p end end
+					log("language %s: set=%s now=%s game=%s expand=%s option=%s status=%s", language, tostring(set), tostring(GetLanguage()),
+						TTranslate(T(1131, "OPTIONS")), L.Text("expand_map"), opt and TTranslate(opt.name) or "MISSING",
+						L.Status("Creating underground wonders"))
+					menu_walk(language)
+					CloseIngameMainMenu() Sleep(800)
+				end
+				SetLanguage("English") MountLanguage() LoadTranslationTables()
+				log("language restored: %s; account language=%s", tostring(GetLanguage()), tostring(GetAccountStorageOptionValue("Language")))
+			end)
+			log("finished ok=%s %s", tostring(ok), tostring(err))
+			Sleep(2000)
+			quit()
+		end)
+	end
+end
