@@ -294,6 +294,13 @@ Wd.globals.CameraTransitionThread, Wd.overview = nil, false
 -- The minute of the sol from the game clock's day start.
 check(R.DayMinute(7, 29, 1000, 0, 500) == 449, "the clock's 07:29")
 check(R.DayMinute(7, 29, 1250, 0, 500) == 449.5, "half a minute on, from game time")
+-- The engine's Lua divides integers as integers (standard Lua here does not): the fraction of the
+-- minute must be promoted, or Rotating Mars turns in steps once per game minute (measured live:
+-- 196 frames, dm stuck at 845.000 while game time ran on, 8 jumps in 4 s).
+local src_r = read("Code/sbm_overview_render.lua")
+check(src_r:find("fraction = ((game_time - day_start) % minute_ms + 0.0) / minute_ms", 1, true)
+	and not src_r:find("fraction = ((game_time - day_start) % minute_ms) / minute_ms", 1, true), "a continuous turn: the fraction is a float")
+check(src_r:find("return (hr.TODSunriseTime + hr.TODSunsetTime) / 2.0", 1, true), "noon a float too")
 -- Sol 1 starts in the morning while DayStart is the game's start, not midnight (measured live:
 -- 498 minutes after DayStart at 14:18); the clock decides the minute.
 check(R.DayMinute(14, 18, 498 * 500, 0, 500) == 858, "sol 1: 14:18 is minute 858, not 498")

@@ -526,7 +526,9 @@ function OverviewRender.DayMinute(hour, minute, game_time, day_start, minute_ms)
 	if type(hour) ~= "number" then return nil end
 	local fraction = 0
 	if type(game_time) == "number" and type(day_start) == "number" and type(minute_ms) == "number" and minute_ms > 0 then
-		fraction = ((game_time - day_start) % minute_ms) / minute_ms
+		-- + 0.0: the engine's Lua divides integers as integers (the fraction was always 0, so Rotating
+		-- Mars turned in steps once per game minute: owner 2026-11-07 "now it is jumping").
+		fraction = ((game_time - day_start) % minute_ms + 0.0) / minute_ms
 	end
 	return (hour * 60 + (minute or 0) + fraction) % 1440
 end
@@ -705,7 +707,7 @@ end
 local function NoonMinute()
 	local hr = Global("hr")
 	if type(hr) == "table" and type(hr.TODSunriseTime) == "number" and type(hr.TODSunsetTime) == "number" then
-		return (hr.TODSunriseTime + hr.TODSunsetTime) / 2
+		return (hr.TODSunriseTime + hr.TODSunsetTime) / 2.0
 	end
 	return 720
 end
