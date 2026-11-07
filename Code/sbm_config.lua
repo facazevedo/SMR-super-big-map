@@ -162,7 +162,7 @@ config.ZoomFarTerrain = true
 -- Code/sbm_overview_render.lua.
 config.OverviewStarSky = true
 config.OverviewMarsGlobe = true
--- The globe's own shader (GlobeShaders/SbmPlanet.fx), so Rotating / Static Mars carry their own sun
+-- The globe's own shader (GlobeShaders/SbmPlanet.fx and SbmPlanetClouds.fx), so Rotating / Static Mars carry their own sun
 -- while the map keeps the game's light. Off: the plain globe in the scene's light.
 config.OverviewGlobeShader = true
 -- TEMPORARY (owner 2026-11-07): a "Complete Terraforming" test button in expanded games, to see the

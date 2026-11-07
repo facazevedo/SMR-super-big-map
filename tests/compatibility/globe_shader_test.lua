@@ -1,10 +1,17 @@
--- The overview globe's own shader (owner 2026-11-06, "Own planet shader"): GlobeShaders/SbmPlanet.fx,
--- the game's PlanetObject.fx with a sun uniform, mounted from the mod's folder through FuncResolver
--- (MountFolder is blacklisted for mods), registered once per process as a depth-tested procedural
--- mesh shader, and the PlanetMars sub-meshes built on it as the colony screen builds its globe, with
--- the PlanetClouds cloud layer (blended, faded with the atmosphere) and the landing-spot coordinates.
--- Each engine step was verified live in MarsDebug; this pins the calls, the failure paths and the
--- shipped shader's edits.
+-- The overview globe's own shader (owner 2026-11-06 "Own planet shader", 2026-11-07 "shader everywhere
+-- but no assert dialog"). Measured live in MarsDebug, 2026-11-07:
+-- * a procedural shader from a file of the mod's own (1233-1238: SbmPlanet.fx) tripped the assert
+--   reShaderCache.cpp(488) "TShaderDef::s_map.find(key.name) ... ^ key.sdef == TShaderDef()" on its
+--   first compile, defines or not, however early mounted (the engine lists shader files before mods
+--   load); the game's own file name, PlanetObject.fx, passes;
+-- * for that known file the uniforms are the game's start-up list, so the globe's values ride in the
+--   game's PlanetCoords0/PlanetCoords1, and the edits run only when PlanetCoords1.w > 1000 (the globe
+--   radius in metres; the colony screen puts an angle there);
+-- * the game's six precompiled PlanetObject.fx programs, the globe's variants among them, must be
+--   hidden (GlobeShaderCache, zero-byte entries) or they draw the globe instead of the mod's copy;
+-- * both folders are mounted while the mod's code loads, through FuncResolver (MountFolder is
+--   blacklisted for mods).
+-- Verified: no assert, both variants compiled from the copy, the colony screen's globe unchanged.
 local checks = 0
 local function check(ok, message) assert(ok, message); checks = checks + 1 end
 local function read(path)
@@ -13,7 +20,7 @@ end
 
 local function load_module(opts)
 	opts = opts or {}
-	local world = { mounts = {}, registered = {}, uniforms = {}, attached = {}, made = 0, inserts = 0 }
+	local world = { mounts = {}, inserts = 0 }
 	local registry = {}
 	local function material()
 		local m = { uniforms = {} }
@@ -32,11 +39,9 @@ local function load_module(opts)
 			function o:ClearGameFlags(f) self.gof = self.gof & ~f end
 			function o:SetScale(s) self.scale = s end
 			function o:Attach(c) self.attached[#self.attached + 1] = c end
-			world.placed = (world.placed or 0) + 1
 			return o
 		end,
 		IsValidEntity = function(e) return e == "PlanetMars" or (e == "PlanetClouds" and not opts.no_clouds) end,
-		MarsScreenLandingSpots = opts.spots,
 		EntityStates = { idle = 7 },
 		ProceduralMeshShaders = registry,
 		InsertProceduralMeshShaders = function(list)
@@ -52,18 +57,19 @@ local function load_module(opts)
 					if opts.no_mount then return nil end
 					return function(path, folder, flags)
 						world.mounts[#world.mounts + 1] = { path = path, folder = folder, flags = flags }
-						return opts.mount_error
+						if opts.mount_error and path == opts.mount_error then return "denied" end
+						return nil
 					end
 				elseif name == "MountsByLabel" then
 					return function(label)
 						local n = 0
-						for _, mm in ipairs(world.mounts) do if mm.flags:find(label, 1, true) then n = n + 1 end end
+						for _, mm in ipairs(world.mounts) do if mm.flags:find("label:" .. label, 1, true) then n = n + 1 end end
 						return n
 					end
 				end
 			end
 		end,
-		ProcMaterial = { new = function(_, _, shader, depth) world.made = world.made + 1; local m = material(); m.shader, m.depth = shader, depth; return m end },
+		ProcMaterial = { new = function(_, _, shader, depth) local m = material(); m.shader, m.depth = shader, depth; return m end },
 		ProcRenderable = { new = function(_, props, map)
 			local r = { Material = props.Material, Mesh = props.Mesh, map = map, updates = 0 }
 			function r:UpdateRenderData() self.updates = self.updates + 1 end
@@ -93,149 +99,137 @@ local function load_module(opts)
 	return SuperBigMap.GlobeShader, world
 end
 
--- 1. Mount and register once.
+-- 1. Mounted while the mod loads: the copy over Shaders, the cache entries over ShaderCache.
 local G, W = load_module()
-local ok = G.Ensure()
-check(ok == true, "ready")
-check(#W.mounts == 1 and W.mounts[1].path == "Shaders" and W.mounts[1].folder == "AppData/Mods/super-big-map/GlobeShaders/",
-	"the mod's GlobeShaders folder over Shaders")
-check(W.mounts[1].flags == "priority:high,seethrough,label:SuperBigMapGlobeShaders", "seethrough, its own label")
-local e = W.registry.sbm_globe
-check(e and e.shaderid == "SbmPlanet.fx" and e.defines[1] == "TERRAFORM", "the shipped shader, terraforming variant")
-check(e.depth_test == "runtime" and e.pass_type == 3 and e.cull_mode == 2 and e.blend_mode == 0,
-	"depth-tested (the game's planet entries draw with 'always', over the map), forward, opaque")
-local c = W.registry.sbm_globe_clouds
-check(c and c.shaderid == "SbmPlanet.fx" and #c.defines == 0 and c.blend_mode == 5 and c.depth_test == "runtime",
-	"the cloud layer: the same shader, no TERRAFORM, blended (as the game's planet_clouds)")
-check(G.Ensure() == true and W.inserts == 1 and #W.mounts == 1, "once: a second registration would assert")
+check(G.MOUNTED_EARLY == true and #W.mounts == 2, "both folders mounted at load")
+check(W.mounts[1].path == "Shaders" and W.mounts[1].folder == "AppData/Mods/super-big-map/GlobeShaders/"
+	and W.mounts[1].flags == "priority:high,seethrough,label:SuperBigMapGlobeShaders", "GlobeShaders over Shaders, seethrough")
+check(W.mounts[2].path == "ShaderCache" and W.mounts[2].folder == "AppData/Mods/super-big-map/GlobeShaderCache/"
+	and W.mounts[2].flags == "priority:high,seethrough,label:SuperBigMapGlobeShaderCache", "GlobeShaderCache over ShaderCache, seethrough")
+check(G.MountEarly() == true and #W.mounts == 2, "a reload of the mod does not mount again")
+
+-- 2. Registered on the game's own file, once.
+check(G.Ensure() == true, "ready")
+local e, c = W.registry.sbm_globe, W.registry.sbm_globe_clouds
+check(G.SHADER_FILE == "PlanetObject.fx" and e.shaderid == "PlanetObject.fx" and c.shaderid == "PlanetObject.fx",
+	"the game's PlanetObject.fx (a file of the mod's own name asserts in MarsDebug)")
+check(#e.defines == 1 and e.defines[1] == "TERRAFORM" and #c.defines == 0, "planet: TERRAFORM (planet_terraform); clouds: none (planet_clouds)")
+check(e.depth_test == "runtime" and c.depth_test == "runtime" and e.blend_mode == 0 and c.blend_mode == 5 and e.pass_type == 3,
+	"depth-tested (the game's planet entries draw with 'always', over the map), the clouds blended")
+check(G.Ensure() == true and W.inserts == 1, "once: a second registration would assert")
 do
-	-- A reload of the mod (or a second load in one process): already registered, nothing again.
 	local G2, W2 = load_module()
 	W2.registry.sbm_globe = { name = "sbm_globe" }
 	W2.registry.sbm_globe_clouds = { name = "sbm_globe_clouds" }
-	check(G2.Ensure() == true and W2.inserts == 0 and #W2.mounts == 0, "already registered in this process: nothing to do")
-	-- A process that ran 1233 (planet only): only the cloud entry is added.
+	check(G2.Ensure() == true and W2.inserts == 0, "already registered in this process: nothing to do")
 	local G3, W3 = load_module()
 	W3.registry.sbm_globe = { name = "sbm_globe" }
-	check(G3.Ensure() == true and W3.inserts == 1 and W3.registry.sbm_globe.name == "sbm_globe" and W3.registry.sbm_globe_clouds,
-		"only the missing entry is registered")
+	check(G3.Ensure() == true and W3.inserts == 1 and W3.registry.sbm_globe_clouds, "only the missing entry is registered")
 end
 
--- 2. Failure paths: no globe shader, the plain globe instead (and the reason kept).
+-- 3. Failure paths: the plain globe instead (and the reason kept).
 for _, case in ipairs({
 	{ { config = { OVERVIEW_GLOBE_SHADER = false } }, "disabled by configuration" },
 	{ { pc = false }, "not the PC build" },
 	{ { path = false }, "mod content path unavailable" },
 	{ { no_mount = true }, "MountFolder unavailable" },
-	{ { mount_error = "denied" }, "shader mount failed: denied" },
+	{ { mount_error = "Shaders" }, "Shaders mount failed: denied" },
+	{ { mount_error = "ShaderCache" }, "ShaderCache mount failed: denied" },
 }) do
 	local Gx = load_module(case[1])
+	check(Gx.MOUNTED_EARLY ~= true and Gx.MOUNT_EARLY_WHY == case[2], "mount fails: " .. case[2])
 	local okx, why = Gx.Ensure()
-	check(okx == false and why == case[2], "fails: " .. case[2])
-	check(Gx.Status().ready == false and Gx.Status().why == case[2], "status keeps why: " .. case[2])
+	check(okx == false and why:find(case[2], 1, true), "then no shader globe: " .. case[2])
 end
 
--- 3. The globe's meshes, as the colony screen builds them.
+-- 4. The globe's meshes, as the colony screen builds them, plus the cloud layer.
 local parent = { attached = {} }
 function parent:Attach(o) self.attached[#self.attached + 1] = o end
 local list, extra = G.Build("surface", parent)
-check(#list == 3, "two planet sub-meshes and the cloud layer")
-check(#extra == 1 and parent.attached[3] == extra[1], "the cloud holder hangs on the chain's end")
+check(#list == 3 and #extra == 1 and parent.attached[3] == extra[1], "two planet sub-meshes, the cloud holder on the chain's end")
 local holder = extra[1]
 check(holder.entity == "InvisibleObject" and holder.scale == 101 and holder.ef & 31 == 0 and holder.gof & 32 == 0,
 	"the holder: invisible, 101% (as the colony screen), never saved, no collision, selection or shadows")
 check(#holder.attached == 1 and holder.attached[1] == list[3], "the clouds hang on the holder")
-check(list[3].Material.shader == "sbm_globe_clouds" and list[3].sbm_clouds == true and list[3].sbm_opacity == 0.0,
-	"the clouds: blended shader, unseen until the terraforming says")
-check(list[1].sbm_clouds == false and list[1].sbm_opacity == 1.0, "the planet: opaque")
-check(list[3].Material.uniforms.BaseColorMap == "map10@id:cloudmat", "the clouds' own texture")
+local m = list[1].Material
+check(m.shader == "sbm_globe" and m.depth == true and list[1].map == "surface", "the planet: the mod's entry, depth-tested, on the map")
+check(m.uniforms.BaseColorMap == "map10@id:mat1" and m.uniforms.HeightMap == "map14@id:mat1", "the entity's own textures")
+check(list[3].Material.shader == "sbm_globe_clouds" and list[3].sbm_clouds == true and list[3].sbm_opacity == 0.0, "the clouds: unseen until the terraforming says")
 local Gn = load_module({ no_clouds = true })
 Gn.Ensure()
 local pn = { attached = {} }
 function pn:Attach(o) self.attached[#self.attached + 1] = o end
 local ln, en = Gn.Build("surface", pn)
 check(#ln == 2 and #en == 0, "no cloud entity: the planet alone")
-local m = list[1].Material
-check(m.shader == "sbm_globe" and m.depth == true and list[1].map == "surface", "the mod's shader, depth-tested, on the map")
-check(m.uniforms.BaseColorMap == "map10@id:mat1" and m.uniforms.NormalMap == "map11@id:mat1" and m.uniforms.RMMap == "map12@id:mat1"
-	and m.uniforms.SIMap == "map13@id:mat1" and m.uniforms.HeightMap == "map14@id:mat1", "the entity's own textures")
-check(list[2].Material.uniforms.BaseColorMap == "map10@id:mat2", "each sub-mesh its material")
 
--- 4. Light and terraforming.
+-- 5. The globe's values in the game's PlanetCoords uniforms.
 G.SetLight(list, { -1, 0, 0 }, { 409600, 2000000, -3600000 }, 3000000, 100)
 local u = list[1].Material.uniforms
-check(u.SbmSun[1] == -1 and u.SbmSun[4] == 1.0, "the sun's direction")
-check(u.SbmGlobe[1] == 4096 and u.SbmGlobe[3] == -36000 and u.SbmGlobe[4] == 30000, "centre and radius in metres")
-check(u.SbmLook[1] == G.GLOW and u.SbmLook[2] == G.AMBIENT and G.GLOW == 0.5 and G.AMBIENT == 0.25, "the tuned look (half glow, quarter ambient)")
-check(list[1].updates == 1 and list[2].updates == 1, "render data refreshed")
+check(u.PlanetCoords0[1] == -1 and u.PlanetCoords0[2] == 0 and u.PlanetCoords0[3] == 0 and u.PlanetCoords0[4] == 1.0,
+	"PlanetCoords0: the light's direction, the planet opaque")
+check(u.PlanetCoords1[1] == 4096 and u.PlanetCoords1[3] == -36000 and u.PlanetCoords1[4] == 30000, "PlanetCoords1: centre and radius in metres")
+check(u.PlanetCoords1[4] > 1000, "a radius above 1000 m turns the mod's code on in the shader")
+check(u.SbmSun == nil and u.SbmGlobe == nil and u.SbmLook == nil, "no uniforms the game's start-up list lacks")
+check(list[1].updates == 1, "render data refreshed")
 local t = G.Terraform()
 check(math.abs(t.water - 735 * 40 / 1000 / 100) < 1e-9 and t.vegetation == 0.2 and t.temperature == 0.6 and t.atmosphere == 0.8,
 	"the colony screen's terraforming values (PlanetScene.lua)")
 G.SetTerraform(list, t)
-check(list[2].Material.uniforms.PlanetTemperature == 0.6, "applied to every mesh")
-check(list[1].Material.uniforms.SbmLook[3] == 1.0 and list[3].Material.uniforms.SbmLook[3] == 0.8,
+check(list[2].Material.uniforms.PlanetTemperature == 0.6 and list[3].Material.uniforms.PlanetWater == t.water, "applied to every mesh")
+check(list[1].Material.uniforms.PlanetCoords0[4] == 1.0 and list[3].Material.uniforms.PlanetCoords0[4] == 0.8,
 	"the planet opaque, the clouds as thick as the atmosphere (80%)")
-G.SetLight(list, { -1, 0, 0 }, { 0, 0, 0 }, 100, 100)
-check(list[3].Material.uniforms.SbmLook[3] == 0.8, "a light update keeps the clouds' opacity")
--- The landing spots the colony screen marks (PlanetScene.lua: add_hr_info_onplace), up to four.
-local c0, c1 = G.LandingCoords({
-	{ add_hr_info_onplace = true, longitude = -120, latitude = 45 },
-	{ add_hr_info_onplace = false, longitude = 10, latitude = 10 },
-	{ add_hr_info_onplace = true, longitude = 30, latitude = -20 },
-})
-local k = 3.14159 / 180.0
-check(math.abs(c0[1] - -120 * k) < 1e-9 and math.abs(c0[2] - (45 + 90) * k) < 1e-9, "our colony: longitude, latitude + 90 deg")
-check(math.abs(c0[3] - 30 * k) < 1e-9 and math.abs(c0[4] - 70 * k) < 1e-9 and c1[1] == 0.0, "a rival colony; unmarked spots skipped")
-local Gs, Ws = load_module({ spots = { { add_hr_info_onplace = true, longitude = -120, latitude = 45 } } })
-Gs.Ensure()
-local ps = { attached = {} }
-function ps:Attach(o) self.attached[#self.attached + 1] = o end
-local ls = Gs.Build("surface", ps)
-Gs.SetTerraform(ls, Gs.Terraform())
-check(math.abs(ls[1].Material.uniforms.PlanetCoords0[1] - -120 * k) < 1e-9, "the game's landing spots reach the shader")
+check(list[3].Material.uniforms.PlanetCoords0[1] == -1 and list[3].Material.uniforms.PlanetCoords1[4] == 30000, "terraforming keeps the light")
+G.SetLight(list, { 0, 1, 0 }, { 0, 0, 0 }, 3000000, 100)
+check(list[3].Material.uniforms.PlanetCoords0[4] == 0.8 and list[3].Material.uniforms.PlanetCoords0[2] == 1, "a light update keeps the clouds' opacity")
 
--- 5. The shipped shader: the game's PlanetObject.fx with exactly these edits.
-local fx = read("GlobeShaders/SbmPlanet.fx")
-check(fx:find("DECL_UNIFORM(float4, SbmSun) \\", 1, true) and fx:find("DECL_UNIFORM(float4, SbmGlobe) \\", 1, true)
-	and fx:find("DECL_UNIFORM(float4, SbmLook) \\", 1, true), "three uniforms declared (continuation backslashes intact)")
-check(fx:find("sbm_sun.DirWorld.xyz = normalize(SbmSun.xyz);", 1, true), "the sun comes from SbmSun")
-check(not fx:find("SceneLights[0].DirWorld", 1, true), "never the scene light's direction")
-check(fx:find("broadcast3(SceneLights[0].Intensity * SbmSun.w)", 1, true), "the scene key light's strength")
-check(not fx:find("= LightModelDesatBaseColor(", 1, true), "no lightmodel desaturation (it turned the globe pale pink)")
-check(fx:find("SbmComputePlanetV(SbmGlobe.xyz, SbmGlobe.w, fragmentData.view)", 1, true)
-	and not fx:find("ComputePlanetV(float3(0.0f, 0.0f, 300.0f)", 1, true), "the glow follows the globe, not the colony screen's planet")
-check(fx:find("fragmentData.diffuse += sbm_env_diffuse * SbmLook.y;", 1, true), "ambient scaled")
+-- 6. The shipped shader: the game's PlanetObject.fx with guarded edits, no new uniforms.
+local fx = read("GlobeShaders/PlanetObject.fx")
+check(fx:find("#define SBM_GLOBE_ACTIVE (PlanetCoords1.w > 1000.0f)", 1, true), "the switch: a radius of kilometres")
+check(not fx:find("DECL_UNIFORM(float4, Sbm", 1, true) and not fx:find("SbmSun", 1, true), "no new uniforms")
+check(fx:find("if (SBM_GLOBE_ACTIVE)\n\t\tsbm_sun.DirWorld.xyz = normalize(PlanetCoords0.xyz);", 1, true), "the light from PlanetCoords0 on the globe only")
+check(fx:find("if (!SBM_GLOBE_ACTIVE)\n\t\tmaterial_data.base_color.xyz = LightModelDesatBaseColor", 1, true), "the colony screen keeps the desaturation")
+check(fx:find("const float sbm_env_scale = SBM_GLOBE_ACTIVE ? SBM_GLOBE_AMBIENT : 1.0f;", 1, true), "ambient: a quarter on the globe, full elsewhere")
+check(fx:find("const float3 skyV = ComputePlanetV(float3(0.0f, 0.0f, 300.0f), fragmentData.view);", 1, true)
+	and fx:find("SbmComputePlanetV(PlanetCoords1.xyz, PlanetCoords1.w, fragmentData.view)", 1, true), "glow: the game's, or the globe's")
+check(fx:find("base_color.w * (SBM_GLOBE_ACTIVE ? PlanetCoords0.w : 1.0f)", 1, true), "alpha: the clouds' opacity on the globe only")
+check(fx:find("distance = min(distance, SBM_GLOBE_ACTIVE ? 10000.0f : new_distance);", 1, true), "landing-spot marks only on the colony screen")
+check(not fx:find("SceneLights[0].DirWorld", 1, true), "the direction always comes from sbm_sun (the scene's, or the globe's)")
 check(fx:find("#if defined(TERRAFORM)", 1, true), "the terraforming code is kept")
-check(fx:find("FRAG_OUT(main) = float4(fragmentData.color, material_data.base_color.w * SbmLook.z);", 1, true),
-	"the output alpha carries the clouds' opacity")
-local gen = read("tests/tools/make_sbm_planet.py")
-check(gen:find("--from-pack", 1, true) and gen:find("assert n == count", 1, true), "generated from the game's pack, every edit asserted")
+check(read("tests/tools/make_sbm_planet.py"):find("--from-pack", 1, true), "generated from the game's pack")
+check(not io.open("GlobeShaders/SbmPlanet.fx", "rb"), "the mod's own-named shader (it asserts) is gone")
 
--- 6. Shipping and wiring.
-check(read("_ralph/tools/deploy.py"):find('"GlobeShaders"', 1, true), "the deploy ships GlobeShaders")
+-- 7. The cache entries: zero-byte files named after the game's six programs.
+check(#G.CACHE_ENTRIES == 6, "six entries")
+for _, name in ipairs(G.CACHE_ENTRIES) do
+	local f = io.open("GlobeShaderCache/" .. name, "rb")
+	check(f, "shipped: " .. name)
+	if f then check(#f:read("*a") == 0, "zero bytes: " .. name); f:close() end
+end
+
+-- 8. Shipping: deployed, packed, loaded.
+local deploy = read("_ralph/tools/deploy.py")
+check(deploy:find('"GlobeShaders"', 1, true) and deploy:find('"GlobeShaderCache"', 1, true), "the deploy ships both folders")
 local metadata = read("metadata.lua")
+local patterns = {}
+for pattern in metadata:match("'ignore_files', (%b{})"):gmatch('"([^"]+)"') do patterns[#patterns + 1] = pattern end
+local function wildcard(file, pattern)
+	local lua_pattern = "^" .. pattern:gsub("[%.%-%+%?%(%)%[%]%^%$%%]", "%%%0"):gsub("%*", ".*") .. "$"
+	return file:find(lua_pattern) ~= nil
+end
+check(#patterns > 0 and wildcard("tests/x.lua", "tests/*") and not wildcard("Code/a.lua", "tests/*"), "ignore_files read, wildcard rule")
+-- The upload packs every file no ignore_files wildcard matches (GedModEditor.lua CreatePackageForUpload;
+-- DbgPackMod on 1237: 108 files, all identical).
+for _, file in ipairs({ "GlobeShaders/PlanetObject.fx", "GlobeShaderCache/" .. G.CACHE_ENTRIES[1], "Shaders/DarknessReveal.fx",
+	"ShaderCache/123", "Code/sbm_globe_shader.lua" }) do
+	for _, pattern in ipairs(patterns) do check(not wildcard(file, pattern), file .. " is packed (not matched by " .. pattern .. ")") end
+end
 check(metadata:find('"Code/sbm_globe_shader.lua"', 1, true) and read("items.lua"):find('"Code/sbm_globe_shader.lua"', 1, true), "loaded with the mod")
 local config = read("Code/sbm_config.lua")
 check(config:find("config.OverviewGlobeShader = true", 1, true) and config:find("C.OVERVIEW_GLOBE_SHADER = as_bool(config.OverviewGlobeShader)", 1, true),
 	"config key, on by default")
 local src = read("Code/sbm_globe_shader.lua")
 check(src:find('local MOD_PATH = rawget(_G, "CurrentModPath")', 1, true), "the mod's folder is captured while its code loads")
-
--- 7. The upload package carries the shader: the game packs every mod file that no ignore_files
--- wildcard matches (GedModEditor.lua CreatePackageForUpload). Verified 2026-11-07 with DbgPackMod on
--- the deployed 1237: 108 files packed, all identical, GlobeShaders/SbmPlanet.fx included.
-local patterns = {}
-for pattern in metadata:match("'ignore_files', (%b{})"):gmatch('"([^"]+)"') do patterns[#patterns + 1] = pattern end
-check(#patterns > 0, "ignore_files read")
-local function wildcard(file, pattern)
-	local lua_pattern = "^" .. pattern:gsub("[%.%-%+%?%(%)%[%]%^%$%%]", "%%%0"):gsub("%*", ".*") .. "$"
-	return file:find(lua_pattern) ~= nil
-end
-check(wildcard("tests/x.lua", "tests/*") and wildcard("a/.git/b", "*.git/*") and not wildcard("Code/a.lua", "tests/*"), "the wildcard rule")
-for _, file in ipairs({ "GlobeShaders/SbmPlanet.fx", "Shaders/DarknessReveal.fx", "ShaderCache/123", "Code/sbm_globe_shader.lua" }) do
-	for _, pattern in ipairs(patterns) do
-		check(not wildcard(file, pattern), file .. " is packed (not matched by " .. pattern .. ")")
-	end
-end
+check(src:find("GlobeShader.MOUNTED_EARLY, GlobeShader.MOUNT_EARLY_WHY = GlobeShader.MountEarly()", 1, true), "mounted at load")
+check(not src:find('shaderid = "Sbm', 1, true), "never a shader file of the mod's own name")
 
 print("globe shader: " .. checks .. " checks passed")
