@@ -181,7 +181,10 @@ local t = G.Terraform()
 check(math.abs(t.water - 735 * 40 / 1000 / 100) < 1e-9 and t.vegetation == 0.2 and t.temperature == 0.6 and t.atmosphere == 0.8,
 	"the colony screen's terraforming values (PlanetScene.lua)")
 G.SetTerraform(list, t)
-check(list[2].Material.uniforms.PlanetTemperature == 0.6 and list[3].Material.uniforms.PlanetWater == t.water, "applied to every mesh")
+check(t.water_progress == 0.4 and math.abs(t.water_full - 0.735) < 1e-9, "the water's progress and a fully watered Mars's sea level")
+check(list[2].Material.uniforms.PlanetTemperature == 0.6 and list[3].Material.uniforms.PlanetWater == 0.4
+	and math.abs(list[1].Material.uniforms.PlanetAtmosphere - 0.735) < 1e-9 and list[1].Material.uniforms.PlanetVegetation == 0.2,
+	"applied to every mesh, terraforming the whole planet at once: progress in PlanetWater/PlanetVegetation, the full sea level in PlanetAtmosphere")
 check(list[1].Material.uniforms.PlanetCoords0[4] == 0.0 and math.abs(list[3].Material.uniforms.PlanetCoords0[4] - 0.28) < 1e-9,
 	"the planet's rim off, the clouds as thick as the atmosphere (80%) times the cloud opacity (35%)")
 check(math.abs(list[3].Material.uniforms.PlanetCoords0[1] + 1.4) < 1e-9 and list[3].Material.uniforms.PlanetCoords1[4] == 30000,
@@ -222,6 +225,16 @@ check(fx:find("#define SBM_GLOBE_ALPHA (SBM_GLOBE_ACTIVE ? PlanetCoords0.w : 1.0
 	and fx:find("FRAG_OUT(main) = float4(fragmentData.color, sbm_alpha);", 1, true),
 	"alpha: the clouds' opacity on the globe's clouds; the planet's w is the rim (its alpha stays the texture's)")
 check(fx:find("distance = min(distance, SBM_GLOBE_ACTIVE ? 10000.0f : new_distance);", 1, true), "landing-spot marks only on the colony screen")
+-- Terraforming over the whole planet at once (the map is a sample of it), deserts left on the heights.
+check(fx:find("#define SBM_WATER_LEVEL (SBM_GLOBE_ACTIVE ? PlanetAtmosphere : PlanetWater)", 1, true)
+	and fx:find("float water_param = 1.0f - pow(1.0 - SBM_WATER_LEVEL, 3);", 1, true), "the globe's seas at a fully watered Mars's level")
+check(fx:find("#define SBM_PLANT_REACH 0.7f", 1, true)
+	and fx:find("#define SBM_VEGETATION_EXTENT (SBM_GLOBE_ACTIVE ? SBM_PLANT_REACH : PlanetVegetation)", 1, true)
+	and fx:find("float vegetation_param = lerp(low, high, SBM_VEGETATION_EXTENT);", 1, true), "plants as far up as 70% vegetation: the heights stay desert")
+check(fx:find("if (SBM_GLOBE_ACTIVE)\n\t\twater_factor *= saturate(PlanetWater);", 1, true)
+	and fx:find("if (SBM_GLOBE_ACTIVE)\n\t\tvegetation *= saturate(PlanetVegetation);", 1, true), "seas and plants fade in everywhere with the progress")
+check(not fx:find("pow(PlanetVegetation, 1.0f)", 1, true) and not fx:find("pow(1.0 - PlanetWater, 3)", 1, true),
+	"no other use of the raw values in the extents")
 check(not fx:find("SceneLights[0].DirWorld", 1, true), "the direction always comes from sbm_sun (the scene's, or the globe's)")
 check(fx:find("#if defined(TERRAFORM)", 1, true), "the terraforming code is kept")
 check(read("tests/tools/make_sbm_planet.py"):find("--from-pack", 1, true), "generated from the game's pack")
