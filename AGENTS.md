@@ -40,3 +40,12 @@ smr-harness (`D:\PROJS\SMR\smr-harness`) runs several games at the same time, on
 * `smr deploy` enables this project's mod only in this instance's game. If the game boots with another project's mod enabled, turn it off for this game only: `smr mods off <id>` or `smr daemon start --mods-off <id>`. `smr mods list` shows what the game runs and the list every game boots with.
 * Shared by every game: the Mods folder, saves and `AppData\Surviving Mars Relaunched\crashes`. Never undeploy, overwrite or delete another project's files there, and never deploy a mod id that another session is deploying.
 * Each extra game costs CPU, GPU and memory; game-time waits run slower while several games run.
+
+## Regression tests
+
+The owner requires a regression test for every change (feature, fix, revert or behavior change), committed with it:
+
+* Add or update a test under `tests/compatibility/` (`*_test.lua`, run from the repository root with `lua`; Python checks against the installed game may sit beside them). Exercise the production module through stubs of the engine API, and check the source wiring when the behavior depends on load order or lifecycle calls.
+* Prove each new test red first: run it against the previous commit (for example in a temporary `git worktree`) and record that it fails there, then green on the change.
+* Run the whole suite before every commit and only commit when it passes: `Get-ChildItem tests/compatibility -Filter '*_test.lua' | ForEach-Object { lua $_.FullName; if ($LASTEXITCODE -ne 0) { throw $_.Name } }`.
+* A behavior verified only in a live game still needs a test that pins the cause found there (for example a recorded engine quirk), so the regression cannot return silently.
