@@ -464,10 +464,17 @@ end
 -- (PlanetObject.fx: atan2(y, x) against -longitude). g_CurrentMapParams.longitude is in degrees east
 -- (-120 at 120W) and is saved with the game.
 
--- Pure: minute of the sol (0..1440) from the game clock's day start and game time.
-function OverviewRender.DayMinute(game_time, day_start, minute_ms)
-	if type(game_time) ~= "number" or type(day_start) ~= "number" or type(minute_ms) ~= "number" or minute_ms <= 0 then return nil end
-	return ((game_time - day_start) / minute_ms) % 1440
+-- Pure: minute of the sol (0..1440): the game clock's hour and minute, plus the fraction of the
+-- current minute from game time (the clock's minutes tick every MinuteDuration from DayStart).
+-- DayStart alone is not midnight on the first sol: the game sets it at each new sol's 00:00, and
+-- sol 1 starts in the morning (measured: 498 minutes after DayStart at 14:18 on sol 1).
+function OverviewRender.DayMinute(hour, minute, game_time, day_start, minute_ms)
+	if type(hour) ~= "number" then return nil end
+	local fraction = 0
+	if type(game_time) == "number" and type(day_start) == "number" and type(minute_ms) == "number" and minute_ms > 0 then
+		fraction = ((game_time - day_start) % minute_ms) / minute_ms
+	end
+	return (hour * 60 + (minute or 0) + fraction) % 1440
 end
 
 -- Pure: the globe's spin (degrees about +Z) for a mode, colony longitude (degrees east), minute of
@@ -557,17 +564,13 @@ local function ColonyLongitude()
 end
 
 local function DayMinuteNow()
-	local game_time, const_tbl = Global("GameTime"), Global("const")
-	if type(game_time) == "function" and type(const_tbl) == "table" then
-		local m = OverviewRender.DayMinute(game_time(), Global("DayStart"), const_tbl.MinuteDuration)
-		if m then return m end
-	end
 	local tod = Global("GetTimeOfDay")
-	if type(tod) == "function" then
-		local ok, h, mi = pcall(tod)
-		if ok and type(h) == "number" then return h * 60 + (mi or 0) end
-	end
-	return nil
+	if type(tod) ~= "function" then return nil end
+	local ok, h, mi = pcall(tod)
+	if not ok or type(h) ~= "number" then return nil end
+	local game_time, const_tbl = Global("GameTime"), Global("const")
+	return OverviewRender.DayMinute(h, mi, type(game_time) == "function" and game_time() or nil, Global("DayStart"),
+		type(const_tbl) == "table" and const_tbl.MinuteDuration or nil)
 end
 
 local function NoonMinute()

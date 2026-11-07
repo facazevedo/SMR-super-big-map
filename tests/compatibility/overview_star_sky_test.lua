@@ -85,7 +85,11 @@ local function load_module(opts)
 		GetEntityBSphere = function(e) assert(e == "PlanetMars"); return P(0, 0, 0), 1000 end,
 		GameTime = function() return world.time end,
 		-- The game's clock; its time-of-day model (hr) puts sunrise at 03:50 and sunset at 20:10.
-		GetTimeOfDay = function() return world.hour or 12, world.minute or 0 end,
+		GetTimeOfDay = function()
+			if world.hour then return world.hour, world.minute or 0 end
+			if world.time then local mins = (world.time // 500) % 1440 return mins // 60, mins % 60 end
+			return 12, 0
+		end,
 		-- The current light's direction points down day and night (measured), never the sun's height.
 		GetVisualSunDir = function() return -0.7, -0.46, -0.53 end,
 		RGB = function(r, g, b) return { r = r, g = g, b = b } end,
@@ -255,9 +259,12 @@ Wd.globals.CameraTransitionThread, Wd.overview = nil, false
 
 -- 5a. Rotating Mars and Static Mars (owner 2026-11-06), the pure rules.
 -- The minute of the sol from the game clock's day start.
-check(R.DayMinute(540000 + 29 * 500, 540000, 500) == 29, "29 game minutes after midnight")
-check(R.DayMinute(540000 + 1440 * 500 + 30 * 500, 540000, 500) == 30, "wraps at the next midnight")
-check(R.DayMinute(1, nil, 500) == nil, "no day start: none")
+check(R.DayMinute(7, 29, 1000, 0, 500) == 449, "the clock's 07:29")
+check(R.DayMinute(7, 29, 1250, 0, 500) == 449.5, "half a minute on, from game time")
+-- Sol 1 starts in the morning while DayStart is the game's start, not midnight (measured live:
+-- 498 minutes after DayStart at 14:18); the clock decides the minute.
+check(R.DayMinute(14, 18, 498 * 500, 0, 500) == 858, "sol 1: 14:18 is minute 858, not 498")
+check(R.DayMinute(23, 59, 0, 0, 500) == 1439 and R.DayMinute(nil, 0, 0, 0, 500) == nil, "end of the sol; no clock: none")
 -- Rotating: at noon the colony's longitude faces the sun (on the left, +X, angle 0); one turn per
 -- sol, the near side moving left to right (the angle decreases).
 local L = -120

@@ -18,7 +18,7 @@ return PlaceObj('ModDef', {
 	},
 	'id', "SuperBigMap",
 	'author', "fredware",
-	'version', 1233,
+	'version', 1234,
 	'lua_revision', 350453,
 	'saved_with_revision', 405907,
 	'code', {
