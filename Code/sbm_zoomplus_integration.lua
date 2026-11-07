@@ -188,12 +188,6 @@ local function ApplyNormalZoom(source)
 	zoom_plus.Config = type(zoom_plus.Config) == "table" and zoom_plus.Config or {}
 	zoom_plus.Config.PRE_AIM_OVERVIEW_EXIT = PRE_AIM_OVERVIEW_EXIT
 	zoom_plus.Config.OVERVIEW_EXIT_PAN_TIME = OVERVIEW_EXIT_PAN_TIME
-	-- The map edge can hold the camera short of the far zoom (sbm_overview_render); zooming out
-	-- there counts as at the limit, so repeated zoom-out still enters the overview.
-	zoom_plus.Config.AT_FAR_LIMIT = function()
-		local render = SuperBigMap.OverviewRender
-		return render and type(render.ViewHeldByBounds) == "function" and render.ViewHeldByBounds() == true
-	end
 
 	local multiplier = EffectiveMultiplier()
 	ZoomAudit("APPLY_BEGIN", {

@@ -43,7 +43,7 @@ local function load_module(opts)
 	world.globals = globals
 	local SuperBigMap = {
 		Engine = { Global = function(name) return globals[name] end },
-		Config = { SURFACE_SKY_CLAMP = opts.enabled, ZOOM_VIEW_BOUNDS = opts.view, OVERVIEW_FAR_Z = 12000000 },
+		Config = { SURFACE_SKY_CLAMP = opts.enabled, ZOOM_FAR_TERRAIN = opts.view, OVERVIEW_FAR_Z = 12000000 },
 	}
 	local env = setmetatable({ SuperBigMap = SuperBigMap }, { __index = _G })
 	env._G = env

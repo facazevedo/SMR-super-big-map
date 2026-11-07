@@ -1099,16 +1099,12 @@ ZoomPlus_InstallZoomOutOverviewTriggerHook = function()
 
 		local min_zoom, max_zoom = get_zoom_limits()
 		local zoom = get_zoom() * 1000
-		-- Optional host callback: the camera is held short of the far zoom (e.g. by the map edge),
-		-- so this zoom-out is at the limit too.
-		local at_far_limit = type(ZP.Config.AT_FAR_LIMIT) == "function" and ZP.Config.AT_FAR_LIMIT() == true
 		ZoomPlus_Audit("ZOOM_OUT_CHECK", {
 			zoom = zoom,
 			min_zoom = min_zoom,
 			max_zoom = max_zoom,
-			at_far_limit = at_far_limit,
 		})
-		if type(max_zoom) == "number" and (zoom >= max_zoom or at_far_limit) then
+		if type(max_zoom) == "number" and zoom >= max_zoom then
 			local now_fn = rawget(_G, "now")
 			local t = type(now_fn) == "function" and now_fn() or 0
 			if t - (ZP.last_overview_zoom_out or 0) < ZOOM_OUT_OVERVIEW_REPEAT_MS then
