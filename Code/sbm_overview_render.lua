@@ -553,6 +553,20 @@ function OverviewRender.RotationFromPairs(a, b, A, B)
 	return m
 end
 
+-- Rotating Mars's sun (owner 2026-11-07: "can the sun be on the left but a bit to outside the
+-- screen so that the shadow is only in like 15% of the planet at the right"): on the left and in
+-- front, at the phase angle that lights this share of the disc seen ((1 + cos a) / 2 = 0.85: about
+-- 46 degrees from the line of sight), instead of straight from the left (half the disc dark).
+OverviewRender.GLOBE_ROTATING_LIT = 0.85
+
+-- Pure: the direction towards Rotating Mars's sun, for F the unit direction from the globe towards
+-- the camera: F turned towards the screen's left (+X without its part along F).
+function OverviewRender.RotatingSunToward(F)
+	local c = 2 * OverviewRender.GLOBE_ROTATING_LIT - 1
+	local left = Unit(Sub({ 1.0, 0.0, 0.0 }, Mul(F, F[1]))) or { 1.0, 0.0, 0.0 }
+	return Unit(Add(Mul(F, c), Mul(left, math.sqrt(math.max(0, 1 - c * c))))) or left
+end
+
 -- Pure: the globe's orientation (a rotation matrix) for a mode, the colony's latitude and longitude,
 -- the eye and the globe's centre (world), the minute of the sol and noon.
 function OverviewRender.GlobeOrientation(mode, latitude, longitude, eye, center, minute, noon)
@@ -560,12 +574,12 @@ function OverviewRender.GlobeOrientation(mode, latitude, longitude, eye, center,
 	local U = Unit(Sub({ 0.0, 0.0, 1.0 }, Mul(F, F[3]))) or { 0.0, 0.0, 1.0 } -- up the screen
 	local c, n = OverviewRender.ModelColonyFrame(latitude, longitude)
 	if mode == "rotating" then
-		local S = { 1.0, 0.0, 0.0 } -- towards the sun: the screen's left
+		local S = OverviewRender.RotatingSunToward(F) -- towards the sun: front left
 		local Sp = Unit(Sub(S, Mul(U, Dot(S, U)))) or S
 		local Q = Cross(U, Sp) -- into the screen, a quarter turn on
 		local th = 0
 		if type(minute) == "number" and type(noon) == "number" then th = -2 * math.pi * (minute - noon) / 1440 end
-		-- At noon towards the sun; at dusk towards the camera; at midnight away; at dawn behind.
+		-- At noon towards the sun; a quarter sol later a quarter turn on, and so on.
 		local H = Add(Mul(Sp, math.cos(th)), Mul(Q, math.sin(th)))
 		local phi = math.rad(-(type(latitude) == "number" and latitude or 0))
 		local D = Add(Mul(H, math.cos(phi)), Mul(U, math.sin(phi)))
@@ -601,8 +615,8 @@ end
 -- Pure: the direction the sun's light travels (world axes) for a mode. view is the unit direction
 -- from the eye to the globe's centre.
 function OverviewRender.GlobeSun(mode, view, minute, noon)
-	if mode == "rotating" then return { -1.0, 0.0, 0.0 } end -- from the left (+X) towards the right
 	if type(view) ~= "table" then return { -1.0, 0.0, 0.0 } end
+	if mode == "rotating" then return Mul(OverviewRender.RotatingSunToward(Mul(view, -1)), -1) end -- from the front left
 	if type(minute) ~= "number" or type(noon) ~= "number" then return { view[1], view[2], view[3] } end
 	-- The sun circles in the plane of the view and the screen's horizontal: along the view (from
 	-- behind the camera) at noon, towards the screen's right (from the left, the west) at dusk,

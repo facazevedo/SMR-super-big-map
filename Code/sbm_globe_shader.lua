@@ -58,7 +58,7 @@ GlobeShader.CLOUDS_SCALE = 101
 -- the globe itself (the scene's sun, sky light and ambient light overexposed it: pale land,
 -- lavender water); these are its strengths: the sun (the length of the light vector), the blue rim
 -- on the lit limb (the planet's PlanetCoords0.w), and the cloud layer's opacity at full atmosphere.
-GlobeShader.SUN_STRENGTH = 1.4
+GlobeShader.SUN_STRENGTH = 1.2
 GlobeShader.RIM_STRENGTH = 0.0
 GlobeShader.CLOUD_OPACITY = 0.35
 -- The game's precompiled PlanetObject.fx programs (Packs/ShaderCached3d12.fpk, game revision
@@ -162,10 +162,18 @@ function GlobeShader.Status()
 		mount_why = GlobeShader.MOUNT_EARLY_WHY or false }
 end
 
--- The colony's terraforming, as the colony screen feeds its globe (PlanetScene.lua PlacePlanet).
+-- The colony's terraforming, as the colony screen feeds its globe (PlanetScene.lua PlacePlanet),
+-- plus what the mod's globe needs to terraform the whole planet at once: the water's progress (0..1)
+-- and the sea level of a fully watered Mars.
+-- Read from the raw values (GetTerraformParam / MaxTerraformingValue, as floats), so the globe changes
+-- continuously: GetTerraformParamPct divides integers in this engine (whole percent steps).
 function GlobeShader.Terraform()
-	local pct = Global("GetTerraformParamPct")
+	local pct, raw, max_value = Global("GetTerraformParamPct"), Global("GetTerraformParam"), Global("MaxTerraformingValue")
 	local function p(k)
+		if type(raw) == "function" and type(max_value) == "number" and max_value > 0 then
+			local ok, v = pcall(raw, k)
+			if ok and type(v) == "number" then return v * 100.0 / max_value end
+		end
 		if type(pct) ~= "function" then return 0 end
 		local ok, v = pcall(pct, k)
 		return ok and type(v) == "number" and v or 0
@@ -174,6 +182,8 @@ function GlobeShader.Terraform()
 	max_water = type(max_water) == "number" and max_water or 0
 	return {
 		water = (max_water * p("Water") / 1000) / 100.0,
+		water_progress = p("Water") / 100.0,
+		water_full = max_water / 1000.0,
 		vegetation = p("Vegetation") / 100.0,
 		temperature = p("Temperature") / 100.0,
 		atmosphere = p("Atmosphere") / 100.0,
@@ -192,16 +202,21 @@ local function SetCoords(r)
 end
 
 -- Terraforming over the whole planet (owner 2026-11-07: "it should happen in the whole planet at the
--- same time", "the scenario is only a sample of the whole planet", "make terraforming, ocean and sky
--- realistic"): the colony screen's values; the shader raises the sea everywhere with the water and
--- fades the plants of a terraformed Mars in everywhere with the vegetation (see make_sbm_planet.py).
+-- same time", "the scenario is only a sample of the whole planet"): the shader lays out the seas and
+-- plants of a terraformed Mars and fades them in everywhere with the colony's progress, instead of
+-- filling the lowlands first as the colony screen does. On the mod's globe the uniforms therefore
+-- carry: PlanetWater the water's progress, PlanetVegetation the plants' progress, PlanetTemperature
+-- the temperature (the polar caps' size, as the game's), PlanetAtmosphere the full sea level (the
+-- planet's code does not read the atmosphere; the clouds' opacity is PlanetCoords0.w).
 function GlobeShader.SetTerraform(renderables, t)
+	local progress = t.water_progress or 0.0
+	local full = t.water_full or t.water or 0.0
 	for _, r in ipairs(renderables or {}) do
 		local m = r.Material
-		m:SetUniform("PlanetWater", t.water + 0.0)
+		m:SetUniform("PlanetWater", progress + 0.0)
 		m:SetUniform("PlanetVegetation", t.vegetation + 0.0)
 		m:SetUniform("PlanetTemperature", t.temperature + 0.0)
-		m:SetUniform("PlanetAtmosphere", t.atmosphere + 0.0)
+		m:SetUniform("PlanetAtmosphere", full + 0.0)
 		r.sbm_opacity = r.sbm_clouds and math.max(0.0, math.min(1.0, t.atmosphere * GlobeShader.CLOUD_OPACITY + 0.0))
 			or GlobeShader.RIM_STRENGTH + 0.0
 		SetCoords(r)

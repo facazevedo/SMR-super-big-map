@@ -51,10 +51,9 @@ header = '''// Super Big Map -- the game's PlanetObject.fx (Packs/Shaders.fpk) w
 // lit like the game's own Mars in the Options menu's film (Movies/GreenPlanet.ivf): its own sun
 // from PlanetCoords0.xyz (the direction the light travels; its length is the sun's strength) with a
 // soft day/night edge, a faint ambient light, the film's water and vegetation colours, terraforming
-// over the whole planet at once (the map is a sample of it): the sea level rises everywhere with
-// the colony's water, as the game's own (the deepest basins fill first), while the plants of a
-// terraformed Mars fade in everywhere with the vegetation's progress, the heights left desert (the
-// colony screen grows its plants upwards instead); and a blue
+// over the whole planet at once (the map is a sample of it: the seas and plants of a terraformed
+// Mars, deserts on the heights, fade in everywhere with the colony's progress, PlanetAtmosphere carrying the full sea
+// level; the colony screen fills the lowlands first and grows plants upwards), and a blue
 // halo on the lit limb (drawn on the cloud shell; an optional rim on the planet, strength in its
 // PlanetCoords0.w); the scene's sun, sky light and ambient light are not used, so the map keeps the
 // game's light while the globe looks the same at any hour. On the cloud layer PlanetCoords0.w is the
@@ -73,10 +72,15 @@ rep('''#include "PlanetAtmosphere.fh"
 #define SBM_GLOBE_AMBIENT 0.02f
 #define SBM_RIM_COLOR float3(0.30f, 0.52f, 1.0f)
 #define SBM_HALO 0.4f
-// Plants over the whole planet: as far up as the game's own 70% vegetation (the volcanoes and the
-// high Tharsis plateau stay barren: owner 2026-11-07 "it is ok to have some desert areas ... if this
-// is the most naturalistic thing"), faded in everywhere by the vegetation's progress (0..1).
+// The planet's colour strength (owner 2026-11-07: "in t9 the colors are too strong"; t7 was liked).
+#define SBM_GLOBE_SATURATION 0.8f
+// Terraforming over the whole planet: the extents of a terraformed Mars (the full sea level, in
+// PlanetAtmosphere, which the planet's code does not read; plants as far up as the game's own 70%
+// vegetation, so the high plateaus and volcanoes stay desert: owner 2026-11-07 "it is ok to have
+// some desert areas ... if this is the most naturalistic thing"), faded in by the colony's progress
+// (PlanetWater, PlanetVegetation: 0..1).
 #define SBM_PLANT_REACH 0.7f
+#define SBM_WATER_LEVEL (SBM_GLOBE_ACTIVE ? PlanetAtmosphere : PlanetWater)
 #define SBM_VEGETATION_EXTENT (SBM_GLOBE_ACTIVE ? SBM_PLANT_REACH : PlanetVegetation)
 #if defined(TERRAFORM)
 #define SBM_RIM_STRENGTH PlanetCoords0.w
@@ -151,6 +155,9 @@ rep('''	const float3 skyV = ComputePlanetV(float3(0.0f, 0.0f, 300.0f), fragmentD
 		fragmentData.color = SbmGlobeLight(material_data.diffuse_color, material_data.normal, material_data.geometry_normal,
 			fragmentData.view, PlanetCoords0.xyz, SBM_RIM_STRENGTH);
 		fragmentData.color += 2.0 * em_color * material_data.emissive * dotNL * length(PlanetCoords0.xyz);
+#if defined(TERRAFORM)
+		fragmentData.color = lerp(dot(fragmentData.color, float3(0.2126f, 0.7152f, 0.0722f)).xxx, fragmentData.color, SBM_GLOBE_SATURATION);
+#endif
 #if !defined(TERRAFORM)
 		// The cloud shell carries the halo: blended over the clouds as they are over the planet.
 		const float sbm_halo = SbmHalo(material_data.geometry_normal, fragmentData.view, PlanetCoords0.xyz);
@@ -172,15 +179,21 @@ rep('''	FRAG_OUT(main) = float4(fragmentData.color, material_data.base_color.w);
 
 # Terraforming over the whole planet on the mod's globe (owner 2026-11-07: "it shouldn't start in one
 # specific point of the planet but it should happen in the whole planet at the same time", "the
-# scenario is only a sample of the whole planet"), then "make terraforming, ocean and sky realistic":
-# the sea rises everywhere as the game's (deepest first, frozen while cold); the plants of a
-# terraformed Mars fade in everywhere.
+# scenario is only a sample of the whole planet"): the extents of a terraformed Mars, faded in.
+rep('''	float water_param = 1.0f - pow(1.0 - PlanetWater, 3);''',
+    '''	float water_param = 1.0f - pow(1.0 - SBM_WATER_LEVEL, 3);''')
 rep('''	float low = pow(PlanetVegetation, 1.0f);
 	float high = pow(PlanetVegetation, 5.0f);
 	float vegetation_param = lerp(low, high, PlanetVegetation);''',
     '''	float low = pow(SBM_VEGETATION_EXTENT, 1.0f);
 	float high = pow(SBM_VEGETATION_EXTENT, 5.0f);
 	float vegetation_param = lerp(low, high, SBM_VEGETATION_EXTENT);''')
+rep('''	float water_factor = 1.0 - REMAP_CLAMP(water_height, water_height + water_transparency_range, effective_height_for_water);
+''',
+    '''	float water_factor = 1.0 - REMAP_CLAMP(water_height, water_height + water_transparency_range, effective_height_for_water);
+	if (SBM_GLOBE_ACTIVE)
+		water_factor *= saturate(PlanetWater);
+''')
 rep('''	vegetation = clamp(vegetation, 0, 1);
 ''',
     '''	vegetation = clamp(vegetation, 0, 1);

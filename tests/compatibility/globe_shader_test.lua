@@ -169,9 +169,9 @@ check(#ln == 2 and #en == 0, "no cloud entity: the planet alone")
 -- 5. The globe's values in the game's PlanetCoords uniforms.
 G.SetLight(list, { -1, 0, 0 }, { 409600, 2000000, -3600000 }, 3000000, 100)
 local u = list[1].Material.uniforms
-check(G.SUN_STRENGTH == 1.4 and G.RIM_STRENGTH == 0.0 and G.CLOUD_OPACITY == 0.35,
-	"the look tuned against the Options film: sun 1.4, no rim on the planet (it turned the red limb pink), clouds at 35%")
-check(math.abs(u.PlanetCoords0[1] + 1.4) < 1e-9 and u.PlanetCoords0[2] == 0 and u.PlanetCoords0[3] == 0 and u.PlanetCoords0[4] == 0.0,
+check(G.SUN_STRENGTH == 1.2 and G.RIM_STRENGTH == 0.0 and G.CLOUD_OPACITY == 0.35,
+	"the look tuned against the Options film: sun 1.2 (1.4 was too strong), no rim on the planet (it turned the red limb pink), clouds at 35%")
+check(math.abs(u.PlanetCoords0[1] + 1.2) < 1e-9 and u.PlanetCoords0[2] == 0 and u.PlanetCoords0[3] == 0 and u.PlanetCoords0[4] == 0.0,
 	"PlanetCoords0: the light's direction, as long as the sun is strong; w on the planet: the rim's strength")
 check(u.PlanetCoords1[1] == 4096 and u.PlanetCoords1[3] == -36000 and u.PlanetCoords1[4] == 30000, "PlanetCoords1: centre and radius in metres")
 check(u.PlanetCoords1[4] > 1000, "a radius above 1000 m turns the mod's code on in the shader")
@@ -181,23 +181,30 @@ local t = G.Terraform()
 check(math.abs(t.water - 735 * 40 / 1000 / 100) < 1e-9 and t.vegetation == 0.2 and t.temperature == 0.6 and t.atmosphere == 0.8,
 	"the colony screen's terraforming values (PlanetScene.lua)")
 G.SetTerraform(list, t)
-check(t.water_progress == nil and t.water_full == nil, "the colony screen's values only (1245's fade inputs are gone)")
-check(list[2].Material.uniforms.PlanetTemperature == 0.6 and list[3].Material.uniforms.PlanetWater == t.water
-	and list[1].Material.uniforms.PlanetAtmosphere == 0.8 and list[1].Material.uniforms.PlanetVegetation == 0.2,
-	"applied to every mesh: the water's level (the sea rises with it), the plants' progress, temperature, atmosphere")
+check(t.water_progress == 0.4 and math.abs(t.water_full - 0.735) < 1e-9, "the water's progress and a fully watered Mars's sea level")
+check(list[2].Material.uniforms.PlanetTemperature == 0.6 and list[3].Material.uniforms.PlanetWater == 0.4
+	and math.abs(list[1].Material.uniforms.PlanetAtmosphere - 0.735) < 1e-9 and list[1].Material.uniforms.PlanetVegetation == 0.2,
+	"applied to every mesh, terraforming the whole planet at once: progress in PlanetWater/PlanetVegetation, the full sea level in PlanetAtmosphere")
 check(list[1].Material.uniforms.PlanetCoords0[4] == 0.0 and math.abs(list[3].Material.uniforms.PlanetCoords0[4] - 0.28) < 1e-9,
 	"the planet's rim off, the clouds as thick as the atmosphere (80%) times the cloud opacity (35%)")
-check(math.abs(list[3].Material.uniforms.PlanetCoords0[1] + 1.4) < 1e-9 and list[3].Material.uniforms.PlanetCoords1[4] == 30000,
+check(math.abs(list[3].Material.uniforms.PlanetCoords0[1] + 1.2) < 1e-9 and list[3].Material.uniforms.PlanetCoords1[4] == 30000,
 	"terraforming keeps the light")
 G.SetLight(list, { 0, 1, 0 }, { 0, 0, 0 }, 3000000, 100)
-check(math.abs(list[3].Material.uniforms.PlanetCoords0[4] - 0.28) < 1e-9 and math.abs(list[3].Material.uniforms.PlanetCoords0[2] - 1.4) < 1e-9,
+check(math.abs(list[3].Material.uniforms.PlanetCoords0[4] - 0.28) < 1e-9 and math.abs(list[3].Material.uniforms.PlanetCoords0[2] - 1.2) < 1e-9,
 	"a light update keeps the clouds' opacity")
 G.SUN_STRENGTH, G.RIM_STRENGTH, G.CLOUD_OPACITY = 2.0, 0.5, 1.0
 G.SetLight(list, { 0, 0, -1 }, { 0, 0, 0 }, 3000000, 100)
 G.SetTerraform(list, t)
 check(list[1].Material.uniforms.PlanetCoords0[3] == -2.0 and list[1].Material.uniforms.PlanetCoords0[4] == 0.5
 	and list[3].Material.uniforms.PlanetCoords0[4] == 0.8, "the strengths are read when the light and terraforming are set")
-G.SUN_STRENGTH, G.RIM_STRENGTH, G.CLOUD_OPACITY = 1.4, 0.0, 0.35
+G.SUN_STRENGTH, G.RIM_STRENGTH, G.CLOUD_OPACITY = 1.2, 0.0, 0.35
+-- Continuous: the raw values (GetTerraformParamPct divides integers in this engine).
+local Gc, Wc = load_module()
+Wc.globals.MaxTerraformingValue = 100000
+Wc.globals.GetTerraformParam = function(k) return ({ Water = 40567, Vegetation = 20250, Temperature = 60001, Atmosphere = 79999 })[k] end
+local tc = Gc.Terraform()
+check(math.abs(tc.vegetation - 0.2025) < 1e-12 and math.abs(tc.water_progress - 0.40567) < 1e-12 and math.abs(tc.atmosphere - 0.79999) < 1e-12,
+	"terraforming read continuously from the raw values, not in whole percent steps")
 
 -- 6. The shipped shader: the game's PlanetObject.fx with guarded edits, no new uniforms.
 local fx = read("GlobeShaders/PlanetObject.fx")
@@ -226,14 +233,18 @@ check(fx:find("#define SBM_GLOBE_ALPHA (SBM_GLOBE_ACTIVE ? PlanetCoords0.w : 1.0
 	"alpha: the clouds' opacity on the globe's clouds; the planet's w is the rim (its alpha stays the texture's)")
 check(fx:find("distance = min(distance, SBM_GLOBE_ACTIVE ? 10000.0f : new_distance);", 1, true), "landing-spot marks only on the colony screen")
 -- Terraforming over the whole planet at once (the map is a sample of it), deserts left on the heights.
-check(fx:find("float water_param = 1.0f - pow(1.0 - PlanetWater, 3);", 1, true) and not fx:find("SBM_WATER_LEVEL", 1, true)
-	and not fx:find("water_factor *= saturate(PlanetWater)", 1, true),
-	"the sea rises everywhere with the water, as the game's (deepest first): no fade over a full ocean")
+check(fx:find("#define SBM_WATER_LEVEL (SBM_GLOBE_ACTIVE ? PlanetAtmosphere : PlanetWater)", 1, true)
+	and fx:find("float water_param = 1.0f - pow(1.0 - SBM_WATER_LEVEL, 3);", 1, true), "the globe's seas at a fully watered Mars's level")
+check(fx:find("#define SBM_GLOBE_SATURATION 0.8f", 1, true)
+	and fx:find("#if defined(TERRAFORM)\n\t\tfragmentData.color = lerp(dot(fragmentData.color, float3(0.2126f, 0.7152f, 0.0722f)).xxx, fragmentData.color, SBM_GLOBE_SATURATION);", 1, true),
+	"the planet's colours softened to 80% (t9's were too strong)")
 check(fx:find("#define SBM_PLANT_REACH 0.7f", 1, true)
 	and fx:find("#define SBM_VEGETATION_EXTENT (SBM_GLOBE_ACTIVE ? SBM_PLANT_REACH : PlanetVegetation)", 1, true)
 	and fx:find("float vegetation_param = lerp(low, high, SBM_VEGETATION_EXTENT);", 1, true), "plants as far up as 70% vegetation: the heights stay desert")
-check(fx:find("if (SBM_GLOBE_ACTIVE)\n\t\tvegetation *= saturate(PlanetVegetation);", 1, true), "the plants fade in everywhere with the progress")
-check(not fx:find("pow(PlanetVegetation, 1.0f)", 1, true), "the plants' extent is the globe's reach, not the raw progress")
+check(fx:find("if (SBM_GLOBE_ACTIVE)\n\t\twater_factor *= saturate(PlanetWater);", 1, true)
+	and fx:find("if (SBM_GLOBE_ACTIVE)\n\t\tvegetation *= saturate(PlanetVegetation);", 1, true), "seas and plants fade in everywhere with the progress")
+check(not fx:find("pow(PlanetVegetation, 1.0f)", 1, true) and not fx:find("pow(1.0 - PlanetWater, 3)", 1, true),
+	"no other use of the raw values in the extents")
 check(not fx:find("SceneLights[0].DirWorld", 1, true), "the direction always comes from sbm_sun (the scene's, or the globe's)")
 check(fx:find("#if defined(TERRAFORM)", 1, true), "the terraforming code is kept")
 check(read("tests/tools/make_sbm_planet.py"):find("--from-pack", 1, true), "generated from the game's pack")

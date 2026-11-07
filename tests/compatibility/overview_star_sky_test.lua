@@ -303,10 +303,19 @@ local m70 = R.GlobeOrientation("static", -10, 70, E, Cn, 0, 720)
 check(close(apply(m70, (R.ModelColonyFrame(-10, 70))), Fv, 1e-6), "another site (10N 70E): its own point in the middle")
 local pole_up = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 900, 720), { 0, 0, 1 })
 check(close(pole_up, Uv, 1e-6), "rotating: the pole up the screen")
+-- Rotating Mars's sun: front left, lighting 85% of the disc seen.
+local function dot3(a, b) return a[1] * b[1] + a[2] * b[2] + a[3] * b[3] end
+check(R.GLOBE_ROTATING_LIT == 0.85, "85% of the disc in sunlight, a 15% crescent of shadow on the right")
+local Sv = R.RotatingSunToward(Fv)
+check(math.abs(dot3(Sv, Fv) - 0.7) < 1e-9 and Sv[1] > 0.7 and math.abs(dot3(Sv, Sv) - 1) < 1e-9,
+	"the sun 46 degrees off the line of sight ((1 + cos) / 2 = 0.85), towards the screen's left (+X)")
+local Spv = unit({ Sv[1] - Uv[1] * dot3(Sv, Uv), Sv[2] - Uv[2] * dot3(Sv, Uv), Sv[3] - Uv[3] * dot3(Sv, Uv) })
+local Qv = { Uv[2] * Spv[3] - Uv[3] * Spv[2], Uv[3] * Spv[1] - Uv[1] * Spv[3], Uv[1] * Spv[2] - Uv[2] * Spv[1] }
 local noon = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 720, 720), cm)
-check(noon[1] > 0.7 and math.abs(noon[1] - math.cos(math.rad(45))) < 1e-6, "rotating, noon: the colony towards the sun (the screen's left, +X)")
+check(math.abs(dot3(noon, Spv) - math.cos(math.rad(45))) < 1e-6 and noon[1] > 0, "rotating, noon: the colony towards the sun (front left)")
 local dusk = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 1080, 720), cm)
-check(dusk[1] * dusk[1] < 1e-12 and (dusk[2] * Fv[2] + dusk[3] * Fv[3]) > 0.6, "rotating, dusk: the colony towards the camera")
+check(math.abs(dot3(dusk, Spv)) < 1e-6 and math.abs(dot3(dusk, Qv) + math.cos(math.rad(45))) < 1e-6,
+	"rotating, dusk: a quarter turn on from the sun")
 local turn_a = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 800, 720), cm)
 local turn_b = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 800 + 1440, 720), cm)
 check(close(turn_a, turn_b, 1e-9), "one full turn per sol")
@@ -321,9 +330,11 @@ check(math.abs(a180 - math.pi) < 1e-6 and math.abs(math.abs(ax180[1]) - 1) < 1e-
 
 -- The sun on the globe (the direction its light travels; +X is the screen's left).
 local function near(a, b) return math.abs(a[1] - b[1]) < 1e-9 and math.abs(a[2] - b[2]) < 1e-9 and math.abs(a[3] - b[3]) < 1e-9 end
-check(near(R.GlobeSun("rotating", nil, 0, 720), { -1, 0, 0 }) and near(R.GlobeSun("rotating", nil, 900, 720), { -1, 0, 0 }),
-	"rotating: always from the left")
 local V = { 0, 0.5, -math.sqrt(0.75) }
+local rs = R.GlobeSun("rotating", V, 0, 720)
+check(near(rs, R.GlobeSun("rotating", V, 900, 720)) and rs[1] < -0.7 and math.abs((rs[1] * V[1] + rs[2] * V[2] + rs[3] * V[3]) - 0.7) < 1e-9,
+	"rotating: the same sun all sol, from the front left (its light travels right and away from the camera)")
+check(near(R.GlobeSun("rotating", nil, 0, 720), { -1, 0, 0 }), "no view: from the left")
 check(near(R.GlobeSun("static", V, 720, 720), V), "static, noon: exactly from behind the camera")
 check(near(R.GlobeSun("static", V, 1080, 720), { -1, 0, 0 }), "static, dusk: from the left (west)")
 check(near(R.GlobeSun("static", V, 0, 720), { 0, -0.5, math.sqrt(0.75) }), "static, midnight: from behind Mars (the face seen is dark)")
@@ -360,16 +371,25 @@ do
 		"GlobeStatus reports the chain, the meshes, the cloud holder and the mode")
 	local leaf_s = Ws.objects[3]
 	check(leaf_s.entity == "InvisibleObject" and calls.parent == leaf_s, "the plain entity is hidden; the meshes hang on the chain's end")
-	check(#calls.light == 1 and near(calls.light[1].sun, { -1, 0, 0 }) and calls.light[1].n == 2 and calls.light[1].guim == 100,
-		"rotating: lit from the left, in metres")
+	local fe0 = towards_eye(Ws.objects[1])
+	local ls = calls.light[1] and calls.light[1].sun
+	check(#calls.light == 1 and ls[1] < -0.7 and math.abs(-(ls[1] * fe0[1] + ls[2] * fe0[2] + ls[3] * fe0[3]) - 0.7) < 1e-3
+		and calls.light[1].n == 2 and calls.light[1].guim == 100, "rotating: lit from the front left (85% of the disc), in metres")
 	check(calls.terraform == 1, "the colony's terraforming on the globe")
-	check(placed(Ws.objects[1], colony_model)[1] > 0.7, "rotating, noon: 120W faces the sun (+X)")
+	local function frame_of(root)
+		local f = towards_eye(root)
+		local u = unit({ -f[1] * f[3], -f[2] * f[3], 1 - f[3] * f[3] })
+		local sv = Rs.RotatingSunToward(f)
+		local sp = unit({ sv[1] - u[1] * dot3(sv, u), sv[2] - u[2] * dot3(sv, u), sv[3] - u[3] * dot3(sv, u) })
+		return sp, { u[2] * sp[3] - u[3] * sp[2], u[3] * sp[1] - u[1] * sp[3], u[1] * sp[2] - u[2] * sp[1] }
+	end
+	local sp_w, q_w = frame_of(Ws.objects[1])
+	check(math.abs(dot3(placed(Ws.objects[1], colony_model), sp_w) - math.cos(math.rad(45))) < 0.01, "rotating, noon: 120W faces the sun")
 	Ws.time = 1080 * 500
 	step(Ws)
 	local at_dusk = placed(Ws.objects[1], colony_model)
-	local fe = towards_eye(Ws.objects[1])
-	check(at_dusk[1] * at_dusk[1] < 1e-4 and at_dusk[2] * fe[2] + at_dusk[3] * fe[3] > 0.6 and #calls.light == 1,
-		"rotating, dusk: a quarter turn on, the colony towards the camera; the sun did not move")
+	check(math.abs(dot3(at_dusk, sp_w)) < 0.01 and dot3(at_dusk, q_w) < -0.6 and #calls.light == 1,
+		"rotating, dusk: a quarter turn on; the sun did not move")
 	check(leaf_s.color == nil, "the shader globe takes no colour modifier")
 	Ws.real = 6000
 	step(Ws)
