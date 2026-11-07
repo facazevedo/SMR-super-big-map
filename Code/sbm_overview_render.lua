@@ -664,6 +664,13 @@ function OverviewRender.BackgroundMode()
 	return "static"
 end
 
+-- The colony's terraforming changed (the temporary Complete Terraforming button): read it on the
+-- next frame instead of within five seconds.
+function OverviewRender.RefreshGlobeTerraform()
+	globe_state.terraform_at = false
+	return true
+end
+
 function OverviewRender.MarsBackground()
 	return OverviewRender.BackgroundMode() ~= "classic"
 end

@@ -165,6 +165,9 @@ config.OverviewMarsGlobe = true
 -- The globe's own shader (GlobeShaders/SbmPlanet.fx), so Rotating / Static Mars carry their own sun
 -- while the map keeps the game's light. Off: the plain globe in the scene's light.
 config.OverviewGlobeShader = true
+-- TEMPORARY (owner 2026-11-07): a "Complete Terraforming" test button in expanded games, to see the
+-- globe's terraforming look. Remove before publishing. See Code/sbm_terraform_button.lua.
+config.TerraformTestButton = true
 -- Options -> Mods -> Super Big Map: the mod's options page (Max Zoom Level), reached from the
 -- shared Mods list like Mute Notifications and Flood. See Code/sbm_mods_menu.lua.
 config.EnableModsMenu = true
@@ -1104,6 +1107,7 @@ C.ZOOM_FAR_TERRAIN = as_bool(config.ZoomFarTerrain)
 C.OVERVIEW_STAR_SKY = as_bool(config.OverviewStarSky)
 C.OVERVIEW_MARS_GLOBE = as_bool(config.OverviewMarsGlobe)
 C.OVERVIEW_GLOBE_SHADER = as_bool(config.OverviewGlobeShader)
+C.TERRAFORM_TEST_BUTTON = as_bool(config.TerraformTestButton)
 C.ENABLE_MODS_MENU = as_bool(config.EnableModsMenu)
 C.HIDE_OVERVIEW_CURTAINS = as_bool(config.HideOverviewCurtains)
 

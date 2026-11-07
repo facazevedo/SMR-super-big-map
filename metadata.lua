@@ -18,7 +18,7 @@ return PlaceObj('ModDef', {
 	},
 	'id', "SuperBigMap",
 	'author', "fredware",
-	'version', 1235,
+	'version', 1236,
 	'lua_revision', 350453,
 	'saved_with_revision', 405907,
 	'code', {
@@ -40,6 +40,7 @@ return PlaceObj('ModDef', {
 		"Code/sbm_zoom_option.lua",
 		"Code/sbm_background_option.lua",
 		"Code/sbm_globe_shader.lua",
+		"Code/sbm_terraform_button.lua",
 		"Code/sbm_save_metadata.lua",
 		"Code/sbm_mods_menu.lua",
 		"Code/sbm_sector_grid.lua",

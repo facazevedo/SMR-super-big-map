@@ -196,6 +196,8 @@ local function NormalizeVanillaRuntimeState(map, reason)
 	if elevator_button and type(elevator_button.Hide) == "function" then
 		SafeCall(elevator_button.Hide)
 	end
+	local terraform_button = SuperBigMap.TerraformButton -- TEMPORARY test button
+	if terraform_button and type(terraform_button.Hide) == "function" then SafeCall(terraform_button.Hide) end
 	ApplyUndergroundDarknessState(map)
 	if type(UninstallRestoreInGameInterfaceGuard) == "function" then
 		UninstallRestoreInGameInterfaceGuard()
@@ -485,6 +487,8 @@ function Lifecycle.Apply(map, rebuild, skip_buildable_rebuild)
 	if elevator_button and type(elevator_button.Show) == "function" then
 		SafeCall(elevator_button.Show)
 	end
+	local terraform_button = SuperBigMap.TerraformButton -- TEMPORARY test button
+	if terraform_button and type(terraform_button.Show) == "function" then SafeCall(terraform_button.Show) end
 	-- Max Zoom Level is removed on every map that is not expanded (NormalizeVanillaRuntimeState,
 	-- including the transient maps on the way into a game), so put it back for an expanded one
 	-- (idempotent): Options -> Mods -> Super Big Map then lists it, after a new game or a load.
@@ -634,6 +638,8 @@ function Lifecycle.Disable(keep_pregame_toggle)
 	if elevator_button and type(elevator_button.Hide) == "function" then
 		SafeCall(elevator_button.Hide)
 	end
+	local terraform_button = SuperBigMap.TerraformButton -- TEMPORARY test button
+	if terraform_button and type(terraform_button.Hide) == "function" then SafeCall(terraform_button.Hide) end
 	ApplyUndergroundDarknessState(ResolveLiveMap(Global("CurrentMap")) or nil)
 	SuperBigMap.State.active = false
 	if (SuperBigMap.State.load_game_entry_depth or 0) == 0

@@ -330,6 +330,9 @@ do
 	Ws.real = 6000
 	step(Ws)
 	check(calls.terraform == 2, "terraforming refreshed every few seconds")
+	Rs.RefreshGlobeTerraform()
+	step(Ws)
+	check(calls.terraform == 3, "a refresh request (the Complete Terraforming button) reads them on the next frame")
 	Ws.mode = "static"
 	step(Ws)
 	check(calls.built == 2 and Ws.objects[1].angle ~= nil, "switching mode builds the globe again")
