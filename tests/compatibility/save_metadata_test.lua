@@ -68,6 +68,17 @@ for _, case in ipairs(cases) do
 end
 local S4 = load_module({ maps = { { expanded = false } }, main = { expanded = false } })
 check(S4.IsExpandedGame() == false, "only vanilla maps: not expanded")
+-- The maps decide: an expanded-session flag left over from an earlier expanded game in the same
+-- process (measured live: a new game started without the pregame START button kept it) does not
+-- keep the mod in a vanilla game's save.
+local _, _, G7 = load_module({ active = true, main = { expanded = false }, current = { expanded = false },
+	maps = { { expanded = false }, { expanded = false } } })
+local m7 = meta()
+G7.OnMsg.GatherGameMetadata(m7)
+check(ids(m7) == "TCLoff7,MultiTerrain", "stale session flag, vanilla maps: not listed")
+local S8, _, _, SBM8 = load_module({ active = true, main = { expanded = false } })
+SBM8.SectorGrid = nil
+check(S8.IsExpandedGame() == true, "no way to inspect the maps: the session flag decides (keeps the mod)")
 
 -- 4. A failure inside never breaks the save.
 local S5, _, G5, SBM5 = load_module()

@@ -13,9 +13,8 @@
 -- threads (audited 2026-11-06; the only game-time threads run while an expanded map is generated,
 -- and the test button's one-shot check ends at once).
 --
--- An expanded game keeps the entry: without the mod its map cannot be played. "Expanded" is either
--- the live expanded session or any of the game's maps being an expanded map, so a doubtful case keeps
--- the mod listed.
+-- An expanded game keeps the entry: without the mod its map cannot be played. Its maps decide (see
+-- IsExpandedGame); the expanded-session flag only when no map can be inspected.
 
 local SuperBigMap = rawget(_G, "SuperBigMap")
 if type(SuperBigMap) ~= "table" then
@@ -35,21 +34,35 @@ local function IsModMap(map)
 	return ok and result == true
 end
 
--- Is the game being saved an expanded one?
+-- Is the game being saved an expanded one? The game's maps decide ("if the map of the save is not
+-- expanded"): any expanded map, yes; only maps that are not, no. The session flag is the fallback
+-- when no map can be inspected: it can be left over from an earlier expanded game in the same
+-- process (measured: a new game started without the pregame START button kept it set, while its
+-- maps were vanilla-sized).
 function SaveMetadata.IsExpandedGame()
+	local grid = SuperBigMap.SectorGrid
+	local inspected = false
+	if type(grid) == "table" and type(grid.IsModMap) == "function" then
+		local function check(map)
+			if type(map) ~= "table" then return false end
+			inspected = true
+			return IsModMap(map)
+		end
+		for _, name in ipairs({ "MainMap", "CurrentMap" }) do
+			if check(Global(name)) then return true end
+		end
+		local maps = Global("Maps")
+		if type(maps) == "table" then
+			for _, map in pairs(maps) do
+				if check(map) then return true end
+			end
+		end
+	end
+	if inspected then return false end
 	local lifecycle = SuperBigMap.Lifecycle
 	if type(lifecycle) == "table" and type(lifecycle.IsActive) == "function" then
 		local ok, active = pcall(lifecycle.IsActive)
 		if ok and active == true then return true end
-	end
-	for _, name in ipairs({ "MainMap", "CurrentMap" }) do
-		if IsModMap(Global(name)) then return true end
-	end
-	local maps = Global("Maps")
-	if type(maps) == "table" then
-		for _, map in pairs(maps) do
-			if type(map) == "table" and IsModMap(map) then return true end
-		end
 	end
 	return false
 end
