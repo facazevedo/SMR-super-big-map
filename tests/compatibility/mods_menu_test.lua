@@ -45,7 +45,7 @@ local function setup(opts)
 	local globals = {
 		OptionsCategories = categories,
 		OptionsObject = { properties = props },
-		Game = opts.no_game and nil or {},
+		Game = (not opts.no_game) and {} or nil,
 		GetLanguage = function() return opts.language or "English" end,
 		Untranslated = function(s) return s end,
 		TTranslate = function(t) return t end,
@@ -68,7 +68,10 @@ local function setup(opts)
 	}
 	local env = setmetatable({ SuperBigMap = SuperBigMap, CurrentModId = "SuperBigMap" }, { __index = _G })
 	env._G = env
-	for _, path in ipairs({ "Code/sbm_localization.lua", "Code/sbm_zoom_option.lua", "Code/sbm_mods_menu.lua" }) do
+	local files = { "Code/sbm_localization.lua", "Code/sbm_zoom_option.lua", "Code/sbm_mods_menu.lua" }
+	if opts.background then table.insert(files, 3, "Code/sbm_background_option.lua") end
+	if opts.no_zoom_option then props[1] = nil end
+	for _, path in ipairs(files) do
 		assert(loadfile(path, "t", env))()
 	end
 	return SuperBigMap, globals, native, modes, handlers
@@ -104,6 +107,37 @@ local props = G.OptionsObject.properties
 table.remove(props, 1)
 check(native.no_edit() == true and M.PageAvailable() == false, "no option (vanilla game): the game's own visibility")
 props[1] = { id = "SuperBigMapMaxZoom", category = "SuperBigMap" }
+
+-- 2b. The main menu (owner 2026-11-07: "I don't see the Mods options in [the main menu's Options]",
+-- "it should work similarly to mute notifications"): opening Options there adds Background (an
+-- account option) and shows Mods -> Super Big Map; Max Zoom Level is per savegame and needs a game;
+-- a game that is not expanded shows nothing of the mod.
+do
+	local s3, G3, native3, modes3, handlers3 = setup({ background = true, no_game = true, no_zoom_option = true })
+	local M3, B3 = s3.ModsMenu, s3.BackgroundOption
+	check(M3.InMainMenu() == true and M3.PageAvailable() == false, "main menu before Options opens: nothing yet")
+	local dlg = { ResolveId = function(_, id) return id == "idOriginalModOptions" and {} or nil end }
+	handlers3.DialogSetMode(dlg, "options")
+	check(B3.IsInstalled() and M3.PageAvailable() == true, "Options opened in the main menu: Background on the page")
+	check(native3.no_edit() == false, "the Mods category shows in the main menu")
+	local host, list = options_dialog("mod_choice")
+	M3.ContentRecreated(list)
+	local row
+	for _, r in ipairs(list) do if r.Id == M3.ROW_ID then row = r end end
+	check(row and row.Text == "Super Big Map", "Mods -> Super Big Map in the main menu")
+	check(M3.Page().id == "SuperBigMap", "the page lists the mod's category")
+	G3.GameState = { gameplay = true }
+	G3.Game = {}
+	check(M3.InMainMenu() == false and M3.PageAvailable() == false, "a game that is not expanded: no page (Max Zoom Level absent)")
+	check(native3.no_edit() == true, "and the game's own visibility")
+	G3.GameState, G3.Game = nil, nil
+	local s4, G4, native4, _, handlers4 = setup({ background = true, no_game = true, no_zoom_option = true, enabled = false })
+	handlers4.DialogSetMode(dlg, "options")
+	check(not s4.BackgroundOption.IsInstalled() and s4.ModsMenu.PageAvailable() == false, "Mods menu switched off: nothing in the main menu")
+	local src = read("Code/sbm_mods_menu.lua"):gsub("\r\n", "\n")
+	check(src:find("if Enabled() and Menu.InMainMenu() and background and type(background.AppendOption) == \"function\" then", 1, true),
+		"Options opening in the main menu adds Background")
+end
 
 -- 3. The options list: the category's entry reads MODS.
 do

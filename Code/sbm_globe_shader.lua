@@ -246,6 +246,8 @@ function GlobeShader.BuildMeshes(map, parent, entity, shader_name, list, clouds)
 		}, map, nil)
 		r.sbm_clouds = clouds == true
 		r.sbm_opacity = clouds and 0.0 or 1.0
+		-- Never saved (a ProcRenderable is saved like any Object otherwise: see sbm_overview_render).
+		if const_tbl.gofPermanent and type(r.ClearGameFlags) == "function" then pcall(r.ClearGameFlags, r, const_tbl.gofPermanent) end
 		for name, value in pairs(maps) do r.Material:SetUniform(name, value) end
 		parent:Attach(r)
 		list[#list + 1] = r

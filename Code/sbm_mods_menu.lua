@@ -41,9 +41,23 @@ local function Enabled()
 	return (SuperBigMap.Config or {}).ENABLE_MODS_MENU ~= false
 end
 
--- Something to show: the mod's options exist only inside an expanded game.
+-- The main menu, no game running (owner 2026-11-07: "I don't see the Mods options in [the main
+-- menu's Options]", "it should work similarly to mute notifications").
+function Menu.InMainMenu()
+	local game_state = Global("GameState")
+	if type(game_state) == "table" and game_state.gameplay then return false end
+	return not Global("Game")
+end
+
+-- Something to show: in an expanded game, its options (Background, Max Zoom Level); in the main menu,
+-- Background (an account option; Max Zoom Level is stored per savegame and needs a game). A game that
+-- is not expanded shows nothing of the mod (the lifecycle removes both options there).
 function Menu.PageAvailable()
 	if not Enabled() then return false end
+	if Menu.InMainMenu() then
+		local background = SuperBigMap.BackgroundOption
+		return background and type(background.IsInstalled) == "function" and background.IsInstalled() == true or false
+	end
 	local zoom = SuperBigMap.ZoomOption
 	return zoom and type(zoom.IsInstalled) == "function" and zoom.IsInstalled() == true
 		and Global("Game") and true or false
@@ -180,6 +194,12 @@ end
 function Menu.DialogModeChanged(dialog, mode)
 	if mode == "options" and type(dialog) == "table" and type(dialog.ResolveId) == "function"
 		and dialog:ResolveId("idOriginalModOptions") then
+		-- The main menu's Options: Background, added here (a game's lifecycle removes it again when
+		-- that game is not expanded).
+		local background = SuperBigMap.BackgroundOption
+		if Enabled() and Menu.InMainMenu() and background and type(background.AppendOption) == "function" then
+			SafeCall(background.AppendOption)
+		end
 		Menu.Apply("options_open")
 	end
 end

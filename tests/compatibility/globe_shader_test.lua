@@ -71,8 +71,9 @@ local function load_module(opts)
 		end,
 		ProcMaterial = { new = function(_, _, shader, depth) local m = material(); m.shader, m.depth = shader, depth; return m end },
 		ProcRenderable = { new = function(_, props, map)
-			local r = { Material = props.Material, Mesh = props.Mesh, map = map, updates = 0 }
+			local r = { Material = props.Material, Mesh = props.Mesh, map = map, updates = 0, gof = 63 }
 			function r:UpdateRenderData() self.updates = self.updates + 1 end
+			function r:ClearGameFlags(f) self.gof = self.gof & ~f end
 			return r
 		end },
 		GetStateLODMeshData = function(entity, state, lod)
@@ -155,6 +156,9 @@ local m = list[1].Material
 check(m.shader == "sbm_globe" and m.depth == true and list[1].map == "surface", "the planet: the mod's entry, depth-tested, on the map")
 check(m.uniforms.BaseColorMap == "map10@id:mat1" and m.uniforms.HeightMap == "map14@id:mat1", "the entity's own textures")
 check(list[3].Material.shader == "sbm_globe_clouds" and list[3].sbm_clouds == true and list[3].sbm_opacity == 0.0, "the clouds: unseen until the terraforming says")
+for i, r in ipairs(list) do
+	check(r.gof & 32 == 0, "shader mesh " .. i .. " is never saved (a 1235 autosave held 8 of them)")
+end
 local Gn = load_module({ no_clouds = true })
 Gn.Ensure()
 local pn = { attached = {} }

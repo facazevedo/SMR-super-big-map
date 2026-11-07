@@ -435,6 +435,46 @@ function OverviewRender.HideGlobe()
 	return true
 end
 
+-- Globe pieces stored in saves (owner 2026-11-07: "old save games should work without any problem").
+-- 1233-1240 marked the chain objects as not saved, but the shader meshes (ProcRenderable, an Object)
+-- were saved like any building: a 1235 autosave made in the overview held 8 meshes and 6 chain
+-- objects (measured), which load as a second globe that never goes. Now the globe is taken down
+-- before every save (SaveGameStart; the next frame builds it again) and, whenever an expanded surface
+-- becomes active, anything an earlier version stored is removed: every unattached chain root -- a
+-- Shapeshifter of the globe's entities at 1000% or more (the chain's levels are about 1300%), below
+-- the map -- with everything attached to it.
+local function CollectTree(o, out)
+	out[#out + 1] = o
+	local ok, list = pcall(o.GetAttaches, o)
+	for _, child in ipairs(ok and type(list) == "table" and list or {}) do CollectTree(child, out) end
+end
+
+function OverviewRender.RemoveSavedGlobes(map)
+	if type(map) ~= "table" or type(map.MapForEach) ~= "function" then return 0 end
+	local own = {}
+	for _, o in ipairs(globe_state.objects or {}) do own[o] = true end
+	local roots = {}
+	map:MapForEach("map", "Shapeshifter", function(o)
+		if own[o] then return end
+		local ok_e, entity = pcall(o.GetEntity, o)
+		local ok_s, scale = pcall(o.GetScale, o)
+		local ok_p, parent = pcall(o.GetParent, o)
+		local ok_z, pos = pcall(o.GetPos, o)
+		if ok_e and (entity == OverviewRender.GLOBE_ENTITY or entity == OverviewRender.GLOBE_LINK_ENTITY)
+			and ok_s and type(scale) == "number" and scale >= 1000 and not (ok_p and parent)
+			and ok_z and pos and pos:z() < 0 then
+			roots[#roots + 1] = o
+		end
+	end)
+	local pieces = {}
+	for _, root in ipairs(roots) do CollectTree(root, pieces) end
+	local done, is_valid = Global("DoneObject"), Global("IsValid")
+	for i = #pieces, 1, -1 do
+		if type(done) == "function" and (type(is_valid) ~= "function" or is_valid(pieces[i])) then pcall(done, pieces[i]) end
+	end
+	return #pieces
+end
+
 -- Per-level scale (percent) for a total ratio, the fewest levels within the engine's cap.
 function OverviewRender.GlobeScales(ratio)
 	local levels = 1
@@ -478,18 +518,78 @@ function OverviewRender.DayMinute(hour, minute, game_time, day_start, minute_ms)
 	return (hour * 60 + (minute or 0) + fraction) % 1440
 end
 
--- Pure: the globe's spin (degrees about +Z) for a mode, colony longitude (degrees east), minute of
--- the sol, noon minute, and the camera's direction from the globe's centre (degrees around +Z).
-function OverviewRender.GlobeSpin(mode, longitude, minute, noon, camera_azimuth)
-	longitude = type(longitude) == "number" and longitude or 0
-	if mode == "rotating" then
-		-- The sun is on the left (+X, angle 0): the colony faces it at noon, then the near side moves
-		-- left to right on screen (Mars's eastward spin), i.e. the angle decreases with time.
-		if type(minute) ~= "number" or type(noon) ~= "number" then return longitude % 360 end
-		return (longitude - 360.0 * (minute - noon) / 1440) % 360
+-- The globe seen side-on, like the game's own Mars in the Options menu's film (owner 2026-11-07: "the
+-- dynamic background of the options menu has everything that I need"; that film is pre-rendered,
+-- Movies/GreenPlanet.ivf, so the live globe is posed like it): the pole points up the screen instead
+-- of up into the sky above the map. Seen from the map's steep overview camera the pole on world +Z
+-- showed the high north -- mostly ice once terraformed.
+--   Static Mars: the colony's own point (latitude and longitude) faces the camera, north up.
+--   Rotating Mars: the equator across the middle, the colony facing the sun (on the left) at noon and
+--   turning once per sol about the pole.
+-- Pure: the colony's point and local north on the PlanetMars model (north pole +Z, longitude L at
+-- angle -L; the game's latitude counts south as positive: 45S is 45).
+function OverviewRender.ModelColonyFrame(latitude, longitude)
+	local phi = math.rad(-(type(latitude) == "number" and latitude or 0))
+	local az = math.rad(-(type(longitude) == "number" and longitude or 0))
+	local c = { math.cos(phi) * math.cos(az), math.cos(phi) * math.sin(az), math.sin(phi) }
+	local n = { -math.sin(phi) * math.cos(az), -math.sin(phi) * math.sin(az), math.cos(phi) }
+	return c, n
+end
+
+-- Pure: the rotation (rows of a 3x3 matrix) taking a to A and b to B (each pair unit, a _|_ b, A _|_ B).
+function OverviewRender.RotationFromPairs(a, b, A, B)
+	local w, W = Cross(a, b), Cross(A, B)
+	local m = {}
+	for i = 1, 3 do
+		m[i] = {}
+		for j = 1, 3 do m[i][j] = A[i] * a[j] + B[i] * b[j] + W[i] * w[j] end
 	end
-	-- Static: the colony's meridian faces the camera.
-	return ((camera_azimuth or -90) + longitude) % 360
+	return m
+end
+
+-- Pure: the globe's orientation (a rotation matrix) for a mode, the colony's latitude and longitude,
+-- the eye and the globe's centre (world), the minute of the sol and noon.
+function OverviewRender.GlobeOrientation(mode, latitude, longitude, eye, center, minute, noon)
+	local F = Unit(Sub(eye, center)) or { 0.0, -1.0, 0.0 } -- towards the camera
+	local U = Unit(Sub({ 0.0, 0.0, 1.0 }, Mul(F, F[3]))) or { 0.0, 0.0, 1.0 } -- up the screen
+	local c, n = OverviewRender.ModelColonyFrame(latitude, longitude)
+	if mode == "rotating" then
+		local S = { 1.0, 0.0, 0.0 } -- towards the sun: the screen's left
+		local Sp = Unit(Sub(S, Mul(U, Dot(S, U)))) or S
+		local Q = Cross(U, Sp) -- into the screen, a quarter turn on
+		local th = 0
+		if type(minute) == "number" and type(noon) == "number" then th = -2 * math.pi * (minute - noon) / 1440 end
+		-- At noon towards the sun; at dusk towards the camera; at midnight away; at dawn behind.
+		local H = Add(Mul(Sp, math.cos(th)), Mul(Q, math.sin(th)))
+		local phi = math.rad(-(type(latitude) == "number" and latitude or 0))
+		local D = Add(Mul(H, math.cos(phi)), Mul(U, math.sin(phi)))
+		local N = Add(Mul(H, -math.sin(phi)), Mul(U, math.cos(phi)))
+		return OverviewRender.RotationFromPairs(c, n, D, N)
+	end
+	return OverviewRender.RotationFromPairs(c, n, F, U)
+end
+
+-- Pure: a rotation matrix as the engine's axis (unit) and angle (radians), +angle about +Z turning +X
+-- into +Y (measured).
+function OverviewRender.AxisAngle(m)
+	local tr = m[1][1] + m[2][2] + m[3][3]
+	local angle = math.acos(math.max(-1.0, math.min(1.0, (tr - 1) / 2)))
+	if angle < 1e-7 then return { 0.0, 0.0, 1.0 }, 0.0 end
+	if math.pi - angle < 1e-4 then
+		local x = math.sqrt(math.max(0, (m[1][1] + 1) / 2))
+		local y = math.sqrt(math.max(0, (m[2][2] + 1) / 2))
+		local z = math.sqrt(math.max(0, (m[3][3] + 1) / 2))
+		if x >= y and x >= z then
+			y = (m[1][2] >= 0) and y or -y; z = (m[1][3] >= 0) and z or -z
+		elseif y >= z then
+			x = (m[1][2] >= 0) and x or -x; z = (m[2][3] >= 0) and z or -z
+		else
+			x = (m[1][3] >= 0) and x or -x; y = (m[2][3] >= 0) and y or -y
+		end
+		return Unit({ x, y, z }) or { 0.0, 0.0, 1.0 }, angle
+	end
+	local s = 2 * math.sin(angle)
+	return { (m[3][2] - m[2][3]) / s, (m[1][3] - m[3][1]) / s, (m[2][1] - m[1][2]) / s }, angle
 end
 
 -- Pure: the direction the sun's light travels (world axes) for a mode. view is the unit direction
@@ -620,12 +720,16 @@ function OverviewRender.StepGlobe(map)
 	local objects = globe_state.objects
 	local root, leaf = objects and objects[1], objects and objects[#objects]
 	local minute, noon = DayMinuteNow(), NoonMinute()
-	local to_eye = Sub(eye3, center)
-	local spin = OverviewRender.GlobeSpin(mode, ColonyLongitude(), minute, noon, math.deg(math.atan(to_eye[2], to_eye[1])))
-	local angle = math.floor(spin * 60 + 0.5) % 21600 -- arc-minutes
-	if root and angle ~= globe_state.angle then
-		root:SetAngle(angle, 0)
-		globe_state.angle = angle
+	local params = Global("g_CurrentMapParams")
+	local latitude = type(params) == "table" and type(params.latitude) == "number" and params.latitude or 0
+	local orientation = OverviewRender.GlobeOrientation(mode, latitude, ColonyLongitude(), eye3, center, minute, noon)
+	local axis, rad = OverviewRender.AxisAngle(orientation)
+	local key = string.format("%d,%d,%d,%d", math.floor(axis[1] * 4096 + 0.5), math.floor(axis[2] * 4096 + 0.5),
+		math.floor(axis[3] * 4096 + 0.5), math.floor(math.deg(rad) * 60 + 0.5))
+	if root and key ~= globe_state.angle then
+		root:SetAxis(pt(math.floor(axis[1] * 4096 + 0.5), math.floor(axis[2] * 4096 + 0.5), math.floor(axis[3] * 4096 + 0.5)))
+		root:SetAngle(math.floor(math.deg(rad) * 60 + 0.5), 0)
+		globe_state.angle = key
 	end
 	local renderables = globe_state.renderables
 	if renderables then
@@ -861,6 +965,7 @@ function OverviewRender.ApplySkyForMap(map, environment, is_expanded)
 	end
 	if sky_state.thread and sky_state.map == map then return true end
 	OverviewRender.StopSky()
+	pcall(OverviewRender.RemoveSavedGlobes, map)
 	local create_thread, wait_frame = Global("CreateRealTimeThread"), Global("WaitNextFrame")
 	if type(create_thread) ~= "function" or type(wait_frame) ~= "function" then return false end
 	sky_state.map = map
@@ -910,3 +1015,15 @@ function OverviewRender.RestoreVanillaBehavior()
 end
 
 SuperBigMap.OverviewRender = OverviewRender
+
+-- Never save the globe: take it down before the game is saved (DoSaveGame sends SaveGameStart before
+-- gathering the map's objects); the next overview frame builds it again.
+local State = SuperBigMap.State or {}
+SuperBigMap.State = State
+if State.overview_globe_save_hook ~= true and type(Engine.ChainOnMsg) == "function" then
+	State.overview_globe_save_hook = true
+	Engine.ChainOnMsg("SaveGameStart", function()
+		local live = SuperBigMap.OverviewRender
+		if live and type(live.HideGlobe) == "function" then pcall(live.HideGlobe) end
+	end)
+end

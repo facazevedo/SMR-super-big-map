@@ -98,8 +98,10 @@ local function load_module(opts)
 		DayStart = 0,
 	}
 	world.globals = globals
+	world.msgs = {}
 	local SuperBigMap = {
-		Engine = { Global = function(name) return globals[name] end },
+		Engine = { Global = function(name) return globals[name] end,
+			ChainOnMsg = function(name, fn) world.msgs[name] = fn end },
 		Config = { SURFACE_SKY_CLAMP = opts.sky, ZOOM_FAR_TERRAIN = false, OVERVIEW_STAR_SKY = opts.space,
 			OVERVIEW_MARS_GLOBE = opts.globe, OVERVIEW_FAR_Z = 12000000 },
 		-- Options -> Mods -> Super Big Map -> Background (sbm_background_option).
@@ -126,6 +128,18 @@ local function live(world)
 	return n
 end
 local function unit(v) local l = math.sqrt(v[1] ^ 2 + v[2] ^ 2 + v[3] ^ 2); return { v[1] / l, v[2] / l, v[3] / l } end
+-- Where the chain root's axis (a point, 4096 = 1) and angle (arc-minutes) put a model direction
+-- (+angle about +Z turns +X into +Y, as the engine does).
+local function placed(root, v)
+	local ax = unit({ root.axis.X, root.axis.Y, root.axis.Z })
+	local a = math.rad(root.angle / 60)
+	local c, s = math.cos(a), math.sin(a)
+	local d = ax[1] * v[1] + ax[2] * v[2] + ax[3] * v[3]
+	local x = { ax[2] * v[3] - ax[3] * v[2], ax[3] * v[1] - ax[1] * v[3], ax[1] * v[2] - ax[2] * v[1] }
+	return { v[1] * c + x[1] * s + ax[1] * d * (1 - c), v[2] * c + x[2] * s + ax[2] * d * (1 - c), v[3] * c + x[3] * s + ax[3] * d * (1 - c) }
+end
+local function towards_eye(root) return unit({ EYE[1] - root.pos.X, EYE[2] - root.pos.Y, EYE[3] - root.pos.Z }) end
+local function close(a, b, tol) tol = tol or 0.01 return math.abs(a[1] - b[1]) < tol and math.abs(a[2] - b[2]) < tol and math.abs(a[3] - b[3]) < tol end
 local function angle(a, b) return math.acos(math.max(-1, math.min(1, a[1] * b[1] + a[2] * b[2] + a[3] * b[3]))) end
 
 local R, Wd = load_module()
@@ -220,13 +234,17 @@ for _, o in ipairs(Wd.objects) do
 end
 -- Static Mars on the plain globe: turned once so the colony's meridian (120W) faces the camera,
 -- then still. The camera is straight -Y from the globe (angle -90): -90 + (-120) = -210 = 150 deg.
-check(root.axis and root.axis.Z == 4096 and root.angle == 150 * 60 and leaf.angle == nil, "static: the colony's meridian faces the camera")
+-- Static Mars on the plain globe: the colony's point (45S 120W) faces the camera, north up the screen.
+local colony_model = R.ModelColonyFrame(45, -120)
+check(root.axis and root.angle and leaf.angle == nil, "the chain root is turned")
+check(close(placed(root, colony_model), towards_eye(root)), "static: the colony's point faces the camera")
+local static_angle = root.angle
 check(leaf.color and leaf.color.r == 100 and leaf.color.g == 100 and leaf.color.b == 100, "day: lit by the game's sun as it is")
 check(Wd.params.StarsPoleAlt == 900 and Wd.params.StarsRotation == 3000, "overview: the Milky Way turned behind the globe")
 local made = #Wd.objects
 Wd.time = 360000 + 7200
 step(Wd)
-check(#Wd.objects == made and root.angle == 150 * 60 and Wd.params.StarsRotation == 3000, "time passes: Mars stays put, nothing re-created")
+check(#Wd.objects == made and root.angle == static_angle and Wd.params.StarsRotation == 3000, "time passes: Mars stays put, nothing re-created")
 Wd.hour, Wd.minute = 2, 4
 step(Wd)
 check(leaf.color.r == 12 and #Wd.objects == made, "night: the face goes dark")
@@ -265,22 +283,39 @@ check(R.DayMinute(7, 29, 1250, 0, 500) == 449.5, "half a minute on, from game ti
 -- 498 minutes after DayStart at 14:18); the clock decides the minute.
 check(R.DayMinute(14, 18, 498 * 500, 0, 500) == 858, "sol 1: 14:18 is minute 858, not 498")
 check(R.DayMinute(23, 59, 0, 0, 500) == 1439 and R.DayMinute(nil, 0, 0, 0, 500) == nil, "end of the sol; no clock: none")
--- Rotating: at noon the colony's longitude faces the sun (on the left, +X, angle 0); one turn per
--- sol, the near side moving left to right (the angle decreases).
-local L = -120
-local function colony_angle(spin) return (-L + spin) % 360 end -- the colony sits at -L on the model
-check(colony_angle(R.GlobeSpin("rotating", L, 720, 720)) == 0, "rotating, noon: the colony faces the sun")
-check(colony_angle(R.GlobeSpin("rotating", L, 1080, 720)) == 270, "rotating, dusk: the colony faces the camera (-90)")
-check(colony_angle(R.GlobeSpin("rotating", L, 0, 720)) == 180, "rotating, midnight: the colony on the far right, in the dark")
-check(colony_angle(R.GlobeSpin("rotating", L, 360, 720)) == 90, "rotating, dawn: the colony behind, coming round")
-check(math.abs(R.GlobeSpin("rotating", L, 720 + 1440, 720) - R.GlobeSpin("rotating", L, 720, 720)) < 1e-9, "one full turn per sol")
-local a1, a2 = R.GlobeSpin("rotating", L, 800, 720), R.GlobeSpin("rotating", L, 801, 720)
-check(math.abs(((a1 - a2) % 360) - 0.25) < 1e-9, "a quarter degree per game minute, driven by game time (so by game speed)")
--- Static: the colony's meridian faces the camera, whatever the time.
-check(colony_angle(R.GlobeSpin("static", L, 0, 720, -90)) == 270 and colony_angle(R.GlobeSpin("static", L, 900, 720, -90)) == 270,
-	"static: the colony's longitude in the middle, all sol")
-check((-70 + R.GlobeSpin("static", 70, 0, 720, -90)) % 360 == 270, "a colony at 70E: its own longitude faces the camera")
-check(R.GlobeSpin("static", 70, 0, 720, -90) ~= R.GlobeSpin("static", L, 0, 720, -90), "a different longitude turns Mars differently")
+-- The globe's pose (side-on like the game's Options film): the pure rules.
+check(R.GlobeSpin == nil, "the old turn about the sky's vertical is gone (it showed the icy north)")
+local E, Cn = { 0, -100, 100 }, { 0, 0, 0 }
+local Fv = unit({ E[1] - Cn[1], E[2] - Cn[2], E[3] - Cn[3] })
+local Uv = unit({ 0 - Fv[1] * Fv[3], 0 - Fv[2] * Fv[3], 1 - Fv[3] * Fv[3] }) -- up the screen: +Z without its part along F
+local function apply(m, v) return { m[1][1] * v[1] + m[1][2] * v[2] + m[1][3] * v[3], m[2][1] * v[1] + m[2][2] * v[2] + m[2][3] * v[3], m[3][1] * v[1] + m[3][2] * v[2] + m[3][3] * v[3] } end
+local cm, nm = R.ModelColonyFrame(45, -120)
+check(close(cm, { math.cos(math.rad(-45)) * math.cos(math.rad(120)), math.cos(math.rad(-45)) * math.sin(math.rad(120)), math.sin(math.rad(-45)) }, 1e-9),
+	"the colony on the model: 45S at angle +120 for 120W")
+for _, minute in ipairs({ 0, 360, 720, 1080 }) do
+	local m = R.GlobeOrientation("static", 45, -120, E, Cn, minute, 720)
+	check(close(apply(m, cm), Fv, 1e-6), "static at minute " .. minute .. ": the colony faces the camera")
+end
+local m70 = R.GlobeOrientation("static", -10, 70, E, Cn, 0, 720)
+check(close(apply(m70, (R.ModelColonyFrame(-10, 70))), Fv, 1e-6), "another site (10N 70E): its own point in the middle")
+local pole_up = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 900, 720), { 0, 0, 1 })
+check(close(pole_up, Uv, 1e-6), "rotating: the pole up the screen")
+local noon = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 720, 720), cm)
+check(noon[1] > 0.7 and math.abs(noon[1] - math.cos(math.rad(45))) < 1e-6, "rotating, noon: the colony towards the sun (the screen's left, +X)")
+local dusk = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 1080, 720), cm)
+check(dusk[1] * dusk[1] < 1e-12 and (dusk[2] * Fv[2] + dusk[3] * Fv[3]) > 0.6, "rotating, dusk: the colony towards the camera")
+local turn_a = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 800, 720), cm)
+local turn_b = apply(R.GlobeOrientation("rotating", 45, -120, E, Cn, 800 + 1440, 720), cm)
+check(close(turn_a, turn_b, 1e-9), "one full turn per sol")
+-- The axis/angle form gives the same rotation.
+local m = R.GlobeOrientation("rotating", 45, -120, E, Cn, 950, 720)
+local ax, a = R.AxisAngle(m)
+check(close(placed({ axis = { X = ax[1], Y = ax[2], Z = ax[3] }, angle = math.deg(a) * 60 }, cm), apply(m, cm), 1e-6), "axis and angle as the engine turns")
+local ax0, a0 = R.AxisAngle({ { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } })
+check(a0 == 0 and ax0[3] == 1, "no turn: angle 0")
+local ax180, a180 = R.AxisAngle({ { 1, 0, 0 }, { 0, -1, 0 }, { 0, 0, -1 } })
+check(math.abs(a180 - math.pi) < 1e-6 and math.abs(math.abs(ax180[1]) - 1) < 1e-6, "a half turn about X")
+
 -- The sun on the globe (the direction its light travels; +X is the screen's left).
 local function near(a, b) return math.abs(a[1] - b[1]) < 1e-9 and math.abs(a[2] - b[2]) < 1e-9 and math.abs(a[3] - b[3]) < 1e-9 end
 check(near(R.GlobeSun("rotating", nil, 0, 720), { -1, 0, 0 }) and near(R.GlobeSun("rotating", nil, 900, 720), { -1, 0, 0 }),
@@ -325,10 +360,13 @@ do
 	check(#calls.light == 1 and near(calls.light[1].sun, { -1, 0, 0 }) and calls.light[1].n == 2 and calls.light[1].guim == 100,
 		"rotating: lit from the left, in metres")
 	check(calls.terraform == 1, "the colony's terraforming on the globe")
-	check(Ws.objects[1].angle == 240 * 60, "rotating, noon: turned by -120 (= 240) deg, so 120W faces the sun")
+	check(placed(Ws.objects[1], colony_model)[1] > 0.7, "rotating, noon: 120W faces the sun (+X)")
 	Ws.time = 1080 * 500
 	step(Ws)
-	check(Ws.objects[1].angle == 150 * 60 and #calls.light == 1, "rotating, dusk: a quarter turn on (-210 = 150 deg); the sun did not move")
+	local at_dusk = placed(Ws.objects[1], colony_model)
+	local fe = towards_eye(Ws.objects[1])
+	check(at_dusk[1] * at_dusk[1] < 1e-4 and at_dusk[2] * fe[2] + at_dusk[3] * fe[3] > 0.6 and #calls.light == 1,
+		"rotating, dusk: a quarter turn on, the colony towards the camera; the sun did not move")
 	check(leaf_s.color == nil, "the shader globe takes no colour modifier")
 	Ws.real = 6000
 	step(Ws)
@@ -386,6 +424,66 @@ do
 	W9.eye = { EYE[1], EYE[2], 1020 + 3 * 50000 }
 	step(W9)
 	check(W9.params.AtmospherePlanetScale > 12000, "Classic keeps the zoom-out sky outside the overview")
+end
+
+-- 5c. Globes stored in saves (1233-1240 saved the shader meshes; a 1235 autosave held 8 meshes and
+-- 6 chain objects): removed when the surface becomes active, and the globe never saved again.
+do
+	local Rg, Wg = load_module()
+	local function obj(entity, scale, z, parent)
+		local o = { entity = entity, scale = scale, z = z, parent = parent, attaches = {}, valid = true }
+		function o:GetEntity() return self.entity end
+		function o:GetScale() return self.scale end
+		function o:GetParent() return self.parent end
+		function o:GetPos() local zz = self.z return { z = function() return zz end } end
+		function o:GetAttaches() return self.attaches end
+		if parent then parent.attaches[#parent.attaches + 1] = o end
+		return o
+	end
+	local root = obj("InvisibleObject", 1322, -3600000)
+	local link = obj("InvisibleObject", 1322, -3600000, root)
+	local leaf = obj("InvisibleObject", 1322, -3600000, link)
+	local mesh1, mesh2 = obj("", 100, -3600000, leaf), obj("", 100, -3600000, leaf)
+	local holder = obj("InvisibleObject", 101, -3600000, leaf)
+	local cloud = obj("", 100, -3600000, holder)
+	local plain_root = obj("InvisibleObject", 1322, -3600000)
+	local plain_leaf = obj("PlanetMars", 1322, -3600000, obj("InvisibleObject", 1322, -3600000, plain_root))
+	local keep_small = obj("InvisibleObject", 100, -50000)        -- not the globe's scale
+	local keep_above = obj("InvisibleObject", 1322, 25000)        -- above the map
+	local keep_other = obj("Rocket", 1322, -3600000)              -- another entity
+	local shapeshifters = { root, plain_root, keep_small, keep_above, keep_other }
+	Wg.surface.MapForEach = function(_, _, class, fn)
+		assert(class == "Shapeshifter")
+		for _, o in ipairs(shapeshifters) do fn(o) end
+	end
+	local removed = Rg.RemoveSavedGlobes(Wg.surface)
+	check(removed == 10, "two stored chains with their meshes, links and cloud layer: 10 pieces")
+	for _, o in ipairs({ root, link, leaf, mesh1, mesh2, holder, cloud, plain_root, plain_leaf }) do
+		check(o.valid == false, "stored globe piece removed")
+	end
+	check(keep_small.valid and keep_above.valid and keep_other.valid, "nothing else is touched")
+	check(Rg.RemoveSavedGlobes({}) == 0, "a map without objects: nothing")
+	-- Becoming active cleans; the live globe is the module's own and stays.
+	local stale = obj("InvisibleObject", 1322, -3600000)
+	shapeshifters = { stale }
+	Rg.ApplySkyForMap(Wg.surface, "Surface", true)
+	check(stale.valid == false, "an expanded surface becoming active removes what a save stored")
+	Wg.overview = true
+	step(Wg)
+	check(live(Wg) == 3, "then the module's own globe")
+	shapeshifters = { Wg.objects[1] }
+	Wg.objects[1].GetEntity = function() return "InvisibleObject" end
+	Wg.objects[1].GetScale = function() return 1322 end
+	Wg.objects[1].GetParent = function() return nil end
+	Wg.objects[1].GetPos = function() return { z = function() return -3600000 end } end
+	Wg.objects[1].GetAttaches = function() return {} end
+	check(Rg.RemoveSavedGlobes(Wg.surface) == 0 and Wg.objects[1].valid, "the live globe is never taken for a stored one")
+	-- Saving takes the globe down; the next frame builds it again.
+	check(type(Wg.msgs.SaveGameStart) == "function", "hooked to SaveGameStart")
+	Wg.msgs.SaveGameStart({})
+	check(live(Wg) == 0, "before the game is saved: no globe on the map")
+	step(Wg)
+	check(live(Wg) == 3, "after: built again")
 end
 
 -- 6. Other maps, switches, restores.
