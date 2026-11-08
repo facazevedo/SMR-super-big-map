@@ -229,7 +229,18 @@ function Admire.Run(hide)
 	local zoom_out = ok_props and type(props) == "table" and tonumber(props.LookatDistZoomOut) or nil
 	if zoom_out then
 		st.zoom_out = zoom_out
-		pcall(rts.SetProperties, 1, { LookatDistZoomOut = zoom_out * factor * 1.25 })
+		-- Only as far as the animation goes (+1%): the camera keeps its zoom fraction (under 1), so the
+		-- instant step lands nearer than the capped target, never beyond it.
+		local guim = Global("guim")
+		guim = type(guim) == "number" and guim > 0 and guim or 100
+		local needed = Dist(far, XYZ(look0)) * 1.01 / guim
+		pcall(rts.SetProperties, 1, { LookatDistZoomOut = math.max(zoom_out, needed) })
+		-- The RTS camera keeps its zoom as a fraction of LookatDistZoomOut, so raising the cap threw
+		-- the eye out by the same ratio before the animation began (measured: 7,467,679 high 300 ms in,
+		-- over the 6,000,000 bound; higher cameras went past the engine's sane range: geObject.cpp(1702),
+		-- owner report 2026-11-07 on Print Screen during the zoom). Pin it where it is first, the
+		-- game's own way (OverviewModeDialog: "recalcs camera zoom with the new LookatDistZoomOut").
+		pcall(rts.SetCamera, eye0, look0, 0)
 	end
 	RaiseFarZ(far)
 	rts.SetCamera(far_pt, look0, Admire.TIME_OUT, Admire.EASING)

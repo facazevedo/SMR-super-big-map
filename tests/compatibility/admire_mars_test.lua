@@ -59,9 +59,22 @@ local function load_module(opts)
 			GetEye = function() return world.eye end,
 			GetLookAt = function() return world.lookat end,
 			GetProperties = function(view) assert(view == 1) return { LookatDistZoomOut = world.props.LookatDistZoomOut } end,
-			SetProperties = function(view, p) assert(view == 1) for k, v in pairs(p) do world.props[k] = v end end,
+			-- As the engine does (measured): the RTS camera keeps its zoom as a fraction of
+			-- LookatDistZoomOut, so changing the cap moves the eye by the same ratio at once.
+			SetProperties = function(view, p)
+				assert(view == 1)
+				local old = world.props.LookatDistZoomOut
+				for k, v in pairs(p) do world.props[k] = v end
+				local new = world.props.LookatDistZoomOut
+				if old and new and new ~= old then
+					local r, e, l = new / old, world.eye, world.lookat
+					world.eye = P(l.X + (e.X - l.X) * r, l.Y + (e.Y - l.Y) * r, l.Z + (e.Z - l.Z) * r)
+					world.max_z = math.max(world.max_z or 0, world.eye.Z)
+				end
+			end,
 			SetCamera = function(pos, lookat, time, easing)
 				world.camera_calls[#world.camera_calls + 1] = { pos = pos, lookat = lookat, time = time, easing = easing }
+				world.max_z = math.max(world.max_z or 0, pos.Z)
 				world.eye = pos
 			end,
 		},
@@ -156,7 +169,14 @@ local A4, W4 = load_module()
 local eye0, look0 = W4.eye, W4.lookat
 check(A4.Toggle() == true and A4.IsAnimating() and A4.Toggle() == false, "started; a second press during the animation does nothing")
 run(W4, 100)
-local out = W4.camera_calls[1]
+local function call_with(world, time)
+	for _, c in ipairs(world.camera_calls) do if c.time == time then return c end end
+end
+-- Raising the cap must not throw the camera out first (geObject.cpp(1702), owner report 2026-11-07:
+-- 7,467,679 high 300 ms in, measured): the eye is pinned where it is right after, the game's own way.
+local pin = W4.camera_calls[1]
+check(pin and pin.time == 0 and pin.pos == eye0 and pin.lookat == look0, "the camera pinned in place after the cap is raised")
+local out = call_with(W4, 1600)
 -- This camera (the harness's: 1,037,749 high) would reach 6.1 million at 6x: capped at 6,000,000.
 local factor = (6000000 - 24852) / (1037749 - 24852)
 check(out and out.time == 1600 and out.easing == "Sin in/out" and math.abs(dist(out.pos, look0) - factor * dist(eye0, look0)) < 2,
@@ -164,7 +184,10 @@ check(out and out.time == 1600 and out.easing == "Sin in/out" and math.abs(dist(
 check(out.pos.Z <= 6000000 and out.pos.Z >= 5999998, "the eye stops at the safe height")
 check(out.lookat == look0, "still looking at the same point")
 check(W4.frozen[1] == true, "the globe frozen for the animation")
-check(math.abs(W4.props.LookatDistZoomOut - 20000 * factor * 1.25) < 1e-6, "the overview's distance cap raised for the animation")
+-- Raised only as far as the animation goes (+1%, game units / 100), not by its whole ratio: the
+-- camera keeps its zoom fraction, so the instant step must land short of the capped target.
+check(math.abs(W4.props.LookatDistZoomOut - factor * dist(eye0, look0) * 1.01 / 100) < 1e-3,
+	"the overview's distance cap raised just enough for the animation")
 check(W4.hr.FarZ > 12000000, "the far plane raised so Mars is not cut off")
 -- reShadowmapMath.cpp(183) "p.z + edge.z*t - fMinHeight < 0.0015f" fired as the map started to hide
 -- (owner report 2026-11-07, "when I tried the second zoom out"; reproduced live, gone with this).
@@ -172,9 +195,10 @@ check(W4.hr.Shadowmap == 0, "sun shadows off from the start of the stage (the en
 check(A4.IsHidden() == false and W4.hr.NearZ == 1000, "the map still shown while it shrinks")
 run(W4, 1600)
 check(A4.IsHidden() == true and W4.hr.NearZ > 1000, "at the turn: the map hidden (the near plane past it)")
-local back = W4.camera_calls[2]
+local back = call_with(W4, 1400)
 check(back and back.pos == eye0 and back.time == 1400, "the camera comes back")
 check(run(W4, 3000) == "dead", "the animation ends")
+check(W4.max_z <= 6000000, "the eye never left the safe range during the whole animation (no jump when the cap changed)")
 local last = W4.camera_calls[#W4.camera_calls]
 check(W4.props.LookatDistZoomOut == 20000 and last.pos == eye0 and last.time == 0, "the cap given back (and the zoom re-applied)")
 check(W4.hr.FarZ == 12000000 and W4.frozen[#W4.frozen] == false and not A4.IsAnimating(), "far plane back, globe free")
