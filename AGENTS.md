@@ -49,3 +49,11 @@ The owner requires a regression test for every change (feature, fix, revert or b
 * Prove each new test red first: run it against the previous commit (for example in a temporary `git worktree`) and record that it fails there, then green on the change.
 * Run the whole suite before every commit and only commit when it passes: `Get-ChildItem tests/compatibility -Filter '*_test.lua' | ForEach-Object { lua $_.FullName; if ($LASTEXITCODE -ne 0) { throw $_.Name } }`.
 * A behavior verified only in a live game still needs a test that pins the cause found there (for example a recorded engine quirk), so the regression cannot return silently.
+
+## Blender
+
+The owner requires the Blender MCP for all Blender work (2026-11-13):
+
+* Whenever a task uses Blender (inspecting, editing, rendering or exporting models, scenes or `.blend` files), work through the Blender MCP tools (`mcp__blender__*`) on the running Blender instance.
+* Do not drive Blender any other way: no command-line `blender` runs and no standalone `bpy` scripts outside the MCP.
+* If the Blender MCP is not connected, ask the owner to start Blender with the MCP add-on instead of falling back to another route.
