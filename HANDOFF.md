@@ -1,121 +1,201 @@
 # HANDOFF.md — Super Big Map
 
-Update this file at the end of every agent session and whenever stopping early. Another agent should be
-able to continue from `AGENTS.md` + this file, without chat history.
+Restartable state for the next agent. Read `AGENTS.md` first (binding rules: testing order, parallel
+harness games, regression tests, Blender MCP), then this file. Update this file at the end of every
+session.
 
-## 1. Session metadata
-
-```text
-Last updated: 2026-11-27
-Agent/tool: Claude Code (Opus 5.5), one agent, no subagents (owner rule)
-Session span: 2026-11-06 .. 2026-11-27
-Repository path: D:\PROJS\SMR\super-big-map
-Branch: reoptimize (main is the PR base; nothing pushed this session)
-Latest commit: c14f37f (AGENTS.md: Blender MCP rule; docs only)
-Latest mod commit: 0b6d3df (metadata version 1257, deployed)
-Working tree: three files show as modified but differ only in line endings, no content change:
-  Code/sbm_diagnostics.lua, Code/sbm_underground_darkness.lua,
-  tests/compatibility/underground_darkness_payload_test.lua
-  (git diff --ignore-cr-at-eol is empty). Do not commit them as changes.
-```
-
-## 2. Mod identity
+## 1. Snapshot (2026-11-27)
 
 ```text
-Display name: Super Big Map      Mod id: SuperBigMap      metadata.lua version: 1257
-Deploy: python _ralph/tools/deploy.py sync   (copies the payload, deletes stale files, then audits)
-Destination: C:\Users\fazevedo\AppData\Roaming\Surviving Mars Relaunched\Mods\super-big-map
-Live testing: smr-harness (D:\PROJS\SMR\smr-harness), always --instance super-big-map
-  (or SMR_INSTANCE=super-big-map), MarsDebug.exe from C:\Games\Surviving Mars Relaunched.
-Release Mars.exe needs a UAC click: only with the owner present.
+Repository:        D:\PROJS\SMR\super-big-map   (git; remote origin = GitHub)
+Active branch:     reoptimize  — 54 commits ahead of origin/reoptimize, nothing pushed this session
+main:              a0bf4ed (2026-09-03), 461 commits behind reoptimize; main is the PR base
+Mod version:       metadata.lua 'version' 1257 (commit 0b6d3df), deployed to the Mods folder
+Published version: 1213 (origin/reoptimize 89d1633: Steam 3759751183, Paradox 146312 rev 23)
+Latest commit:     HANDOFF.md / AGENTS.md docs commits on top of 0b6d3df
+Working tree:      three files show "M" but differ only in line endings (no content change):
+                   Code/sbm_diagnostics.lua, Code/sbm_underground_darkness.lua,
+                   tests/compatibility/underground_darkness_payload_test.lua — not changes, do not commit
+Tests:             145 Lua tests in tests/compatibility, all green at 1257
 ```
 
-## 3. What was done this session (by version)
+## 2. What the mod is
 
-All committed, deployed, with a regression test proven red on the previous commit and the full suite
-green (145 Lua tests at 1257).
+Super Big Map (mod id `SuperBigMap`, author fredware) for Surviving Mars Relaunched (game build 405907,
+1.1). On the Colony Site screen the player toggles **EXPAND MAP** before START. An expanded game uses a
+**20 x 20 sector grid** (300 extra sectors) on an **8192-tile** map: the game generates one native
+vanilla map, which the mod **stretches proportionally** over the larger destination (terrain, prefabs,
+decorations, deposits, anomalies, markers, entrances), then tops up decorations/resources for the
+added area. EXPAND MAP off = a completely vanilla game (the mod's gameplay, UI, camera and generation
+changes stay off; such saves do not even require the mod). Underground maps are expanded too.
 
-Overview background (Options -> Mods -> Super Big Map -> Background: Classic / Rotating Mars / Static Mars,
-default Static; account option, also in the main menu):
-- Up to 1242: star/Milky Way sky with haze in the overview; a Mars globe behind the map (chain of scaled
-  objects, never saved, earlier stored globes removed on load); own globe shader = the game's
-  `PlanetObject.fx` mounted from `GlobeShaders/` with six zero-byte `GlobeShaderCache/` entries hiding the
-  precompiled programs (no reShaderCache assert); clouds; terraforming inputs; side-on pose.
-- 1244: the globe lights itself like the Options menu film (own sun, faint ambient, film water and
-  vegetation colours, halo on the cloud shell).
-- 1245/1247: terraforming over the whole globe at once (seas and plants fade in everywhere); owner
-  preferred this over the 1246 rising sea, which was reverted. Terraform values read continuously
-  (raw `GetTerraformParam`), colours at 80% saturation, sun strength 1.2.
-- 1247: Rotating Mars lit from the front left (85% of the disc lit).
-- 1248: life with height (lush near the sea, tundra higher, barren plateau), summit snow caps.
-- 1246/1248: sky fixed day and night: stars 4, Milky Way 2.0 (owner: "midterm" between 0.4 and 7).
-  Stars twinkle (the game's own star blinking; measured).
-- 1251: Rotating Mars turns smoothly (the minute fraction was integer-divided to 0 by the engine's Lua).
+Player-facing extras: extended zoom-out (Max Zoom Level option, per savegame), overview framing of the
+big map, sector grid/scan/highlight for 20x20, complete underground darkness until explored, an
+overview background (Classic / Rotating Mars / Static Mars) with a live terraforming Mars globe, a
+"planet view" (zoom out past the overview; Planet Zoom option), nine UI languages, controller support
+for the toggle.
 
-Planet view ("Admire Mars", `Code/sbm_admire_mars.lua`):
-- 1249: zooming out past the overview plays an animation (camera pulls back, the map shrinks onto Mars),
-  then hides the map (near plane past the map); zooming in brings it back. Two stages only. Hooks on
-  the game's `OverviewModeDialog` class (CheckAboveZoomLimit, CheckBelowZoomLimit, OnShortcut).
-- 1253: sun shadows off during the planet view (reShadowmapMath.cpp(183) assert).
-- 1255/1257: camera kept inside the engine's sane range (geObject.cpp(1702) assert): pull-back capped at
-  6,000,000 per axis; the zoom cap is raised only as far as needed and the camera pinned (raising it by
-  the whole ratio threw the camera out to 7.47M first).
-- 1256: Planet Zoom option (On/Off, default On, account option, main menu too) gates the planet view.
+## 3. Repository map
 
-Other fixes:
-- 1252: rock seating no longer fails a map when a planned seat is unconfirmed: it lowers the rock in
-  small steps (5..80 units, at most 1/5 of its height and 1 m) until the rendered check confirms it
-  (owner's 35N128E, seed DHOVmPSJ assert "1 surface rocks have unresolved support"). Owner rejected
-  removing rocks.
-- 1254: overview shadow range is its own setting (2,000,000) instead of the far plane's 12,000,000
-  (reShadowmapMath.cpp(183) assert during map generation, which runs under the overview camera).
-- 1250: temporary release Mars.exe check of 1242-1249 (owner present): all passed; reverted (0a5f418).
-- c14f37f: AGENTS.md rule: always use the Blender MCP for Blender work.
+```text
+metadata.lua, items.lua   Mod definition: 'code' load order (48 files), version, description,
+                          ignore_files (md, _ralph, tests are never packed). Keep both lists in sync.
+Code/                     All mod Lua (~68k lines). See section 4.
+GlobeShaders/             The game's PlanetObject.fx with guarded edits for the overview globe
+                          (generated by tests/tools/make_sbm_planet.py; never hand-edit).
+GlobeShaderCache/         Six zero-byte entries hiding the game's precompiled PlanetObject.fx programs.
+Shaders/, ShaderCache/    Reflection shader overrides + cache entries for underground darkness.
+Images/                   Preview images.
+tests/compatibility/      Regression suite (*_test.lua run with `lua` from the repo root; a few .py).
+tests/tools/              fpk_pack.py (read game packs), make_sbm_planet.py (globe shader generator).
+_ralph/tools/             deploy.py (sync/audit to the Mods folder), parity/ (seed-parity tooling,
+                          ~275 files), probes/, rules/ (rules-parity probes), publishing/ (upload
+                          workaround), strategy_sessions.py, start_overnight_ralph.py.
+_ralph/tasks/             Old task briefs for the autonomous "Ralph" loop (parity, entrances, reoptimize).
+_ralph/runs/, _ralph/tmp/ Historical run artifacts and scratch (large; local evidence, not docs).
+_ralph/reoptimize-ranking.md, optimizations-since-61d4ad6.md   Optimization history/ranking.
+Root *.md                 Investigation records: ALL_RULES_VERIFICATION (rules gates, darkness),
+                          COMPATIBILITY_1_1 (Lua-only 1.1 support), DECORATION_VALIDATION, ENTRANCE_SAFETY,
+                          OPTIMIZATION_DEBUG, SURFACE_LOADING_ACCEPTANCE (long running log),
+                          WONDER_FIDELITY, CONTROLLER_SUPPORT. Mostly dated Sept–Oct 2026.
+```
 
-Verified live: 35N128E (owner's seed) plus 61N136W, 24S74W, 45S120W, 17S11W, 15S67E generate with 0
-rejected and 0 unresolved rocks, 68-89 s in the harness; old saves made with 1213/1227/1235 load with
-0 mod errors.
+## 4. Architecture (Code/, in load order)
 
-## 4. Open items / next steps
+Foundation
+- `sbm_version` — hot-reload patch-guard constants (not the mod version).
+- `sbm_config` — all switches (~205 `config.*`), read once into the typed `SuperBigMap.Config`.
+  Debug channels are all false by default; feature flags documented inline.
+- `sbm_engine` — guarded engine access (Global, SafeCall, ChainOnMsg, map size, numeric helpers).
+- `sbm_localization` — nine languages (`Loc.Text`), keys must match across languages (tested).
+- `sbm_mod_compat`, `sbm_mod_compat_legacy` — shims for other mods / legacy callers.
+- `sbm_diagnostics` — opt-in one-line log records; also where TEMPORARY release-check autostarts go.
 
-1. Release Mars.exe check of 1251-1257 (owner present for UAC): smooth rotation, seating retry, planet
-   view with shadows off and the camera cap, Planet Zoom On/Off, the 2,000,000 shadow range. Use the
-   temporary release-only autostart in `Code/sbm_diagnostics.lua` (results through the engine's
-   `print`, no file I/O), commit as TEMPORARY, run once, revert immediately (see the 1250 commit 2922d12).
-2. Owner to confirm on their own machine that zooming out past the overview (and pressing Print Screen
-   during it) no longer asserts. Their overview camera starts higher than the harness's, so the
-   geObject.cpp(1702) case could not be reproduced here; 1257 was verified by per-frame camera tracking
-   (peak 5,999,999).
-3. Before publishing: switch off the TEMPORARY Complete Terraforming button
-   (`config.TerraformTestButton = true` in `Code/sbm_config.lua`; `Code/sbm_terraform_button.lua`).
-   Push only when the owner asks.
-4. Offered, not done: make summit snow caps subtler (thinner, patchier). Owner asked "the white on top is
-   ice?"; awaiting a decision.
-5. Timing: 1252 (seating retry) and 1254 change the generation path. Per AGENTS.md, a release-equivalent
-   timing round (runner `--debug-hooks release`, idle machine, 61N136W then 24S74W first) has not been
-   run since; harness times (68-89 s) are not acceptance timings.
-6. Main-menu Mods page with Planet Zoom was checked programmatically (options list); a click-through UI
-   walk (`mm_options.lua`) hung once and was not repeated.
+Rendering, camera, overview, options
+- `sbm_underground_darkness` — completely black unexplored underground (reflection shader overrides
+  mounted through FuncResolver/MountFolder before any map).
+- `sbm_legacy_pathfinder` — pre-1.1 pathfinder on expanded maps (1.1 connectivity cannot handle 8192).
+- `sbm_pregame_toggle` — EXPAND MAP toggle on the Colony Site screen; START arms the session.
+- `ZoomPlus` (private copy, global `SuperBigMapZoomPlus`), `sbm_zoomplus_integration`, `sbm_zoom_option`
+  (Max Zoom Level, per-savegame `storage = "session"`).
+- `sbm_overview_camera`, `sbm_overview_curtains` — overview framing; hides vanilla curtains.
+- `sbm_overview_render` — overview far plane/shadow range, sky (stars, Milky Way, haze), the Mars
+  globe (placement, pose, sun, terraform), the frame loop that drives the globe and the planet view.
+- `sbm_background_option` (Classic/Rotating/Static, account option), `sbm_planet_zoom_option`
+  (On/Off), `sbm_globe_shader` (mounts GlobeShaders, builds the globe meshes, uniforms),
+  `sbm_admire_mars` (planet view: zoom-out animation, hides the map via near plane, shadows off),
+  `sbm_terraform_button` (TEMPORARY test button), `sbm_save_metadata` (non-expanded saves don't list
+  the mod), `sbm_mods_menu` (Options -> Mods -> Super Big Map page, also in the main menu).
 
-## 5. Working rules learned this session (also in the memory folder)
+Map structure
+- `sbm_sector_grid` (pure grid math), `sbm_map_bounds` (full map playable, PassBorder 0),
+  `sbm_sector_exploration` (20x20 sectors/scan), `sbm_sector_highlight` (overview rollover).
 
-- Engine asserts may report once per process: verify fixes in a fresh game, with `print` markers in the
-  log; diagnose with a per-frame state sampler.
+Generation pipeline
+- `sbm_object_clone`, `sbm_provenance` (native-source stamps), `sbm_rock_grounding`,
+  `sbm_decoration_known_poses`, `sbm_decoration_geometry` (read-only mesh inspection),
+  `sbm_decoration_validation` (support/contact validator, diagnostic), `sbm_decoration_seating`
+  (narrow correction service; rigid moves, rollback, deeper retry),
+- `sbm_terrain_copy` (~10k lines: stretch resampling, transforms, corrections),
+- `sbm_decor_topup` (engine decor stage restores density), `sbm_pass_border` (vanilla border image),
+  `sbm_anomaly_quota`,
+- `sbm_map_generation` (~15k lines): hooks RandomMapGenerator.Generate/DoGenerate; allocates the 8192
+  destination, generates the native source (a temporary map in slot 15), stretches it, transfers
+  objects, top-ups, rock seating and validation before "T1", lazy underground expansion (slot 2),
+  entrance pairing. Runs under the overview camera during generation.
+- `sbm_deposits` (~12.7k lines: enrichment placement, scan gating, outer clusters/oases),
+  `sbm_rocket_rules`, `sbm_heat_safety`, `sbm_underground_survey`,
+  `sbm_elevator_debug`, `sbm_place_elevator_button` (test aids, off in published builds).
+
+Orchestration
+- `sbm_loading_ui` (loading box, welcome warnings), `sbm_lifecycle` (the single OnMsg site;
+  APPLY_ORDER / RESTORE_ORDER of every domain's ApplyModBehavior / RestoreVanillaBehavior),
+  `SuperBigMap` (entry point).
+
+## 5. How to work
+
+- **Every change**: regression test in tests/compatibility (proven red on the previous commit in a
+  temporary `git worktree`), whole suite green
+  (`Get-ChildItem tests/compatibility -Filter '*_test.lua' | ForEach-Object { lua $_.FullName; if ($LASTEXITCODE -ne 0) { throw $_.Name } }`),
+  bump `'version'` in metadata.lua, commit (no AI co-author / "generated with" lines), deploy
+  (`python _ralph/tools/deploy.py sync`), report the short hash. Push only when the owner asks.
+- **Live tests**: smr-harness (`D:\PROJS\SMR\smr-harness`, `python cli.py ...`), always
+  `--instance super-big-map`; MarsDebug.exe from `C:\Games\Surviving Mars Relaunched`; tests run muted.
+  Useful: `daemon start --mods SuperBigMap TCLoff7`, `run-file <lua>`, `eval`, `exec`, `screenshot`
+  (with UI; in-game `WriteScreenshot` has none). Stop the game before deploying (a mid-game deploy
+  hot-reloads the mod and fakes bugs). Game logs: `%APPDATA%\Surviving Mars Relaunched\logs`.
+  The harness hides asserts: grep logs for `ASSERT(`; they may report once per process.
+- **Release Mars.exe**: needs a UAC click (owner present). Use a TEMPORARY release-only autostart in
+  `sbm_diagnostics.lua` reporting through the engine's `print` (release refuses mod file I/O),
+  one launch, then revert immediately (pattern: 2922d12 / revert 0a5f418).
+- **Timing rounds** follow AGENTS.md (release-equivalent runner, idle machine, slowest sites first).
+- **Publishing**: `_ralph/tools/publishing/README.md`; ship with the test buttons off.
+
+## 6. Standing owner rulings (summary; details in the memory folder)
+
+- Expanded seeds behave exactly like vanilla; only mod-added top-ups may use a derived private seed.
+- No silent fallbacks: optimized paths fail loudly, never quietly rerun legacy code.
+- Rock seating finishes before T1; START-to-T1 under 75 s; vanilla rock compositions are kept
+  (fix only what the stretch widens); never delete rocks to pass a check (2026-11-07).
+- Fixes must be map-agnostic (a reported site is only an example; verify on other maps).
+- Unexplored underground 100% black, explored exact. Start sector: vanilla's Concrete rule.
+- Outer clusters are varied oases; short clusters settle instead of failing.
+- Published builds: test buttons off, status logging debug-only. No subagents.
+
+## 7. This session (2026-11-06 .. 2026-11-27): versions 1242 -> 1257
+
+- Overview background and globe: Classic/Rotating/Static; the globe uses the game's own PlanetObject.fx
+  (zero-byte cache entries, early mount; no reShaderCache assert); never saved; lit like the Options
+  menu film (1244); whole-planet terraforming fade, continuous values, softer colours (1245/1247);
+  front-lit Rotating Mars (1247); plants thinning with height, summit snow (1248); sky stars 4 /
+  Milky Way 2.0 day and night, stars twinkle (1246/1248); smooth rotation (1251, integer division).
+- Planet view (`sbm_admire_mars`): zoom out past the overview -> animation -> map hidden; zoom in brings
+  it back (1249); sun shadows off during it (1253); camera kept in the engine's sane range: pull-back
+  capped at 6,000,000 per axis, zoom cap raised only as far as needed and the camera pinned
+  (1255/1257, geObject.cpp(1702)); Planet Zoom option gates it (1256).
+- Generation: unconfirmed rock seats are lowered stepwise until the rendered check confirms them
+  (1252, owner's 35N128E seed DHOVmPSJ); overview shadow range 2,000,000 instead of the far plane's
+  12,000,000 (1254, reShadowmapMath.cpp(183) during generation).
+- Release Mars.exe check of 1242-1249 passed (1250, reverted). AGENTS.md: Blender MCP rule.
+- Verified: 35N128E + 61N136W, 24S74W, 45S120W, 17S11W, 15S67E generate with 0 rejected / 0
+  unresolved rocks (68-89 s harness); saves made by 1213/1227/1235 load with 0 mod errors.
+
+## 8. Open items / next steps
+
+1. **Release Mars.exe check of 1251-1257** (owner present): smooth rotation, seating retry, planet view
+   (shadows off, camera cap), Planet Zoom On/Off, overview shadow range. Temporary autostart, revert.
+2. **Owner confirmation** that zooming out past the overview (and Print Screen during it) no longer
+   asserts on their machine — their overview camera starts higher than the harness's; 1257 was
+   verified by per-frame camera tracking (peak 5,999,999).
+3. **Before publishing**: turn off `config.TerraformTestButton` (TEMPORARY); update the description's
+   `last_changes` (still describes 1212) for everything since 1213; push only when asked; follow the
+   publishing README.
+4. **Timing round** (AGENTS.md): 1252 and 1254 touch the generation path; no release-equivalent timing
+   since (61N136W, then 24S74W first). Harness times are not acceptance timings.
+5. Offered, awaiting the owner: subtler, patchier summit snow caps.
+6. Small cleanups: the comment on `config.OverviewAdmireButton` in sbm_config.lua still says "button
+   (top right)" (it is the zoom-out stage now); main-menu Mods page with Planet Zoom was verified
+   programmatically, not by a click-through UI walk.
+
+## 9. Gotchas learned
+
 - `Maps` lists each map twice (by index and by itself): iterate with `ipairs` when counting.
-- `git checkout`/`git revert` rewrite files as CRLF here (core.autocrlf=true); source-pattern tests
-  (decoration_leaf_pruning_test) then fail. Convert touched files back to LF before the suite.
-- Writing Lua strings with `\n` through heredocs gets unescaped by the tool: write such scripts with the
-  file-writing tool.
-- `WriteScreenshot` omits the UI; `smr screenshot <out>` captures it.
-- After the pipeline, the decoration validator's context is gone (`VerifyCorrection` returns nil): probe
-  seating inside the pass by wrapping `DecorationValidation.VerifyCorrection`.
+- The engine's Lua divides integers as integers: promote with `+ 0.0`; standard Lua tests cannot see
+  it, so pin the promotion in the source.
+- `git checkout` / `git revert` rewrite files as CRLF here (core.autocrlf=true); source-pattern tests
+  then fail. Convert touched files back to LF before running the suite.
+- Scripts containing `\n` inside Lua strings: write them with the file tool, not shell heredocs.
+- After the generation pipeline the decoration validator's context is gone; probe seating inside the
+  pass (wrap `DecorationValidation.VerifyCorrection`).
+- Engine asserts: reproduce in a fresh process with `print` markers; a per-frame render-state sampler
+  (map, camera, FarZ/NearZ, shadow range) located both shadow asserts.
+- The RTS camera keeps its zoom as a fraction of `LookatDistZoomOut`: changing that cap moves the eye
+  at once; pin it with `SetCamera(eye, lookat, 0)`.
 
-## 6. Resume prompt for the next agent
+## 10. Resume prompt
 
 ```text
-Read AGENTS.md and this HANDOFF.md first. Work on branch reoptimize from 0b6d3df/c14f37f; the three
-line-ending-only modified files are not changes. Every change: regression test proven red on the
-previous commit, full suite green, bump metadata 'version', commit (no AI attribution trailers),
-deploy with python _ralph/tools/deploy.py sync, report the short hash. Test live only under
---instance super-big-map. Start with the open items in section 4.
+Read AGENTS.md and HANDOFF.md. Work on branch reoptimize (mod version 1257, 0b6d3df); the three
+line-ending-only modified files are not changes. Follow section 5 for every change and start with
+section 8. Test live only under --instance super-big-map; never touch other instances' games.
 ```
