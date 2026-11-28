@@ -11,6 +11,8 @@ if type(SuperBigMap) ~= "table" then
 end
 
 local Engine = SuperBigMap.Engine
+local math,string,table=math,string,table
+local type,tonumber,tostring,ipairs,pairs,pcall,next=type,tonumber,tostring,ipairs,pairs,pcall,next
 local Global = Engine.Global
 local SafeCall = Engine.SafeCall
 local IsKindOfSafe = Engine.IsKindOf
@@ -60,24 +62,36 @@ local function LoadingStep(name, data, map)
 	end
 end
 
-local function OptimizationTraceBoundary(edge, phase, map, data)
-	local trace = SuperBigMap.OptimizationTrace
-	local emit = type(trace) == "table" and trace[edge] or nil
-	if type(emit) == "function" then emit(phase, map, data) end
-end
-
-local function TraceBefore(phase, map, data)
-	OptimizationTraceBoundary("Before", phase, map, data)
-end
-
-local function TraceAfter(phase, map, data)
-	OptimizationTraceBoundary("After", phase, map, data)
-end
-
-local function TraceError(phase, map, reason, data)
-	local trace = SuperBigMap.OptimizationTrace
-	if type(trace) == "table" and type(trace.Error) == "function" then
-		trace.Error(phase, map, reason, data)
+-- Owner ruling (2026-09-07): ported optimizations have no silent fallback. When an optimized path
+-- cannot run or fails its own check, record it where the rules probe reads it, print it
+-- unconditionally, and show the player a message once the loading screen is gone. The caller still
+-- raises the error, so the run ends with a [LUA ERROR] instead of a quietly repaired map.
+local function OptimizationFailure(unit, reason, map)
+	local State = SuperBigMap.State or {}
+	SuperBigMap.State = State
+	State.optimization_failures = State.optimization_failures or {}
+	State.optimization_failures[#State.optimization_failures + 1] = {
+		unit = tostring(unit), reason = tostring(reason), map = map and tostring(map.name) or nil,
+	}
+	local print_fn = Global("print")
+	if type(print_fn) == "function" then
+		print_fn("[Super Big Map][OptimizationFailure] " .. tostring(unit) .. ": " .. tostring(reason))
+	end
+	local create_thread = Global("CreateRealTimeThread")
+	local create_box = Global("CreateMessageBox")
+	if type(create_thread) == "function" and type(create_box) == "function" then
+		create_thread(function()
+			local sleep = Global("Sleep")
+			local get_loading_screen = Global("GetLoadingScreenDialog")
+			for _ = 1, 1200 do
+				local ok_ls, ls = type(get_loading_screen) == "function" and pcall(get_loading_screen)
+				if not (ok_ls and ls) then break end
+				if type(sleep) == "function" then sleep(500) else break end
+			end
+			pcall(create_box, nil, "Super Big Map: map generation failed",
+				tostring(unit) .. "\n\n" .. tostring(reason)
+					.. "\n\nThis map is not valid. Please start a new game.")
+		end)
 	end
 end
 
@@ -131,7 +145,7 @@ end
 
 local function UndergroundDecorationAuditEnabled(map)
 	local mapdata = map and map.mapdata
-	if type(mapdata) ~= "table" or mapdata.Environment ~= "Underground" then return false end
+	if type(mapdata) ~= "table" or Engine.MapDataEnvironment(mapdata) ~= "Underground" then return false end
 	local diagnostics = SuperBigMap.Diagnostics
 	return diagnostics and type(diagnostics.UndergroundDecorationEnabled) == "function"
 		and diagnostics.UndergroundDecorationEnabled() == true
@@ -431,7 +445,8 @@ local function ResampleMapGrid(map, name, from_box, to_box, interpolate)
 	LoadingEnd(source_token, {
 		source_cells = tostring(src_w0 or "?") .. "x" .. tostring(src_h0 or "?"),
 	}, ok_s and src ~= nil)
-	if not ok_s or not src then return false end
+	if not ok_s then return false, "MapGrid source extraction failed: " .. tostring(src) end
+	if not src then return false end
 	local frac = 1.0
 	if type(to_box.sizex) == "function" and type(from_box.sizex) == "function" then
 		local ok_t, tw = pcall(function() return to_box:sizex() end)
@@ -480,15 +495,41 @@ local function ResampleMapGrid(map, name, from_box, to_box, interpolate)
 	end
 	local src_c, stretched, out
 	local write_mode = "editor_set_grid"
-	local ok_all, res = pcall(function()
+	local ok_all, res, failure = pcall(function()
 		local convert_token = LoadingBegin("terrain map grid " .. tostring(name)
 			.. ": compute conversion", map)
 		local ok_convert, converted = pcall(GridToCompute, src)
 		LoadingEnd(convert_token, nil, ok_convert and converted ~= nil)
 		if not ok_convert or not converted then
-			error("MapGrid compute conversion failed: " .. tostring(converted))
+			return false, "MapGrid compute conversion failed: " .. tostring(converted)
 		end
 		src_c = converted
+		-- A zero source remains exactly zero under either native resampler and
+		-- every storage format. Clear the already-sized live grid directly; this
+		-- avoids allocating/resampling/copying millions of identical values.
+		-- Nonzero or unavailable range evidence retains the ordinary path.
+		local minmax = Global("GridMinMax")
+		local get_ref = Global("MapGridGetRef")
+		local source_format, source_bits = grid_format(src_c)
+		local integer_source = (tostring(source_format):lower() == "u"
+			or tostring(source_format):lower() == "s") and (source_bits == 8 or source_bits == 16)
+		if cfg_bool("OPTIMIZE_MAP_GRID_DIRECT_COPY", true) and ref
+			and integer_source
+			and type(ref.clear) == "function" and type(minmax) == "function"
+			and type(get_ref) == "function" and get_ref(map, name) == ref then
+			local lo, hi = minmax(src_c)
+			if lo == 0 and hi == 0 then
+				local token = LoadingBegin("terrain map grid " .. tostring(name) .. ": zero fill", map)
+				local cleared, why = pcall(ref.clear, ref, 0)
+				LoadingEnd(token, nil, cleared)
+				if not cleared then return false, "MapGrid zero fill failed: " .. tostring(why) end
+				local invalidate = Global("DbgInvalidateTerrainOverlay")
+				if type(invalidate) == "function" then pcall(invalidate, to_box) end
+				local msg = Global("Msg")
+				if type(msg) == "function" then pcall(msg, "OnMapGridChanged", map, name, to_box) end
+				return true
+			end
+		end
 
 		local resample_token = LoadingBegin("terrain map grid " .. tostring(name)
 			.. ": resample", map, {
@@ -499,7 +540,7 @@ local function ResampleMapGrid(map, name, from_box, to_box, interpolate)
 			interpolate == true)
 		LoadingEnd(resample_token, nil, ok_resample and resampled ~= nil)
 		if not ok_resample or not resampled then
-			error("MapGrid resample failed: " .. tostring(resampled))
+			return false, "MapGrid resample failed: " .. tostring(resampled)
 		end
 		stretched = resampled
 		out = stretched
@@ -511,7 +552,7 @@ local function ResampleMapGrid(map, name, from_box, to_box, interpolate)
 			local ok_repack, repacked = pcall(GridRepack, stretched, target_fmt, target_bits)
 			LoadingEnd(repack_token, nil, ok_repack and repacked ~= nil)
 			if not ok_repack or not repacked then
-				error("MapGrid repack failed: " .. tostring(repacked))
+				return false, "MapGrid repack failed: " .. tostring(repacked)
 			end
 			out = repacked
 		end
@@ -544,21 +585,21 @@ local function ResampleMapGrid(map, name, from_box, to_box, interpolate)
 			ok_set = pcall(editor_api.SetGrid, map, name, out, to_box)
 		end
 		LoadingEnd(write_token, { mode = write_mode }, ok_set)
-		return ok_set == true
+		if not ok_set then return false, "MapGrid destination write failed" end
+		return true
 	end)
-	TraceBefore("terrain map-grid temporary free", map)
 	if out and out ~= stretched then free_grid(out) end
 	if stretched and stretched ~= src_c then free_grid(stretched) end
 	if src_c and src_c ~= src then free_grid(src_c) end
 	free_grid(dst_ref)
 	free_grid(src)
-	TraceAfter("terrain map-grid temporary free", map)
-	if not ok_all then
+	if not ok_all then failure = tostring(res) end
+	if failure then
 		LoadingStep("terrain map grid " .. tostring(name) .. ": pipeline error", {
-			error = tostring(res), metadata_source = metadata_source,
+			error = failure, metadata_source = metadata_source,
 		}, map)
 	end
-	return ok_all and res == true
+	return ok_all and res == true, failure
 end
 
 -- True once BiomeGrid has been resized to the full expanded map. Same source-vs-ref size test as the ResampleMapGrid guard: for a full-map grid the
@@ -686,10 +727,113 @@ end
 -- ---------------------------------------------------------------------------------------------
 -- WHOLE-MAP HEIGHT NORMALIZATION
 --
--- Normalize the complete source relief into the available U16 range while reserving the required
--- five-metre floor. Adaptive scaling still maps the source maximum to the engine ceiling, so this
--- changes the vertical datum without clipping summits or discarding any source relief.
-local Z_FLOOR_WU = 5000
+-- Version 738's surface transform normalized the full SOURCE height span into the available U16
+-- range. Its one-metre floor leaves almost the entire range available for relief, avoiding the
+-- visibly flattened mountains produced by reserving a five-metre floor.
+local Z_FLOOR_WU = 1000
+
+-- Resource raster shaping can leave the final THREE samples above the terrain that immediately
+-- precedes them. These samples are rendered; repairing the earlier stretch grid cannot catch a
+-- defect introduced by this later writer. Do not taper the map border: remove only a coherent positive
+-- terminal step, by continuing its adjacent interior slope across those three samples.
+-- Detection is read-only and orientation-independent; normal slopes, downward skirts, isolated
+-- peaks, and every sample farther than three cells from the boundary remain untouched.
+local function RepairRaisedTerminalHeightStrips(grid)
+	local math, type, ipairs, pairs, table = math, type, ipairs, pairs, table
+	local w, h = grid:size()
+	if w < 16 or h < 16 then return false, { reason = "height grid too small", modified = 0 } end
+	local mn, mx = Global("GridMinMax")(grid)
+	local threshold = math.max(128, math.floor((mx - mn) * 0.002 + 0.5))
+	local plans = {}
+	local sides = {
+		{ name = "left", n = h, x = 0, y = 0, dx = 1, dy = 0, ax = 0, ay = 1 },
+		{ name = "right", n = h, x = w - 1, y = 0, dx = -1, dy = 0, ax = 0, ay = 1 },
+		{ name = "top", n = w, x = 0, y = 0, dx = 0, dy = 1, ax = 1, ay = 0 },
+		{ name = "bottom", n = w, x = 0, y = h - 1, dx = 0, dy = -1, ax = 1, ay = 0 },
+	}
+	for _, side in ipairs(sides) do
+		local rows = {}
+		for along = 0, side.n - 1 do
+			local x, y = side.x + along * side.ax, side.y + along * side.ay
+			local function at(depth) return grid:get(x + depth * side.dx, y + depth * side.dy) end
+			local anchor = at(3)
+			local slope = anchor - at(4) -- outward slope of the untouched interior
+			local outer_slope = at(1) - at(2)
+			local flank = math.max(1, math.abs(slope), math.abs(outer_slope), math.abs(at(4) - at(5)))
+			local excess = at(2) - anchor - slope
+			-- A true terminal strip has an abrupt entry followed by a smooth outer flank.
+			local smooth_outer = math.abs(at(0) - at(1) - outer_slope) <= math.max(4, flank / 4)
+			rows[along] = { x = x, y = y, anchor = anchor, slope = slope,
+				weak = smooth_outer and excess > 8,
+				strong = smooth_outer and excess >= threshold and excess >= flank * 4 }
+		end
+		local first, last, strong, misses
+		local function finish()
+			if first and strong >= 16 and last - first + 1 >= 32 then
+				plans[#plans + 1] = { side = side, rows = rows, first = first, last = last }
+			end
+			first, last, strong, misses = nil, nil, 0, 0
+		end
+		finish()
+		for along = 0, side.n - 1 do
+			local row = rows[along]
+			if row.weak then
+				first, last, misses = first or along, along, 0
+				if row.strong then strong = strong + 1 end
+			elseif first then
+				misses = misses + 1
+				if misses >= 4 then finish() end
+			end
+		end
+		finish()
+	end
+	local modified, max_drop, spans, dirty_regions = 0, 0, {}, {}
+	for _, plan in ipairs(plans) do
+		local side = plan.side
+		spans[#spans + 1] = side.name .. ":" .. plan.first .. "-" .. plan.last
+		local plan_modified = 0
+		for along = plan.first, plan.last do
+			local row = plan.rows[along]
+			-- Fade the small tail residual to zero; no hard end-cap at the detection threshold.
+			local t = math.min(1,
+				plan.first == 0 and 1 or (along - plan.first) / 8.0,
+				plan.last == side.n - 1 and 1 or (plan.last - along) / 8.0)
+			local alpha = t * t * (3 - 2 * t)
+			for depth = 0, 2 do
+				local x, y = row.x + depth * side.dx, row.y + depth * side.dy
+				local old = grid:get(x, y)
+				local target = math.max(0, row.anchor + row.slope * (3 - depth))
+				local drop = math.floor(math.max(0, old - target) * alpha + 0.5)
+				if drop > 0 then
+					grid:set(x, y, old - drop)
+					modified = modified + 1
+					plan_modified = plan_modified + 1
+					max_drop = math.max(max_drop, drop)
+				end
+			end
+		end
+		if plan_modified > 0 then
+			local x0, y0, x1, y1
+			if side.name == "left" then
+				x0, y0, x1, y1 = 0, plan.first, 3, plan.last + 1
+			elseif side.name == "right" then
+				x0, y0, x1, y1 = w - 3, plan.first, w, plan.last + 1
+			elseif side.name == "top" then
+				x0, y0, x1, y1 = plan.first, 0, plan.last + 1, 3
+			else
+				x0, y0, x1, y1 = plan.first, h - 3, plan.last + 1, h
+			end
+			dirty_regions[#dirty_regions + 1] = {
+				source = "terminal", side = side.name,
+				x0 = x0, y0 = y0, x1 = x1, y1 = y1,
+			}
+		end
+	end
+	return modified > 0, { reason = modified > 0 and "raised three-cell terminal strips lowered"
+		or "no coherent raised terminal strip", modified = modified, max_drop = max_drop,
+		width = 3, spans = table.concat(spans, ","), threshold = threshold,
+		dirty_regions = dirty_regions }
+end
 
 -- A few vanilla height fields contain long one-cell discontinuities in their perimeter terrain.
 -- Resampling makes those bad source edges much easier to see as striped vertical walls. Detect
@@ -698,17 +842,274 @@ local Z_FLOOR_WU = 5000
 -- performs version 839's complete translation and quintic interpolation. The central 16 x 16
 -- sectors are never scanned, ordinary broken Rough Terrain cliffs fail the long/dense-track gate,
 -- and version 738's affine transform still runs exactly once.
-local function RepairInternalHeightStep(grid, wide_ring_only)
-	local precise_ticks = Global("GetPreciseTicks")
-	local function now_ms()
-		if type(precise_ticks) ~= "function" then return 0 end
-		local ok, value = pcall(precise_ticks)
-		return ok and type(value) == "number" and value or 0
+-- Read-only native prefilter. U16 differences/doubled flanks are exact in f32.
+-- Export a superset (both edge directions) of the original scalar offers, sorted
+-- back into perpendicular order. The scalar predicates/ties and ALL writes stay
+-- in RepairInternalHeightStep; refinement never reuses these discovery indexes.
+local function BuildHeightStepDiscoveryIndex(api, grid, axis, perp0, perp1, along_n,
+		sample_step, max_width, threshold, with_offers, edge_sign)
+	local math, type, ipairs, pairs, table = math, type, ipairs, pairs, table
+	local required = { "IsComputeGrid", "GridRepack", "GridMulDivAdd", "GridAdd",
+		"GridAbs", "GridMask", "GridCount", "GridForeach", "NewComputeGrid", "box", "point" }
+	for _, key in ipairs(required) do
+		if type(api[key]) ~= "function" then return nil, "native crease API unavailable: " .. key end
 	end
-	local wrapper_started_ms = now_ms()
-	local phase_ms = {
-		collect = 0, qualify = 0, point_expand = 0, apply = 0, total = 0,
-	}
+	local format, bits = api.IsComputeGrid(grid)
+	if tostring(format):lower() ~= "u" or bits ~= 16 then
+		return nil, "native crease discovery requires U16 input"
+	end
+	local w, h = grid:size()
+	local perp_n = axis == "x" and w or h
+	if (axis ~= "x" and axis ~= "y") or along_n ~= (axis == "x" and h or w)
+		or perp0 < 1 or perp1 > perp_n - 3 or sample_step < 1
+		or (max_width ~= 1 and max_width ~= 3) or threshold < 2 then
+		return nil, "invalid native crease discovery bounds"
+	end
+	if edge_sign ~= nil and (not with_offers or (edge_sign ~= 1 and edge_sign ~= -1)) then
+		return nil, "invalid native crease edge direction"
+	end
+	local stats = { cells = 0, enumerated = 0, candidates = 0, sampled_rows = 0, copies = 0 }
+	if perp1 < perp0 then return {}, stats end
+	local owned, owned_set = {}, {}
+	local function own(value)
+		if not value or value == grid then return nil end
+		if not owned_set[value] then owned_set[value] = true; owned[#owned + 1] = value end
+		return value
+	end
+	local function work()
+		local rows, row_seen, offers = {}, {}, {}
+		local sampled_rows = math.floor((along_n - 1) / sample_step) + 1
+		local span = math.min(perp_n - 1, perp1 + max_width + 1) - (perp0 - 1) + 1
+		local sw, sh = axis == "x" and span or sampled_rows, axis == "x" and sampled_rows or span
+		local sampled = own(grid:new_instance(sw, sh))
+		if not sampled then return nil, "native crease sampled allocation failed" end
+		-- Source uses exactly the old every-eighth row/column, never interpolated rows.
+		-- Destination uses one contiguous slab copy per edge.
+		if sample_step == 1 then
+			local bounds = axis == "x" and api.box(perp0 - 1, 0, perp0 - 1 + span, along_n)
+				or api.box(0, perp0 - 1, along_n, perp0 - 1 + span)
+			sampled:copyrect(grid, bounds, api.point(0, 0)); stats.copies = 1
+		else
+			for i = 0, sampled_rows - 1 do
+				local along = i * sample_step
+				local bounds = axis == "x"
+					and api.box(perp0 - 1, along, perp0 - 1 + span, along + 1)
+					or api.box(along, perp0 - 1, along + 1, perp0 - 1 + span)
+				local destination = axis == "x" and api.point(0, i) or api.point(i, 0)
+				sampled:copyrect(grid, bounds, destination); stats.copies = stats.copies + 1
+			end
+		end
+		stats.sampled_rows = sampled_rows
+		for width = 1, max_width do
+			local positions = math.min(perp1, perp_n - width - 2) - perp0 + 1
+			if positions > 0 then
+				local local_w = axis == "x" and positions or sampled_rows
+				local local_h = axis == "x" and sampled_rows or positions
+				local function operand(offset)
+					local raw = own(grid:new_instance(local_w, local_h))
+					if not raw then return nil end
+					local bounds = axis == "x" and api.box(offset, 0, offset + positions, sampled_rows)
+						or api.box(0, offset, sampled_rows, offset + positions)
+					raw:copyrect(sampled, bounds, api.point(0, 0))
+					return own(api.GridRepack(raw, "f", 32, true))
+				end
+				local v0, a, b, v3 = operand(0), operand(1), operand(width + 1), operand(width + 2)
+				if not v0 or not a or not b or not v3 then return nil, "native crease operand allocation failed" end
+				local flank0, flank1, magnitude = own(a:clone()), own(v3:clone()), own(b:clone())
+				if not flank0 or not flank1 or not magnitude then return nil, "native crease clone failed" end
+				api.GridMulDivAdd(v0, -1, 1, 0); api.GridAdd(flank0, v0); api.GridAbs(flank0)
+				api.GridMulDivAdd(b, -1, 1, 0); api.GridAdd(flank1, b); api.GridAbs(flank1)
+				api.GridMulDivAdd(a, -1, 1, 0); api.GridAdd(magnitude, a)
+				local signed = with_offers and own(magnitude:clone())
+				api.GridAbs(magnitude)
+				local accepted, mask = own(api.NewComputeGrid(local_w, local_h, "f", 32)),
+					own(api.NewComputeGrid(local_w, local_h, "f", 32))
+				local doubled = own(magnitude:clone())
+				if not accepted or not mask or not doubled then return nil, "native crease mask allocation failed" end
+				-- Integer gaps make both inclusive/exclusive native lower bounds equivalent.
+				api.GridMulDivAdd(doubled, 2, 1, 0)
+				api.GridMask(doubled, accepted, 2 * threshold - 1, 2147483647)
+				for _, flank in ipairs({ flank0, flank1 }) do
+					local margin = own(magnitude:clone())
+					if not margin then return nil, "native crease margin allocation failed" end
+					api.GridMulDivAdd(flank, -2, 1, 0); api.GridAdd(margin, flank)
+					-- Smallest possible margin is -131070. Keep mask thresholds unsigned-safe.
+					api.GridMulDivAdd(margin, 2, 1, 262140)
+					api.GridMask(margin, mask, 262139, 2147483647)
+					api.GridMulDivAdd(accepted, mask, 1, 0)
+				end
+				local enumeration = magnitude
+				if signed then
+					-- U16 differences plus this bias are exact in f32, positive and
+					-- nonzero. Export the already-tested sign/width/jump as well as
+					-- the position, avoiding a second set of native height reads.
+					api.GridMulDivAdd(signed, 1, 1, 65537)
+					if edge_sign then
+						-- Destination acceptance already requires the low side to
+						-- face this edge. Reject the opposite sign in the native
+						-- mask, before allocating Lua offers that cannot be used.
+						-- Accepted jumps are >= threshold, so 65537 is never a
+						-- boundary value (both native mask conventions agree).
+						api.GridMask(signed, mask, edge_sign == 1 and 65537 or 1,
+							edge_sign == 1 and 2147483647 or 65537)
+						api.GridMulDivAdd(accepted, mask, 1, 0)
+					end
+					api.GridMulDivAdd(signed, accepted, 1, 0)
+					enumeration = signed
+				end
+				api.GridMulDivAdd(magnitude, accepted, 1, 0)
+				local expected = api.GridCount(magnitude, 1, 2147483647)
+				local count, callback_error, emitted = 0, nil, {}
+				api.GridForeach(enumeration, function(value, x, y)
+					if callback_error then return end
+					local signed_jump = signed and value - 65537 or value
+					local jump = math.abs(signed_jump)
+					if type(x) ~= "number" or type(y) ~= "number" or type(jump) ~= "number"
+						or x ~= math.floor(x) or y ~= math.floor(y) or jump ~= math.floor(jump)
+						or x < 0 or y < 0 or x >= local_w or y >= local_h
+						or jump < threshold or jump > 65535 then
+						callback_error = "native crease enumeration coordinate/value invalid"; return
+					end
+					local key = y * local_w + x
+					if emitted[key] then callback_error = "duplicate native crease enumeration"; return end
+					emitted[key] = true; count = count + 1
+					local along = (axis == "x" and y or x) * sample_step
+					local perp = perp0 + (axis == "x" and x or y)
+					if signed then
+						local offer_row = offers[along] or {}; offers[along] = offer_row
+						local position = offer_row[perp] or {}; offer_row[perp] = position
+						position[width] = signed_jump
+					end
+					local seen = row_seen[along]
+					if not seen then seen = {}; row_seen[along] = seen; rows[along] = {} end
+					if not seen[perp] then
+						seen[perp] = true; rows[along][#rows[along] + 1] = perp
+						stats.candidates = stats.candidates + 1
+					end
+				end, 1, 2147483647)
+				if callback_error then return nil, callback_error end
+				if type(expected) ~= "number" or count ~= expected then
+					return nil, "native crease enumeration count mismatch"
+				end
+				stats.enumerated = stats.enumerated + count
+				stats.cells = stats.cells + local_w * local_h
+			end
+		end
+		for _, row in pairs(rows) do table.sort(row) end
+		return rows, stats, offers
+	end
+	local ok, rows, detail, offers = pcall(work)
+	local cleanup_error
+	for i = #owned, 1, -1 do
+		local freed, err = pcall(owned[i].free, owned[i])
+		if not freed then cleanup_error = tostring(err) end
+	end
+	if not ok then return nil, tostring(rows) end
+	if cleanup_error then return nil, "native crease cleanup failed: " .. cleanup_error end
+	return rows, detail, offers
+end
+
+-- Batched translation of independent rows within ONE already-selected track.
+-- No feather/refinement/track reordering. Caller feathers these rows immediately.
+local function TranslateHeightTrack(api, grid, axis, before_edge, rows, maximum)
+	if #rows==0 then return 0 end
+	for _,name in ipairs({'NewComputeGrid','GridRepack',
+		'GridFill','GridMulDivAdd','GridAdd','GridMask','GridClamp','box','point','IsComputeGrid'}) do
+		if type(api[name])~='function' then return nil,'missing track translation API: '..name end
+	end
+	local format,bits=api.IsComputeGrid(grid)
+	if tostring(format):lower()~='u' or bits~=16 then return nil,'track translation requires U16' end
+	if (axis~='x' and axis~='y') or maximum<0 or maximum>65535 or maximum~=math.floor(maximum) then
+		return nil,'invalid track translation axis or clamp'
+	end
+	local w,h=grid:size();local pn,an=axis=='x' and w or h,axis=='x' and h or w
+	local p0,p1,a0,a1,modified=pn,0,an,0,0
+	local last=-1
+	for _,row in ipairs(rows) do
+		if row.along<=last or row.along<0 or row.along>=an or row.lo<0 or row.hi>=pn
+			or row.lo>row.hi or row.offset<=0 or row.offset>65535
+			or row.along~=math.floor(row.along) or row.lo~=math.floor(row.lo)
+			or row.hi~=math.floor(row.hi) or row.offset~=math.floor(row.offset)
+			or (before_edge and row.lo~=0) or (not before_edge and row.hi~=pn-1) then
+			return nil,'invalid or dependent track translation rows'
+		end
+		last=row.along;p0=math.min(p0,row.lo);p1=math.max(p1,row.hi)
+		a0=math.min(a0,row.along);a1=math.max(a1,row.along)
+		modified=modified+row.hi-row.lo+1
+	end
+	-- A qualified physical-edge track has many rows and a nontrivial edge strip.
+	-- Singleton slabs use two-cell extents; padded cells retain their original heights.
+	if p1==p0 then if p1<pn-1 then p1=p1+1 else p0=p0-1 end end
+	if a1==a0 then if a1<an-1 then a1=a1+1 else a0=a0-1 end end
+	local owned={}
+	local function own(value)
+		if value then owned[#owned+1]=value end
+		return value
+	end
+	local function work()
+		local pw,ah=p1-p0+1,a1-a0+1
+		local lw,lh=axis=='x' and pw or ah,axis=='x' and ah or pw
+		local x0,y0=axis=='x' and p0 or a0,axis=='x' and a0 or p0
+		local raw=own(grid:new_instance(lw,lh))
+		local boundary=own(api.NewComputeGrid(axis=='x' and 1 or ah,axis=='x' and ah or 1,'f',32))
+		local offsets=own(api.NewComputeGrid(axis=='x' and 1 or ah,axis=='x' and ah or 1,'f',32))
+		local ramp=own(api.NewComputeGrid(axis=='x' and pw or 1,axis=='x' and 1 or pw,'f',32))
+		if not raw or not boundary or not offsets or not ramp then return nil,'track allocation failed' end
+		raw:copyrect(grid,api.box(x0,y0,x0+lw,y0+lh),api.point(0,0))
+		api.GridFill(boundary,131072);api.GridFill(offsets,0);api.GridFill(ramp,0)
+		for p=0,pw-1 do ramp:set(axis=='x' and p or 0,axis=='x' and 0 or p,2*p) end
+		for _,row in ipairs(rows) do
+			local a=row.along-a0;local x,y=axis=='x' and 0 or a,axis=='x' and a or 0
+			local bound=before_edge and (2*(row.hi-p0)+1) or (2*(row.lo-p0)-1)
+			boundary:set(x,y,131072+bound);offsets:set(x,y,row.offset)
+		end
+		-- Replicate integer rows/columns by non-overlapping native copies, never
+		-- resample the along-axis. Even nominally identity resampling can alter
+		-- a large row's offset through native coordinate quantization.
+		local function replicate(seed)
+			local sw,sh=seed:size()
+			local target=own(api.NewComputeGrid(lw,lh,'f',32))
+			if not target then return nil end
+			target:copyrect(seed,api.box(0,0,sw,sh),api.point(0,0))
+			while sw<lw do
+				local count=math.min(sw,lw-sw)
+				target:copyrect(target,api.box(0,0,count,sh),api.point(sw,0));sw=sw+count
+			end
+			while sh<lh do
+				local count=math.min(sh,lh-sh)
+				target:copyrect(target,api.box(0,0,sw,count),api.point(0,sh));sh=sh+count
+			end
+			return target
+		end
+		local source=own(api.GridRepack(raw,'f',32,true))
+		local margin=replicate(boundary)
+		local delta=replicate(offsets)
+		local coordinate=replicate(ramp)
+		local mask=own(api.NewComputeGrid(lw,lh,'f',32))
+		if not source or not margin or not delta or not coordinate or not mask then return nil,'track conversion failed' end
+		if before_edge then
+			api.GridMulDivAdd(coordinate,-1,1,0);api.GridAdd(margin,coordinate)
+		else
+			api.GridMulDivAdd(margin,-1,1,262144);api.GridAdd(margin,coordinate)
+		end
+		api.GridMask(margin,mask,131072,2147483647)
+		api.GridMulDivAdd(delta,mask,1,0);api.GridAdd(source,delta)
+		api.GridClamp(source,0,maximum)
+		local result=own(api.GridRepack(source,format,bits,true))
+		if not result then return nil,'track result conversion failed' end
+		local rw,rh=result:size()
+		if rw~=lw or rh~=lh then return nil,'track result dimensions changed' end
+		grid:copyrect(result,api.box(0,0,lw,lh),api.point(x0,y0))
+		return modified
+	end
+	local ok,value,err=pcall(work)
+	for i=#owned,1,-1 do local freed,why=pcall(owned[i].free,owned[i]);if not freed then ok=false;value=why end end
+	if not ok then return nil,tostring(value) end
+	return value,err
+end
+
+local function RepairInternalHeightStep(grid, wide_ring_only)
+	local math, type, ipairs, pairs, table = math, type, ipairs, pairs, table
 	local GridMinMax = Global("GridMinMax")
 	if type(GridMinMax) ~= "function" or not grid or type(grid.size) ~= "function"
 		or type(grid.get) ~= "function" or type(grid.set) ~= "function" then
@@ -753,36 +1154,125 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 	local tracks = {}
 	local track_counts = { left = 0, right = 0, top = 0, bottom = 0 }
 	local selected_tracks = {}
-	local scan_grid_reads, legacy_scan_grid_reads = 0, 0
-	local refine_calls, refine_grid_reads, legacy_refine_grid_reads = 0, 0, 0
-	local rolling_refine = cfg_bool("OPTIMIZE_HEIGHT_STEP_REFINE_ROLLING_WINDOW", true)
-	local native_discovery = {
-		requested = wide_ring_only
-			and cfg_bool("OPTIMIZE_HEIGHT_STEP_NATIVE_SOURCE_DISCOVERY_INDEX", true)
-			or not wide_ring_only
-				and cfg_bool("OPTIMIZE_HEIGHT_STEP_NATIVE_DISCOVERY_INDEX", true),
-		mode = wide_ring_only and "source_sampled_wide_ring" or "destination_near_edge",
-		used = false, fallback = false, error = "", indexes = nil,
-		bands = 0, indexed_cells = 0, enumerated = 0, survivors = 0,
-		exact_positions = 0, sampled_rows = 0, compaction_copies = 0, ms = 0,
-	}
-	local native_translation = {
-		requested = not wide_ring_only
-			and cfg_bool("OPTIMIZE_HEIGHT_STEP_NATIVE_DESTINATION_TRANSLATION", true),
-		used = false, fallback = false, error = "", groups = 0, cells = 0, ms = 0,
-	}
-	local native_feather = {
-		requested = not wide_ring_only
-			and cfg_bool("OPTIMIZE_HEIGHT_STEP_NATIVE_DESTINATION_FEATHER", true),
-		used = false, fallback = false, error = "", groups = 0, cells = 0,
-		records = 0, ms = 0,
-	}
-	local native_refinement = {
-		requested = not wide_ring_only
-			and cfg_bool("OPTIMIZE_HEIGHT_STEP_NATIVE_REFINEMENT_INDEX", true),
-		used = false, indexed_calls = 0, overlap_fallback_calls = 0,
-		indexed_candidates = 0, registered_intervals = 0,
-	}
+	local discovery_api = {}
+	for _, key in ipairs({ "IsComputeGrid", "GridRepack", "GridMulDivAdd", "GridAdd",
+		"GridAbs", "GridMask", "GridCount", "GridForeach", "NewComputeGrid", "box", "point",
+		"GridFill", "GridClamp" }) do
+		discovery_api[key] = Global(key)
+	end
+	local discovery_error, translation_error
+	local discovery_stats = { cells = 0, enumerated = 0, candidates = 0, sampled_rows = 0, copies = 0 }
+	local ticks = Global("GetPreciseTicks") or function() return 0 end
+
+	-- Reuse immutable native-discovery exclusions only inside their complete domain
+	-- and only until an earlier selected track touches the exact read neighbourhood.
+	local function NewHeightStepRefinementGuide()
+		local domains, writes_x, writes_y, empty = {}, {}, {}, {}
+		local stats = { indexed = 0, live = 0, writes = 0 }
+		local function register_domain(axis, edge, lo, hi, step, rows, offers)
+			if step == 1 then domains[axis .. ":" .. edge] = { lo = lo, hi = hi, rows = rows, offers = offers } end
+		end
+		local function register_write(axis, along, lo, hi)
+			local index = axis == "x" and writes_x or writes_y
+			local row = index[along]
+			if not row then row = {}; index[along] = row end
+			row[#row + 1] = { lo, hi }
+			stats.writes = stats.writes + 1
+		end
+		local function intersects(intervals, lo, hi)
+			for _, interval in ipairs(intervals or empty) do
+				if interval[1] <= hi and interval[2] >= lo then return true end
+			end
+			return false
+		end
+		local function candidates(track, along, lo, hi, last_read)
+			local domain = domains[track.axis .. ":" .. track.edge]
+			if not domain or lo < domain.lo or hi > domain.hi then
+				stats.live = stats.live + 1; return false
+			end
+			local own = track.axis == "x" and writes_x or writes_y
+			local cross = track.axis == "x" and writes_y or writes_x
+			if intersects(own[along], lo - 1, last_read) then
+				stats.live = stats.live + 1; return false
+			end
+			for perp = lo - 1, last_read do
+				if intersects(cross[perp], along, along) then
+					stats.live = stats.live + 1; return false
+				end
+			end
+			stats.indexed = stats.indexed + 1
+			return domain.rows[along] or empty, domain.offers and (domain.offers[along] or empty)
+		end
+		return { RegisterDomain = register_domain, RegisterWrite = register_write,
+			Candidates = candidates, stats = stats }
+	end
+	-- HEIGHT_REFINEMENT_GUIDE_END
+	-- Read-only scalar confirmation of a certified native discovery superset.
+	-- Ordered perpendicular positions and width order preserve strict tie handling.
+	local function RefineIndexedHeightStep(at, track, along, predicted, lo, hi, max_width, threshold, indexed, offers)
+		if offers then
+			-- The guide has proved that no prior translation/join touched ANY
+			-- input of these exact native predicates. Reuse their signed widths
+			-- and strict tie order instead of fetching the same heights again.
+			local best_perp,best_width,best_distance,best_jump
+			local before_edge=track.edge=="left" or track.edge=="top"
+			for _,perp in ipairs(indexed) do
+				if perp>hi then break end
+				if perp>=lo then
+					local position=offers[perp] or {}
+					for width=1,max_width do
+						local signed=position[width]
+						if signed and (signed>0)==track.low_before and (signed>0)==before_edge then
+							local jump,distance=math.abs(signed),math.abs(perp-predicted)
+							if not best_distance or distance<best_distance or (distance==best_distance and jump>best_jump) then
+								best_perp,best_width,best_distance,best_jump=perp,width,distance,jump
+							end
+						end
+					end
+				end
+			end
+			return best_perp,best_width
+		end
+		local cache = {}
+		local function sample(perp)
+			local value = cache[perp]
+			if value == nil then
+				value = at(track.axis, perp, along)
+				if value == nil then cache[perp] = false else cache[perp] = value end
+			end
+			return value ~= false and value or nil
+		end
+		local before_edge = track.edge == "left" or track.edge == "top"
+		local best_perp, best_width, best_distance, best_jump
+		for _, perp in ipairs(indexed) do
+			if perp > hi then break end
+			if perp >= lo then
+				for width = 1, max_width do
+					local v0, a = sample(perp - 1), sample(perp)
+					local b, v3 = sample(perp + width), sample(perp + width + 1)
+					if type(v0) == "number" and type(a) == "number" and type(b) == "number"
+						and type(v3) == "number" then
+						local low_before = a < b
+						local points_to_edge = (before_edge and low_before)
+							or (not before_edge and not low_before)
+						local jump = math.abs(b - a)
+						local flank = math.max(math.abs(a - v0), math.abs(v3 - b), 1)
+						local distance = math.abs(perp - predicted)
+						if low_before == track.low_before and points_to_edge
+							and jump >= threshold and jump >= flank * 2
+							and (not best_distance or distance < best_distance
+								or (distance == best_distance and jump > best_jump)) then
+							best_perp, best_width = perp, width
+							best_distance, best_jump = distance, jump
+						end
+					end
+				end
+			end
+		end
+		return best_perp, best_width
+	end
+	-- INDEXED_HEIGHT_REFINE_END
+	local refinement_guide = not wide_ring_only and NewHeightStepRefinementGuide() or nil
 
 	local function at(axis, perp, along)
 		if axis == "x" then return grid:get(perp, along) end
@@ -793,11 +1283,13 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 		if axis == "x" then grid:set(perp, along, value) else grid:set(along, perp, value) end
 	end
 
+	local join_basis_cache = {}
 	local function feather_join(axis, along, lo, hi)
-		-- Blend two locally extrapolated terrain slopes with a quintic weight. The weight has zero
-		-- first and second derivatives at both ends, so the repaired strip meets the untouched high
-		-- terrain and translated low terrain without a lighting/curvature seam. Only the narrow
-		-- cross-skirt join is resynthesized; relative relief on either side remains intact.
+		-- A quintic Hermite join preserves compatible endpoint slopes and has zero endpoint
+		-- curvature. Blending unbounded extrapolated lines instead can turn opposing/steep
+		-- endpoint slopes into an artificial peak inside this narrow band (15S67E edge spikes).
+		-- Limit only those incompatible tangents: the equivalent Bezier controls must stay ordered,
+		-- which guarantees a monotone join inside the endpoint height range. No wider rim is shaped.
 		if hi - lo < 4 then return 0 end
 		local v0, v0_prev = at(axis, lo, along), at(axis, lo - 1, along)
 		local v1, v1_next = at(axis, hi, along), at(axis, hi + 1, along)
@@ -805,15 +1297,95 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 			or type(v1) ~= "number" or type(v1_next) ~= "number" then return 0 end
 		local slope0, slope1 = v0 - v0_prev, v1_next - v1
 		local span, changed = hi - lo, 0
+		local delta = v1 - v0
+		local sign = delta < 0 and -1 or 1
+		local m0, m1 = math.max(0, sign * slope0 * span), math.max(0, sign * slope1 * span)
+		-- With zero endpoint curvature, the inner Bezier controls are v0+2*m0/5 and v1-2*m1/5.
+		-- Keeping them ordered bounds the sum of the normalized tangents by 5*abs(delta)/2.
+		local budget = math.abs(delta) * 2.5
+		if m0 + m1 > budget then
+			local scale = budget / (m0 + m1 + 0.0)
+			m0, m1 = m0 * scale, m1 * scale
+		end
+		m0, m1 = sign * m0, sign * m1
+		local lower, upper = math.min(v0, v1), math.max(v0, v1)
+		-- These coefficients depend only on integer span and relative position.
+		-- Preserve their original floating-point expressions and final evaluation order.
+		local basis = join_basis_cache[span]
+		if not basis then
+			basis = {}
+			for relative = 1, span - 1 do
+				local t = (relative + 0.0) / span
+				local t3 = t * t * t
+				local t4, t5 = t3 * t, t3 * t * t
+				basis[relative] = { 10 * t3 - 15 * t4 + 6 * t5,
+					t - 6 * t3 + 8 * t4 - 3 * t5, -4 * t3 + 7 * t4 - 3 * t5 }
+			end
+			join_basis_cache[span] = basis
+		end
 		for p = lo + 1, hi - 1 do
-			local t = (p - lo + 0.0) / span
-			local smooth = t * t * t * (t * (t * 6 - 15) + 10)
-			local left = v0 + slope0 * (p - lo)
-			local right = v1 + slope1 * (p - hi)
-			local value = math.floor(left + (right - left) * smooth + 0.5)
-			put(axis, p, along, math.max(0, math.min(mx, value)))
+			local coefficients = basis[p - lo]
+			local value = math.floor(v0 + delta * coefficients[1]
+				+ m0 * coefficients[2] + m1 * coefficients[3] + 0.5)
+			put(axis, p, along, math.max(lower, math.min(upper, value)))
 			changed = changed + 1
 		end
+		return changed
+	end
+
+	local function join_range(track, perp, width, low_perp)
+		local join_lo, join_hi
+		if track.edge == "left" or track.edge == "top" then
+			join_lo = math.max(outer_guard + 1, perp - 6)
+			-- The guard is a detection/preferred-join limit, not a no-write
+			-- border: translation above already reaches the physical edge.
+			-- Never stop inside the ramp and leave a notch next to the
+			-- translated low endpoint. Retain every non-clipped join.
+			join_lo = math.min(join_lo, low_perp)
+			join_hi = math.min(track.perp_n - 2, perp + width + 12)
+		else
+			join_lo = math.max(1, perp - 12)
+			join_hi = math.min(track.perp_n - outer_guard - 2, perp + width + 6)
+			join_hi = math.max(join_hi, low_perp)
+		end
+		return join_lo, join_hi
+	end
+
+	local function quintic(t)
+		t = math.max(0, math.min(1, t))
+		return t * t * t * (t * (t * 6 - 15) + 10)
+	end
+
+	-- The seam's jump in another row, measured at a translated row's low and high cells.
+	local function live_jump(track, row, along)
+		local low = at(track.axis, row.low_perp, along)
+		local high = at(track.axis, row.high_perp, along)
+		if type(low) ~= "number" or type(high) ~= "number" then return 0 end
+		return high - low
+	end
+
+	-- Repair one row outside a track's translated rows as a translated row would be repaired
+	-- (low region raised by offset, then the same join), and keep alpha of that change.
+	local function blend_row(track, along, row, offset, alpha)
+		local axis, perp, width = track.axis, row.perp, row.width
+		local before_edge = track.edge == "left" or track.edge == "top"
+		local perp0 = before_edge and 0 or perp + width
+		local perp1 = before_edge and perp or track.perp_n - 1
+		local join_lo, join_hi = join_range(track, perp, width, row.low_perp)
+		local lo, hi = math.min(perp0, join_lo), math.max(perp1, join_hi)
+		local original = {}
+		for p = lo, hi do original[p] = at(axis, p, along) end
+		for p = perp0, perp1 do put(axis, p, along, math.min(mx, original[p] + offset)) end
+		feather_join(axis, along, join_lo, join_hi)
+		local changed = 0
+		for p = lo, hi do
+			local full = at(axis, p, along)
+			local value = math.floor(original[p] + (full - original[p]) * alpha + 0.5)
+			if value ~= full then put(axis, p, along, value) end
+			if value ~= original[p] then changed = changed + 1 end
+		end
+		refinement_guide.RegisterWrite(axis, along, math.min(perp0, join_lo + 1),
+			math.max(perp1, join_hi - 1))
 		return changed
 	end
 
@@ -838,497 +1410,15 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 		if #row > max_per_row then row[#row] = nil end
 	end
 
-	-- Destination discovery reads more than a million height samples through grid:get even though
-	-- only large, edge-facing directional jumps can possibly pass the legacy predicate. Build four
-	-- bounded edge-band indexes with exact native signed differences and doubled-flank masks. U16
-	-- values and every intermediate (maximum magnitude 131070) are exact in f32. Accepted records
-	-- are sorted by perpendicular position then width, restoring the legacy nested-loop order before
-	-- the unchanged offer/track/refine path. No terrain is written here, so every failure can discard
-	-- the indexes and run the unchanged rolling scan against the untouched grid.
-	function native_discovery.prepare()
-		if not native_discovery.requested then return end
-		local started_ms = now_ms()
-		local function finish_timing()
-			local finished_ms = now_ms()
-			if finished_ms == 0 then finished_ms = started_ms end
-			native_discovery.ms = math.max(0, finished_ms - started_ms)
-		end
-		local GridRepack = Global("GridRepack")
-		local GridMulDivAdd = Global("GridMulDivAdd")
-		local GridAdd = Global("GridAdd")
-		local GridAbs = Global("GridAbs")
-		local GridMask = Global("GridMask")
-		local GridForeach = Global("GridForeach")
-		local NewComputeGrid = Global("NewComputeGrid")
-		local box_fn, point_fn = Global("box"), Global("point")
-		if type(GridRepack) ~= "function" or type(GridMulDivAdd) ~= "function"
-			or type(GridAdd) ~= "function" or type(GridAbs) ~= "function"
-			or type(GridMask) ~= "function" or type(GridForeach) ~= "function"
-			or type(NewComputeGrid) ~= "function"
-			or type(box_fn) ~= "function" or type(point_fn) ~= "function"
-			or type(grid.new_instance) ~= "function" then
-			native_discovery.fallback = true
-			native_discovery.error = "native discovery API unavailable"
-			finish_timing()
-			return
-		end
-
-		local indexes = {}
-		-- Source discovery is deliberately sampled along the track axis. Copy exactly those legacy
-		-- rows into a compact U16 slab, evaluate the identical one-cell jump and doubled-flank
-		-- predicate with native grid arithmetic, then serialize survivors back under their original
-		-- along coordinate. The original grid is never a native destination, so every failure remains
-		-- fallback-safe before RepairQualifiedSourceHeightSteps can write anything.
-		local function build_sampled_source_band(axis, along_n, perp0, perp1, edge, sample_step)
-			local positions = perp1 - perp0 + 1
-			if positions <= 0 then return {}, 0, 0, 0, 0, 0 end
-			sample_step = math.max(1, math.floor(sample_step or 1))
-			local sampled_rows = math.floor((along_n - 1) / sample_step) + 1
-			local local_w = axis == "x" and positions or sampled_rows
-			local local_h = axis == "x" and sampled_rows or positions
-			local rows, seen, enumerated, survivor_count = {}, {}, 0, 0
-			local max_survivors = math.max(4096, math.floor(local_w * local_h / 2))
-			local max_records = math.max(8192, local_w * local_h * 2)
-			local owned, owned_set = {}, {}
-			local function own(value)
-				if not value then error("native source discovery grid allocation failed", 0) end
-				if not owned_set[value] then
-					owned_set[value] = true
-					owned[#owned + 1] = value
-				end
-				return value
-			end
-			local compaction_copies = 0
-			local ok, err = pcall(function()
-				-- Candidate p needs p-1, p, p+1 and p+2. Include those three extra cells
-				-- once, then derive the four aligned operands with bounded local copyrects.
-				local sampled_span = positions + 3
-				local sampled_w = axis == "x" and sampled_span or sampled_rows
-				local sampled_h = axis == "x" and sampled_rows or sampled_span
-				local sampled = own(grid:new_instance(sampled_w, sampled_h))
-				assert(sampled and type(sampled.copyrect) == "function",
-					"native source sampled-slab allocation failed")
-				for sample_index = 0, sampled_rows - 1 do
-					local along = sample_index * sample_step
-					if axis == "x" then
-						sampled:copyrect(grid,
-							box_fn(perp0 - 1, along, perp1 + 3, along + 1),
-							point_fn(0, sample_index))
-					else
-						sampled:copyrect(grid,
-							box_fn(along, perp0 - 1, along + 1, perp1 + 3),
-							point_fn(sample_index, 0))
-					end
-					compaction_copies = compaction_copies + 1
-				end
-
-				local function operand(offset)
-					local result = own(grid:new_instance(local_w, local_h))
-					local source_box = axis == "x"
-						and box_fn(offset, 0, offset + positions, sampled_rows)
-						or box_fn(0, offset, sampled_rows, offset + positions)
-					result:copyrect(sampled, source_box, point_fn(0, 0))
-					return result
-				end
-
-				local source_v0 = operand(0)
-				local source_a = operand(1)
-				local source_b = operand(2)
-				local source_v3 = operand(3)
-				local signed_v0 = own(GridRepack(source_v0, "f", 32, true))
-				local signed_a = own(GridRepack(source_a, "f", 32, true))
-				local signed_b = own(GridRepack(source_b, "f", 32, true))
-				local signed_v3 = own(GridRepack(source_v3, "f", 32, true))
-
-				-- U16 differences and doubled flanks have magnitude at most 131070 and are
-				-- therefore represented exactly in f32. Source discovery is sign-agnostic.
-				local flank0 = own(signed_a:clone())
-				GridMulDivAdd(signed_v0, -1, 1, 0)
-				GridAdd(flank0, signed_v0)
-				GridAbs(flank0)
-				GridMulDivAdd(flank0, 2, 1, 0)
-				local flank1 = own(signed_v3:clone())
-				local negative_b = own(signed_b:clone())
-				GridMulDivAdd(negative_b, -1, 1, 0)
-				GridAdd(flank1, negative_b)
-				GridAbs(flank1)
-				GridMulDivAdd(flank1, 2, 1, 0)
-				GridMulDivAdd(signed_a, -1, 1, 0)
-				GridAdd(signed_b, signed_a)
-				local signed_difference = signed_b
-				local magnitude = own(signed_difference:clone())
-				GridAbs(magnitude)
-				local accepted = own(NewComputeGrid(local_w, local_h, "f", 32))
-				GridMask(magnitude, accepted, threshold, 2147483647)
-				for _, flank in ipairs({ flank0, flank1 }) do
-					local margin = own(magnitude:clone())
-					GridMulDivAdd(flank, -1, 1, 0)
-					GridAdd(margin, flank)
-					local flank_ok = own(NewComputeGrid(local_w, local_h, "f", 32))
-					GridMask(margin, flank_ok, 0, 2147483647)
-					GridMulDivAdd(accepted, flank_ok, 1, 0)
-				end
-
-				local callback_error
-				local function export_records(difference, low_before)
-					GridMulDivAdd(difference, accepted, 1, 0)
-					GridForeach(difference, function(jump, x, y)
-						if callback_error then return end
-						if type(jump) ~= "number" or type(x) ~= "number"
-							or type(y) ~= "number" then
-							callback_error = "native source discovery returned invalid coordinates"
-							return
-						end
-						jump, x, y = math.floor(jump + 0.5), math.floor(x), math.floor(y)
-						local compact_along = axis == "x" and y or x
-						local local_perp = axis == "x" and x or y
-						local along = compact_along * sample_step
-						if compact_along < 0 or compact_along >= sampled_rows
-							or local_perp < 0 or local_perp >= positions
-							or along < 0 or along >= along_n then
-							callback_error = "native source discovery coordinate escaped sampled slab"
-							return
-						end
-						enumerated = enumerated + 1
-						if enumerated > max_records then
-							callback_error = "native source discovery candidate-record limit exceeded"
-							return
-						end
-						local perp = perp0 + local_perp
-						local row_seen = seen[along]
-						if not row_seen then row_seen = {}; seen[along] = row_seen end
-						if not row_seen[perp] then
-							row_seen[perp] = true
-							survivor_count = survivor_count + 1
-							if survivor_count > max_survivors then
-								callback_error = "native source discovery survivor limit exceeded"
-								return
-							end
-						end
-						local row = rows[along]
-						if not row then row = {}; rows[along] = row end
-						row[#row + 1] = {
-							perp = perp, width = 1, jump = jump, low_before = low_before,
-						}
-					end, threshold, 2147483647)
-				end
-				local positive = own(signed_difference:clone())
-				local negative = own(signed_difference:clone())
-				GridMulDivAdd(negative, -1, 1, 0)
-				export_records(positive, true)
-				export_records(negative, false)
-				if callback_error then error(callback_error, 0) end
-			end)
-			local cleanup_errors = {}
-			for index = #owned, 1, -1 do
-				local value = owned[index]
-				owned[index] = nil
-				if value and type(value.free) == "function" then
-					local free_ok, free_error = pcall(value.free, value)
-					if not free_ok then cleanup_errors[#cleanup_errors + 1] = tostring(free_error) end
-				end
-			end
-			if not ok or #cleanup_errors > 0 then
-				local failure = ok and "" or tostring(err)
-				if #cleanup_errors > 0 then
-					local cleanup_failure = "native source discovery cleanup failed: "
-						.. table.concat(cleanup_errors, " | ")
-					failure = failure ~= "" and (failure .. " | " .. cleanup_failure)
-						or cleanup_failure
-				end
-				error(failure, 0)
-			end
-			for _, row in pairs(rows) do
-				table.sort(row, function(a, b)
-					return a.perp < b.perp or (a.perp == b.perp and a.width < b.width)
-				end)
-			end
-			return rows, local_w * local_h, enumerated, survivor_count,
-				sampled_rows, compaction_copies
-		end
-
-		local function build_band(axis, along_n, perp0, perp1, edge)
-			local positions = perp1 - perp0 + 1
-			if positions <= 0 then return {}, 0, 0, 0 end
-			local local_w = axis == "x" and positions or along_n
-			local local_h = axis == "x" and along_n or positions
-			local rows, seen, enumerated, survivor_count = {}, {}, 0, 0
-			local max_survivors = math.max(4096, math.floor(local_w * local_h / 2))
-			local max_records = math.max(8192, local_w * local_h)
-			for width = 1, 3 do
-				local owned, owned_set = {}, {}
-				local function own(value)
-					if not value then error("native discovery grid allocation failed", 0) end
-					if not owned_set[value] then
-						owned_set[value] = true
-						owned[#owned + 1] = value
-					end
-					return value
-				end
-				local ok, err = pcall(function()
-					local source_v0 = own(grid:new_instance(local_w, local_h))
-					local source_a = own(grid:new_instance(local_w, local_h))
-					local source_b = own(grid:new_instance(local_w, local_h))
-					local source_v3 = own(grid:new_instance(local_w, local_h))
-					local v0_box, a_box, b_box, v3_box
-					if axis == "x" then
-						v0_box = box_fn(perp0 - 1, 0, perp1, along_n)
-						a_box = box_fn(perp0, 0, perp1 + 1, along_n)
-						b_box = box_fn(perp0 + width, 0, perp1 + width + 1, along_n)
-						v3_box = box_fn(perp0 + width + 1, 0,
-							perp1 + width + 2, along_n)
-					else
-						v0_box = box_fn(0, perp0 - 1, along_n, perp1)
-						a_box = box_fn(0, perp0, along_n, perp1 + 1)
-						b_box = box_fn(0, perp0 + width, along_n, perp1 + width + 1)
-						v3_box = box_fn(0, perp0 + width + 1, along_n,
-							perp1 + width + 2)
-					end
-					source_v0:copyrect(grid, v0_box, point_fn(0, 0))
-					source_a:copyrect(grid, a_box, point_fn(0, 0))
-					source_b:copyrect(grid, b_box, point_fn(0, 0))
-					source_v3:copyrect(grid, v3_box, point_fn(0, 0))
-					local signed_v0 = own(GridRepack(source_v0, "f", 32, true))
-					local signed_a = own(GridRepack(source_a, "f", 32, true))
-					local signed_b = own(GridRepack(source_b, "f", 32, true))
-					local signed_v3 = own(GridRepack(source_v3, "f", 32, true))
-					-- The complete legacy flank test is an exact integer inequality at U16 range.
-					-- f32 represents every operand, difference, and doubled flank here exactly.
-					local flank0 = own(signed_a:clone())
-					GridMulDivAdd(signed_v0, -1, 1, 0)
-					GridAdd(flank0, signed_v0)
-					GridAbs(flank0)
-					GridMulDivAdd(flank0, 2, 1, 0)
-					local flank1 = own(signed_v3:clone())
-					local negative_b = own(signed_b:clone())
-					GridMulDivAdd(negative_b, -1, 1, 0)
-					GridAdd(flank1, negative_b)
-					GridAbs(flank1)
-					GridMulDivAdd(flank1, 2, 1, 0)
-					-- Keep b-a signed until it is oriented so positive means low terrain faces the edge.
-					GridMulDivAdd(signed_a, -1, 1, 0)
-					GridAdd(signed_b, signed_a)
-					local signed_difference = signed_b
-					local magnitude = own(signed_difference:clone())
-					GridAbs(magnitude)
-					local before_edge = edge == "left" or edge == "top"
-					local predicate_value = signed_difference
-					if not before_edge then
-						GridMulDivAdd(predicate_value, -1, 1, 0)
-					end
-					local accepted = own(NewComputeGrid(local_w, local_h, "f", 32))
-					GridMask(predicate_value, accepted, threshold, 2147483647)
-					for _, flank in ipairs({ flank0, flank1 }) do
-						local margin = own(magnitude:clone())
-						GridMulDivAdd(flank, -1, 1, 0)
-						GridAdd(margin, flank)
-						local flank_ok = own(NewComputeGrid(local_w, local_h, "f", 32))
-						GridMask(margin, flank_ok, 0, 2147483647)
-						GridMulDivAdd(accepted, flank_ok, 1, 0)
-					end
-					local callback_error
-					local function export_records(difference, low_before)
-						GridMulDivAdd(difference, accepted, 1, 0)
-						GridForeach(difference, function(jump, x, y)
-						if callback_error then return end
-						if type(jump) ~= "number" or type(x) ~= "number" or type(y) ~= "number" then
-							callback_error = "native discovery returned invalid coordinates"
-							return
-						end
-						jump, x, y = math.floor(jump + 0.5), math.floor(x), math.floor(y)
-						local along = axis == "x" and y or x
-						enumerated = enumerated + 1
-						if enumerated > max_records then
-							callback_error = "native discovery candidate-record limit exceeded"
-							return
-						end
-						local perp = perp0 + (axis == "x" and x or y)
-						local row_seen = seen[along]
-						if not row_seen then row_seen = {}; seen[along] = row_seen end
-						if not row_seen[perp] then
-							row_seen[perp] = true
-							survivor_count = survivor_count + 1
-							if survivor_count > max_survivors then
-								callback_error = "native discovery survivor limit exceeded"
-								return
-							end
-						end
-						local row = rows[along]
-						if not row then row = {}; rows[along] = row end
-						row[#row + 1] = {
-							perp = perp, width = width, jump = jump, low_before = low_before,
-						}
-						end, threshold, 2147483647)
-					end
-					export_records(predicate_value, before_edge)
-					if callback_error then error(callback_error, 0) end
-				end)
-				for i = #owned, 1, -1 do
-					local value = owned[i]
-					if value and type(value.free) == "function" then pcall(value.free, value) end
-				end
-				if not ok then error(err, 0) end
-			end
-			for _, row in pairs(rows) do
-				table.sort(row, function(a, b)
-					return a.perp < b.perp or (a.perp == b.perp and a.width < b.width)
-				end)
-			end
-			return rows, local_w * local_h * 3, enumerated, survivor_count
-		end
-
-		local ok, err = pcall(function()
-			local specs
-			if wide_ring_only then
-				specs = {
-					{ "x", h, near_margin + 1, math.min(edge_margin, w - 3), "left" },
-					{ "x", h, math.max(1, w - edge_margin - 2),
-						w - near_margin - 3, "right" },
-					{ "y", w, near_margin + 1, math.min(edge_margin, h - 3), "top" },
-					{ "y", w, math.max(1, h - edge_margin - 2),
-						h - near_margin - 3, "bottom" },
-				}
-			else
-				specs = {
-					{ "x", h, outer_guard, math.min(near_margin, w - 3), "left" },
-					{ "x", h, math.max(1, w - near_margin - 2),
-						w - outer_guard - 3, "right" },
-					{ "y", w, outer_guard, math.min(near_margin, h - 3), "top" },
-					{ "y", w, math.max(1, h - near_margin - 2),
-						h - outer_guard - 3, "bottom" },
-				}
-			end
-			for _, spec in ipairs(specs) do
-				local rows, cells, enumerated, survivors, sampled_rows, compaction_copies
-				if wide_ring_only then
-					rows, cells, enumerated, survivors, sampled_rows, compaction_copies =
-						build_sampled_source_band(
-							spec[1], spec[2], spec[3], spec[4], spec[5], wide_sample_step)
-				else
-					rows, cells, enumerated, survivors =
-						build_band(spec[1], spec[2], spec[3], spec[4], spec[5])
-				end
-				indexes[spec[1] .. ":" .. spec[5]] = rows
-				native_discovery.bands = native_discovery.bands + 1
-				native_discovery.indexed_cells = native_discovery.indexed_cells + cells
-				native_discovery.enumerated = native_discovery.enumerated + enumerated
-				native_discovery.survivors = native_discovery.survivors + survivors
-				native_discovery.sampled_rows = native_discovery.sampled_rows + (sampled_rows or 0)
-				native_discovery.compaction_copies = native_discovery.compaction_copies
-					+ (compaction_copies or 0)
-			end
-		end)
-		if not ok then
-			native_discovery.fallback = true
-			native_discovery.error = tostring(err)
-			native_discovery.indexes = nil
-			native_discovery.bands = 0
-			native_discovery.indexed_cells = 0
-			native_discovery.enumerated = 0
-			native_discovery.survivors = 0
-			native_discovery.sampled_rows = 0
-			native_discovery.compaction_copies = 0
-			finish_timing()
-			return
-		end
-		native_discovery.indexes = indexes
-		native_discovery.used = true
-		finish_timing()
-	end
-
-	function native_discovery.decorate(report)
-		report.height_step_total_ms = phase_ms.total
-		report.height_step_collect_ms = phase_ms.collect
-		report.height_step_qualify_ms = phase_ms.qualify
-		report.height_step_point_expand_ms = phase_ms.point_expand
-		report.height_step_apply_ms = phase_ms.apply
-		report.native_discovery_index_requested = native_discovery.requested
-		report.native_discovery_index_used = native_discovery.used
-		report.native_discovery_index_fallback = native_discovery.fallback
-		report.native_discovery_index_error = native_discovery.error
-		report.native_discovery_index_bands = native_discovery.bands
-		report.native_discovery_index_cells = native_discovery.indexed_cells
-		report.native_discovery_index_enumerated = native_discovery.enumerated
-		report.native_discovery_index_survivors = native_discovery.survivors
-		report.native_discovery_index_exact_positions = native_discovery.exact_positions
-		report.native_discovery_index_sampled_rows = native_discovery.sampled_rows
-		report.native_discovery_index_compaction_copies = native_discovery.compaction_copies
-		report.native_discovery_index_mode = native_discovery.mode
-		report.native_discovery_index_ms = native_discovery.ms
-		report.native_translation_requested = native_translation.requested
-		report.native_translation_used = native_translation.used
-		report.native_translation_fallback = native_translation.fallback
-		report.native_translation_error = native_translation.error
-		report.native_translation_groups = native_translation.groups
-		report.native_translation_cells = native_translation.cells
-		report.native_translation_ms = native_translation.ms
-		report.native_feather_requested = native_feather.requested
-		report.native_feather_used = native_feather.used
-		report.native_feather_fallback = native_feather.fallback
-		report.native_feather_error = native_feather.error
-		report.native_feather_groups = native_feather.groups
-		report.native_feather_cells = native_feather.cells
-		report.native_feather_records = native_feather.records
-		report.native_feather_ms = native_feather.ms
-		report.native_refinement_requested = native_refinement.requested
-		report.native_refinement_used = native_refinement.used
-		report.native_refinement_indexed_calls = native_refinement.indexed_calls
-		report.native_refinement_overlap_fallback_calls =
-			native_refinement.overlap_fallback_calls
-		report.native_refinement_indexed_candidates = native_refinement.indexed_candidates
-		report.native_refinement_registered_intervals = native_refinement.registered_intervals
-		if wide_ring_only then
-			report.source_native_discovery_index_requested = native_discovery.requested
-			report.source_native_discovery_index_used = native_discovery.used
-			report.source_native_discovery_index_fallback = native_discovery.fallback
-			report.source_native_discovery_index_error = native_discovery.error
-			report.source_native_discovery_index_bands = native_discovery.bands
-			report.source_native_discovery_index_cells = native_discovery.indexed_cells
-			report.source_native_discovery_index_enumerated = native_discovery.enumerated
-			report.source_native_discovery_index_survivors = native_discovery.survivors
-			report.source_native_discovery_index_exact_positions = native_discovery.exact_positions
-			report.source_native_discovery_index_sampled_rows = native_discovery.sampled_rows
-			report.source_native_discovery_index_compaction_copies =
-				native_discovery.compaction_copies
-			report.source_native_discovery_index_ms = native_discovery.ms
-		end
-		return report
-	end
-
-	function native_discovery.scan(row, axis, along, perp0, perp1, edge, indexed_rows)
-		if perp1 < perp0 then return end
-		local sample_count = perp1 - perp0 + 1
-		local legacy_widths = wide_ring_only and 1 or 3
-		legacy_scan_grid_reads = legacy_scan_grid_reads + sample_count * legacy_widths * 4
-		local candidates = indexed_rows[along]
-		if not candidates then return end
-		for _, candidate in ipairs(candidates) do
-			if candidate.perp >= perp0 and candidate.perp <= perp1 then
-				native_discovery.exact_positions = native_discovery.exact_positions + 1
-				offer_candidate(row, axis, candidate.perp, candidate.width, edge,
-					candidate.low_before, candidate.jump)
-			end
-		end
-	end
-
 	local function scan_line_range(row, axis, along, perp0, perp1, edge)
 		if perp1 < perp0 then return end
 		local max_width = wide_ring_only and 1 or 3
-		local sample_count = perp1 - perp0 + 1
-		legacy_scan_grid_reads = legacy_scan_grid_reads + sample_count * max_width * 4
-		-- Grid reads cross the Lua/native boundary. The former nested width loop fetched the same
-		-- neighbouring values four or twelve times at every perpendicular position. Keep one rolling
-		-- window instead: values, candidate order, thresholds, and offered tracks remain identical.
-		local v0 = at(axis, perp0 - 1, along)
-		local a = at(axis, perp0, along)
-		local next1 = at(axis, perp0 + 1, along)
-		local next2 = at(axis, perp0 + 2, along)
-		local next3, next4
-		if max_width == 3 then
-			next3 = at(axis, perp0 + 3, along)
-			next4 = at(axis, perp0 + 4, along)
+		local v0, a = at(axis, perp0 - 1, along), at(axis, perp0, along)
+		local n1, n2 = at(axis, perp0 + 1, along), at(axis, perp0 + 2, along)
+		local n3, n4
+		if not wide_ring_only then
+			n3, n4 = at(axis, perp0 + 3, along), at(axis, perp0 + 4, along)
 		end
-		scan_grid_reads = scan_grid_reads + max_width + 3
 		for perp = perp0, perp1 do
 			-- Bilinear resampling spreads a one-source-cell step across two destination cells at
 			-- 6144 -> 8192. Inspect spans through three cells so two half-jumps at a resampled
@@ -1336,8 +1426,10 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 			-- flanks still reject an ordinary sustained slope. On the vanilla-size source pass the
 			-- discontinuity is still one cell wide, so wider probes only waste startup time.
 			for width = 1, max_width do
-				local b = width == 1 and next1 or width == 2 and next2 or next3
-				local v3 = width == 1 and next2 or width == 2 and next3 or next4
+				local b, v3
+				if width == 1 then b, v3 = n1, n2
+				elseif width == 2 then b, v3 = n2, n3
+				else b, v3 = n3, n4 end
 				if type(v0) == "number" and type(a) == "number" and type(b) == "number"
 					and type(v3) == "number" then
 					local jump = math.abs(b - a)
@@ -1355,39 +1447,61 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 					end
 				end
 			end
+			-- Samples are local to this read-only invocation. The next refinement call
+			-- observes any height writes made by a previously repaired track.
 			if perp < perp1 then
-				if max_width == 1 then
-					v0, a, next1, next2 = a, next1, next2, at(axis, perp + 3, along)
-				else
-					v0, a, next1, next2, next3, next4 =
-						a, next1, next2, next3, next4, at(axis, perp + 5, along)
-				end
-				scan_grid_reads = scan_grid_reads + 1
+				v0, a, n1 = a, n1, n2
+				if wide_ring_only then n2 = at(axis, perp + 3, along)
+				else n2, n3, n4 = n3, n4, at(axis, perp + 5, along) end
 			end
 		end
 	end
 
 	local function collect_axis(axis, perp_n, along_n, before_edge, after_edge,
 			before_perp0, before_perp1, after_perp0, after_perp1, sample_step)
+		if discovery_error then return end
 		local active = {}
-		local before_index = native_discovery.indexes
-			and native_discovery.indexes[axis .. ":" .. before_edge]
-		local after_index = native_discovery.indexes
-			and native_discovery.indexes[axis .. ":" .. after_edge]
 		sample_step = math.max(1, sample_step or 1)
+		local function index(lo, hi, edge)
+			local rows, detail, offers = BuildHeightStepDiscoveryIndex(discovery_api, grid, axis,
+				lo, hi, along_n, sample_step, wide_ring_only and 1 or 3, threshold, not wide_ring_only,
+				not wide_ring_only and ((edge == "left" or edge == "top") and 1 or -1) or nil)
+			if not rows then discovery_error = tostring(detail); return nil end
+			for key in pairs(discovery_stats) do
+				discovery_stats[key] = discovery_stats[key] + (detail[key] or 0)
+			end
+			return rows, offers
+		end
+		local before, before_offers = index(before_perp0, before_perp1, before_edge)
+		if not before then return end
+		local after, after_offers = index(after_perp0, after_perp1, after_edge)
+		if not after then return end
+		if refinement_guide then
+			refinement_guide.RegisterDomain(axis, before_edge, before_perp0, before_perp1, sample_step, before, before_offers)
+			refinement_guide.RegisterDomain(axis, after_edge, after_perp0, after_perp1, sample_step, after, after_offers)
+		end
+		local function accept(row, along, perp, edge, offers)
+			local position = offers and offers[along] and offers[along][perp]
+			if not position then scan_line_range(row, axis, along, perp, perp, edge); return end
+			for width = 1, 3 do
+				local jump = position[width]
+				if jump then
+					local low_before = jump > 0
+					if low_before == (edge == "left" or edge == "top") then
+						offer_candidate(row, axis, perp, width, edge, low_before, math.abs(jump))
+					end
+				end
+			end
+		end
 		for along = 0, along_n - 1, sample_step do
 			local row = {}
-			if before_index then
-				native_discovery.scan(row, axis, along, before_perp0, before_perp1,
-					before_edge, before_index)
-			else
-				scan_line_range(row, axis, along, before_perp0, before_perp1, before_edge)
+			-- Exact scalar acceptance, width order and edge order are unchanged. Only
+			-- positions proven unable to offer any width are omitted by the native index.
+			for _, perp in ipairs(before[along] or {}) do
+				accept(row, along, perp, before_edge, before_offers)
 			end
-			if after_index then
-				native_discovery.scan(row, axis, along, after_perp0, after_perp1,
-					after_edge, after_index)
-			else
-				scan_line_range(row, axis, along, after_perp0, after_perp1, after_edge)
+			for _, perp in ipairs(after[along] or {}) do
+				accept(row, along, perp, after_edge, after_offers)
 			end
 
 			local used = {}
@@ -1445,154 +1559,36 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 		end
 	end
 
-	-- Exact write-set certificate for sequential destination repairs. Same-axis writes are indexed by
-	-- their row; cross-axis writes by their column. A refinement window can therefore prove that its
-	-- original native-discovery evidence is still current with O(window width) interval checks.
-	local applied_x_rows, applied_y_columns, empty_intervals = {}, {}, {}
-	local function add_applied_interval(axis, along, first, last)
-		local index = axis == "x" and applied_x_rows or applied_y_columns
-		local intervals = index[along]
-		if not intervals then intervals = {}; index[along] = intervals end
-		intervals[#intervals + 1] = { first = first, last = last }
-		native_refinement.registered_intervals = native_refinement.registered_intervals + 1
-	end
-	local function interval_contains_or_intersects(intervals, first, last)
-		for _, interval in ipairs(intervals or empty_intervals) do
-			if interval.first <= last and interval.last >= first then return true end
-		end
-		return false
-	end
-	local function refinement_window_intersects_prior_write(axis, along, first, last)
-		if axis == "x" then
-			if interval_contains_or_intersects(applied_x_rows[along], first, last) then return true end
-			for cross = first, last do
-				if interval_contains_or_intersects(applied_y_columns[cross], along, along) then
-					return true
-				end
-			end
-		else
-			if interval_contains_or_intersects(applied_y_columns[along], first, last) then return true end
-			for cross = first, last do
-				if interval_contains_or_intersects(applied_x_rows[cross], along, along) then
-					return true
-				end
-			end
-		end
-		return false
-	end
-	local function register_translation_writes(selected, records)
-		local before_edge = selected.edge == "left" or selected.edge == "top"
-		for _, record in ipairs(records) do
-			local join_lo, join_hi
-			if before_edge then
-				join_lo = math.max(outer_guard + 1, record.perp - 6)
-				join_hi = math.min(selected.perp_n - 2,
-					record.perp + record.width + 12)
-				add_applied_interval(selected.axis, record.along, 0,
-					math.max(record.perp, join_hi))
-			else
-				join_lo = math.max(1, record.perp - 12)
-				join_hi = math.min(selected.perp_n - outer_guard - 2,
-					record.perp + record.width + 6)
-				add_applied_interval(selected.axis, record.along,
-					math.min(record.perp + record.width, join_lo), selected.perp_n - 1)
-			end
-		end
-	end
-
 	local function refine_step(track, along, predicted)
 		local before_edge = track.edge == "left" or track.edge == "top"
 		local lo = math.max(1, predicted - 6)
 		local hi = math.min(track.perp_n - 3, predicted + 6)
 		local best_perp, best_width, best_distance, best_jump
-		-- Source discovery admits only the real one-cell discontinuity.  Allowing the
-		-- validation pass to widen it to three cells moved the recorded edge outward and
-		-- caused every later source-qualified repair to leave the actual wall untouched.
+		if hi < lo then return nil, nil end
 		local max_width = wide_ring_only and 1 or 3
-		local positions = math.max(0, hi - lo + 1)
-		refine_calls = refine_calls + 1
-		legacy_refine_grid_reads = legacy_refine_grid_reads + positions * max_width * 4
-		if positions <= 0 then return nil end
-		if native_refinement.requested and native_discovery.used
-			and type(native_discovery.indexes) == "table" then
-			local read_first, read_last = lo - 1, hi + max_width + 1
-			if refinement_window_intersects_prior_write(
-				track.axis, along, read_first, read_last) then
-				native_refinement.overlap_fallback_calls =
-					native_refinement.overlap_fallback_calls + 1
-			else
-				local rows = native_discovery.indexes[track.axis .. ":" .. track.edge]
-				local row = rows and rows[along] or empty_intervals
-				local function consider_candidate(perp, width, jump, low_before)
-					if perp >= lo and perp <= hi and width >= 1 and width <= max_width
-						and low_before == track.low_before then
-						local distance = math.abs(perp - predicted)
-						native_refinement.indexed_candidates =
-							native_refinement.indexed_candidates + 1
-						if not best_distance or distance < best_distance
-							or (distance == best_distance and jump > best_jump) then
-							best_perp, best_width = perp, width
-							best_distance, best_jump = distance, jump
-						end
-					end
-				end
-				for _, candidate in ipairs(row) do
-					consider_candidate(candidate.perp, candidate.width,
-						candidate.jump, candidate.low_before)
-				end
-				native_refinement.used = true
-				native_refinement.indexed_calls = native_refinement.indexed_calls + 1
-				return best_perp, best_width
-			end
+		-- The native superset remains usable only where every influencing height is
+		-- unchanged. Intersecting earlier translations/joins require live refinement.
+		local indexed,offers
+		if refinement_guide then indexed,offers=refinement_guide.Candidates(track, along,
+			lo, hi, hi + max_width + 1) end
+		if indexed then
+			return RefineIndexedHeightStep(at, track, along, predicted, lo, hi, max_width, threshold, indexed, offers)
 		end
-		if not rolling_refine then
-			refine_grid_reads = refine_grid_reads + positions * max_width * 4
-			for perp = lo, hi do
-				for width = 1, max_width do
-					local v0, a = at(track.axis, perp - 1, along), at(track.axis, perp, along)
-					local b, v3 = at(track.axis, perp + width, along),
-						at(track.axis, perp + width + 1, along)
-					if type(v0) == "number" and type(a) == "number" and type(b) == "number"
-						and type(v3) == "number" then
-						local low_before = a < b
-						local points_to_edge = (before_edge and low_before)
-							or (not before_edge and not low_before)
-						local jump = math.abs(b - a)
-						local flank = math.max(math.abs(a - v0), math.abs(v3 - b), 1)
-						local distance = math.abs(perp - predicted)
-						-- Interpolated gaps must satisfy the identical directional, contrast, and flank
-						-- tests as stored candidates. Choosing an arbitrary stronger outward drop here
-						-- could extend a repaired strip to a neighbouring natural contour.
-						local direction_matches = low_before == track.low_before
-						if direction_matches and (wide_ring_only or points_to_edge)
-							and jump >= threshold and jump >= flank * 2
-							and (not best_distance or distance < best_distance
-								or (distance == best_distance and jump > best_jump)) then
-							best_perp, best_width = perp, width
-							best_distance, best_jump = distance, jump
-						end
-					end
-				end
-			end
-			return best_perp, best_width
+		local v0, a = at(track.axis, lo - 1, along), at(track.axis, lo, along)
+		local n1, n2 = at(track.axis, lo + 1, along), at(track.axis, lo + 2, along)
+		local n3, n4
+		if not wide_ring_only then
+			n3, n4 = at(track.axis, lo + 3, along), at(track.axis, lo + 4, along)
 		end
-
-		-- The grid cannot change during one refinement call. Keep the identical legacy values in a
-		-- rolling window and fetch only the new far endpoint when the perpendicular position moves.
-		local v0 = at(track.axis, lo - 1, along)
-		local a = at(track.axis, lo, along)
-		local next1 = at(track.axis, lo + 1, along)
-		local next2 = at(track.axis, lo + 2, along)
-		local next3, next4
-		if max_width == 3 then
-			next3 = at(track.axis, lo + 3, along)
-			next4 = at(track.axis, lo + 4, along)
-		end
-		refine_grid_reads = refine_grid_reads + max_width + 3
 		for perp = lo, hi do
+			-- Source discovery admits only the real one-cell discontinuity.  Allowing the
+			-- validation pass to widen it to three cells moved the recorded edge outward and
+			-- caused every later source-qualified repair to leave the actual wall untouched.
 			for width = 1, max_width do
-				local b = width == 1 and next1 or width == 2 and next2 or next3
-				local v3 = width == 1 and next2 or width == 2 and next3 or next4
+				local b, v3
+				if width == 1 then b, v3 = n1, n2
+				elseif width == 2 then b, v3 = n2, n3
+				else b, v3 = n3, n4 end
 				if type(v0) == "number" and type(a) == "number" and type(b) == "number"
 					and type(v3) == "number" then
 					local low_before = a < b
@@ -1601,6 +1597,9 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 					local jump = math.abs(b - a)
 					local flank = math.max(math.abs(a - v0), math.abs(v3 - b), 1)
 					local distance = math.abs(perp - predicted)
+					-- Interpolated gaps must satisfy the identical directional, contrast, and flank
+					-- tests as stored candidates. Choosing an arbitrary stronger outward drop here
+					-- could extend a repaired strip to a neighbouring natural contour.
 					local direction_matches = low_before == track.low_before
 					if direction_matches and (wide_ring_only or points_to_edge)
 						and jump >= threshold and jump >= flank * 2
@@ -1611,16 +1610,12 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 					end
 				end
 			end
+			-- Samples are local to this read-only invocation. The next refinement call
+			-- observes any height writes made by a previously repaired track.
 			if perp < hi then
-				if max_width == 1 then
-					v0, a, next1, next2 = a, next1, next2,
-						at(track.axis, perp + 3, along)
-				else
-					v0, a, next1, next2, next3, next4 =
-						a, next1, next2, next3, next4,
-						at(track.axis, perp + 5, along)
-				end
-				refine_grid_reads = refine_grid_reads + 1
+				v0, a, n1 = a, n1, n2
+				if wide_ring_only then n2 = at(track.axis, perp + 3, along)
+				else n2, n3, n4 = n3, n4, at(track.axis, perp + 5, along) end
 			end
 		end
 		return best_perp, best_width
@@ -1716,350 +1711,9 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 		end
 	end
 
-	-- Apply the already-qualified destination translation with native grid arithmetic. The detector,
-	-- per-row refinement, offsets, translated half-plane, clamping, and later quintic feather remain
-	-- unchanged; only the broad `original + offset` loop crosses the Lua/native boundary once.
-	local function native_translate_track(selected, records)
-		if not native_translation.requested or #records == 0 then return false, "not requested" end
-		local NewComputeGrid = Global("NewComputeGrid")
-		local GridResample = Global("GridResample")
-		local GridAdd = Global("GridAdd")
-		local GridClamp = Global("GridClamp")
-		local GridRepack = Global("GridRepack")
-		local GridFill = Global("GridFill")
-		local IsComputeGrid = Global("IsComputeGrid")
-		local box_fn, point_fn = Global("box"), Global("point")
-		if type(NewComputeGrid) ~= "function" or type(GridResample) ~= "function"
-			or type(GridAdd) ~= "function" or type(GridClamp) ~= "function"
-			or type(GridRepack) ~= "function" or type(GridFill) ~= "function"
-			or type(IsComputeGrid) ~= "function" or type(box_fn) ~= "function"
-			or type(point_fn) ~= "function" or type(grid.new_instance) ~= "function"
-			or type(grid.copyrect) ~= "function" then
-			return false, "native destination translation API unavailable"
-		end
-		local before_edge = selected.edge == "left" or selected.edge == "top"
-		local edge0, edge1
-		local groups = {}
-		for _, record in ipairs(records) do
-			local start = before_edge and 0 or record.perp + record.width
-			local finish = before_edge and record.perp or selected.perp_n - 1
-			if start <= finish then
-				edge0 = edge0 and math.min(edge0, start) or start
-				edge1 = edge1 and math.max(edge1, finish) or finish
-				local key = tostring(start) .. ":" .. tostring(finish)
-				local group = groups[key]
-				if not group then
-					group = { start = start, finish = finish, records = {} }
-					groups[key] = group
-				end
-				group.records[#group.records + 1] = record
-			end
-		end
-		if not edge0 or not edge1 or edge0 > edge1 then return false, "empty translation band" end
-		local edge_span = edge1 - edge0 + 1
-		local local_w = selected.axis == "x" and edge_span or selected.along_n
-		local local_h = selected.axis == "x" and selected.along_n or edge_span
-		local fmt, bits = IsComputeGrid(grid)
-		if not fmt then return false, "destination height grid is not compute-backed" end
-		local owned, owned_set = {}, {}
-		local function own(value)
-			if not value then error("native translation grid allocation failed", 0) end
-			if not owned_set[value] then owned_set[value] = true; owned[#owned + 1] = value end
-			return value
-		end
-		local committed = false
-		local started = now_ms()
-		local ok, err = pcall(function()
-			local correction = own(NewComputeGrid(local_w, local_h, "f", 32))
-			GridFill(correction, 0)
-			for _, group in pairs(groups) do
-				local span = group.finish - group.start + 1
-				local line_w = selected.axis == "x" and 1 or selected.along_n
-				local line_h = selected.axis == "x" and selected.along_n or 1
-				local line = own(NewComputeGrid(line_w, line_h, "f", 32))
-				GridFill(line, 0)
-				for _, record in ipairs(group.records) do
-					if selected.axis == "x" then
-						line:set(0, record.along, record.offset)
-					else
-						line:set(record.along, 0, record.offset)
-					end
-				end
-				local expanded_w = selected.axis == "x" and span or selected.along_n
-				local expanded_h = selected.axis == "x" and selected.along_n or span
-				local expanded = own(GridResample(line, expanded_w, expanded_h, false))
-				local layer = own(NewComputeGrid(local_w, local_h, "f", 32))
-				GridFill(layer, 0)
-				local dx = selected.axis == "x" and group.start - edge0 or 0
-				local dy = selected.axis == "x" and 0 or group.start - edge0
-				layer:copyrect(expanded, box_fn(0, 0, expanded_w, expanded_h), point_fn(dx, dy))
-				GridAdd(correction, layer)
-				native_translation.groups = native_translation.groups + 1
-			end
-			local native_region = own(grid:new_instance(local_w, local_h))
-			local source_box = selected.axis == "x"
-				and box_fn(edge0, 0, edge1 + 1, selected.along_n)
-				or box_fn(0, edge0, selected.along_n, edge1 + 1)
-			native_region:copyrect(grid, source_box, point_fn(0, 0))
-			local result = own(GridRepack(native_region, "f", 32, true))
-			GridAdd(result, correction)
-			GridClamp(result, 0, mx)
-			local packed = own(GridRepack(result, fmt, bits, false, "clamp"))
-			grid:copyrect(packed, box_fn(0, 0, local_w, local_h),
-				selected.axis == "x" and point_fn(edge0, 0) or point_fn(0, edge0))
-			committed = true
-			native_translation.cells = native_translation.cells + local_w * local_h
-		end)
-		for index = #owned, 1, -1 do
-			local value = owned[index]
-			if value and type(value.free) == "function" then pcall(value.free, value) end
-		end
-		native_translation.ms = native_translation.ms + math.max(0, now_ms() - started)
-		if not ok then
-			if committed then error("native destination translation commit failed: " .. tostring(err), 0) end
-			return false, tostring(err)
-		end
-		native_translation.used = true
-		return true
-	end
-
-	-- Apply the exact slope-matched quintic join in native compact bands. Records sharing the same
-	-- join bounds are evaluated together. Four endpoint columns/rows supply the same local slopes as
-	-- feather_join; a sparse row mask limits each group to its refined records. All group corrections
-	-- accumulate off-grid and are committed in one copy, so failure before that point is scalar-safe.
-	local function native_feather_records(selected, records)
-		if not native_feather.requested or #records == 0 then return false, "not requested" end
-		local NewComputeGrid = Global("NewComputeGrid")
-		local GridResample = Global("GridResample")
-		local GridMulDivAdd = Global("GridMulDivAdd")
-		local GridAddMulDiv = Global("GridAddMulDiv")
-		local GridAdd = Global("GridAdd")
-		local GridClamp = Global("GridClamp")
-		local GridRepack = Global("GridRepack")
-		local GridFill = Global("GridFill")
-		local IsComputeGrid = Global("IsComputeGrid")
-		local box_fn, point_fn = Global("box"), Global("point")
-		if type(NewComputeGrid) ~= "function" or type(GridResample) ~= "function"
-			or type(GridMulDivAdd) ~= "function" or type(GridAddMulDiv) ~= "function"
-			or type(GridAdd) ~= "function" or type(GridClamp) ~= "function"
-			or type(GridRepack) ~= "function" or type(GridFill) ~= "function"
-			or type(IsComputeGrid) ~= "function" or type(box_fn) ~= "function"
-			or type(point_fn) ~= "function" or type(grid.new_instance) ~= "function"
-			or type(grid.copyrect) ~= "function" then
-			return false, "native destination feather API unavailable"
-		end
-
-		local before_edge = selected.edge == "left" or selected.edge == "top"
-		local feather_weight_scale = 1048576
-		local groups, edge0, edge1 = {}, nil, nil
-		for _, record in ipairs(records) do
-			local lo, hi
-			if before_edge then
-				lo = math.max(outer_guard + 1, record.perp - 6)
-				hi = math.min(selected.perp_n - 2, record.perp + record.width + 12)
-			else
-				lo = math.max(1, record.perp - 12)
-				hi = math.min(selected.perp_n - outer_guard - 2, record.perp + record.width + 6)
-			end
-			if hi - lo >= 4 then
-				edge0 = edge0 and math.min(edge0, lo) or lo
-				edge1 = edge1 and math.max(edge1, hi) or hi
-				local key = tostring(lo) .. ":" .. tostring(hi)
-				local group = groups[key]
-				if not group then
-					group = { lo = lo, hi = hi, records = {}, along0 = record.along,
-						along1 = record.along }
-					groups[key] = group
-				end
-				group.records[#group.records + 1] = record
-				group.along0 = math.min(group.along0, record.along)
-				group.along1 = math.max(group.along1, record.along)
-			end
-		end
-		if not edge0 or not edge1 or edge0 > edge1 then return false, "empty feather band" end
-		local fmt, bits = IsComputeGrid(grid)
-		if not fmt then return false, "destination height grid is not compute-backed" end
-		local edge_span = edge1 - edge0 + 1
-		local full_w = selected.axis == "x" and edge_span or selected.along_n
-		local full_h = selected.axis == "x" and selected.along_n or edge_span
-		local owned, owned_set = {}, {}
-		local function own(value)
-			if not value then error("native feather grid allocation failed", 0) end
-			if not owned_set[value] then owned_set[value] = true; owned[#owned + 1] = value end
-			return value
-		end
-		local function release_from(first)
-			for index = #owned, first, -1 do
-				local value = owned[index]
-				if value and type(value.free) == "function" then pcall(value.free, value) end
-				owned_set[value] = nil
-				owned[index] = nil
-			end
-		end
-		local committed = false
-		local started = now_ms()
-		local ok, err = pcall(function()
-			local correction = own(NewComputeGrid(full_w, full_h, "f", 32))
-			GridFill(correction, 0)
-			for _, group in pairs(groups) do
-				local retained = #owned + 1
-				local span = group.hi - group.lo
-				local along_span = group.along1 - group.along0 + 1
-				local local_w = selected.axis == "x" and span + 1 or along_span
-				local local_h = selected.axis == "x" and along_span or span + 1
-				local extended_w = selected.axis == "x" and span + 3 or along_span
-				local extended_h = selected.axis == "x" and along_span or span + 3
-				local source_native = own(grid:new_instance(extended_w, extended_h))
-				local source_box = selected.axis == "x"
-					and box_fn(group.lo - 1, group.along0, group.hi + 2, group.along1 + 1)
-					or box_fn(group.along0, group.lo - 1, group.along1 + 1, group.hi + 2)
-				source_native:copyrect(grid, source_box, point_fn(0, 0))
-				local source_extended = own(GridRepack(source_native, "f", 32, true))
-				local source = own(NewComputeGrid(local_w, local_h, "f", 32))
-				local central_box = selected.axis == "x"
-					and box_fn(1, 0, span + 2, along_span)
-					or box_fn(0, 1, along_span, span + 2)
-				source:copyrect(source_extended, central_box, point_fn(0, 0))
-
-				local function endpoint_line(cross)
-					local line_w = selected.axis == "x" and 1 or along_span
-					local line_h = selected.axis == "x" and along_span or 1
-					local line = own(NewComputeGrid(line_w, line_h, "f", 32))
-					local relative = cross - group.lo + 1
-					local endpoint_box = selected.axis == "x"
-						and box_fn(relative, 0, relative + 1, along_span)
-						or box_fn(0, relative, along_span, relative + 1)
-					line:copyrect(source_extended, endpoint_box, point_fn(0, 0))
-					return line
-				end
-
-				local v0, v0_prev = endpoint_line(group.lo), endpoint_line(group.lo - 1)
-				local v1, v1_next = endpoint_line(group.hi), endpoint_line(group.hi + 1)
-				local slope0, slope1 = own(v0:clone()), own(v1_next:clone())
-				GridAddMulDiv(slope0, v0_prev, -1, 1)
-				GridAddMulDiv(slope1, v1, -1, 1)
-				local base0 = own(GridResample(v0, local_w, local_h, false))
-				local base1 = own(GridResample(v1, local_w, local_h, false))
-				local slope0_full = own(GridResample(slope0, local_w, local_h, false))
-				local slope1_full = own(GridResample(slope1, local_w, local_h, false))
-
-				local distance_seed_w = selected.axis == "x" and span + 1 or 1
-				local distance_seed_h = selected.axis == "x" and 1 or span + 1
-				local distance0_seed = own(NewComputeGrid(distance_seed_w, distance_seed_h, "f", 32))
-				local distance1_seed = own(NewComputeGrid(distance_seed_w, distance_seed_h, "f", 32))
-				local weight_seed = own(NewComputeGrid(distance_seed_w, distance_seed_h, "f", 32))
-				for distance = 0, span do
-					local sx, sy = selected.axis == "x" and distance or 0,
-						selected.axis == "x" and 0 or distance
-					local t = (distance + 0.0) / span
-					local smooth = t * t * t * (t * (t * 6 - 15) + 10)
-					distance0_seed:set(sx, sy, distance)
-					-- Compute-grid setters require integers even for f32 storage, and a NEGATIVE integer
-					-- is stored as its unsigned 32-bit reinterpretation (measured live: -20 becomes
-					-- 4294967276). Every Lua-side seed must therefore be non-negative. The far anchor's
-					-- distance is seeded as (span - distance) and its sign is applied natively below.
-					-- The former (distance - span) seed made base1 explode and the clamp then wrote the
-					-- grid maximum across the whole join band: the flat right/bottom boundary plateau.
-					distance1_seed:set(sx, sy, span - distance)
-					-- A 20-bit fixed-point weight keeps the maximum interpolation error far below one
-					-- height unit.
-					weight_seed:set(sx, sy,
-						math.floor(smooth * feather_weight_scale + 0.5))
-				end
-				local distance0 = own(GridResample(distance0_seed, local_w, local_h, false))
-				local distance1 = own(GridResample(distance1_seed, local_w, local_h, false))
-				local weight = own(GridResample(weight_seed, local_w, local_h, false))
-				GridMulDivAdd(slope0_full, distance0, 1, 0)
-				GridAdd(base0, slope0_full)
-				GridMulDivAdd(slope1_full, distance1, 1, 0)
-				-- base1 = v1 + slope1 * (distance - span) = v1 - slope1 * (span - distance)
-				GridAddMulDiv(base1, slope1_full, -1, 1)
-				local target = own(base1:clone())
-				GridAddMulDiv(target, base0, -1, 1)
-				GridMulDivAdd(target, weight, feather_weight_scale, 0)
-				GridAdd(target, base0)
-
-				local mask_line_w = selected.axis == "x" and 1 or along_span
-				local mask_line_h = selected.axis == "x" and along_span or 1
-				local mask_line = own(NewComputeGrid(mask_line_w, mask_line_h, "f", 32))
-				GridFill(mask_line, 0)
-				for _, record in ipairs(group.records) do
-					if selected.axis == "x" then
-						mask_line:set(0, record.along - group.along0, 1)
-					else
-						mask_line:set(record.along - group.along0, 0, 1)
-					end
-				end
-				local mask = own(GridResample(mask_line, local_w, local_h, false))
-				local delta = own(target:clone())
-				GridAddMulDiv(delta, source, -1, 1)
-				GridMulDivAdd(delta, mask, 1, 0)
-				-- copyrect into a LARGER destination converts through an unsigned integer path: a
-				-- negative f32 value lands as its 32-bit two's-complement magnitude (measured live:
-				-- -111 became 4294967185; same-size copies stay exact). A legitimate join lowers
-				-- cells, so split the correction into its non-negative parts, copy each into the
-				-- full-band layer, and recombine natively. This was the remaining boundary plateau:
-				-- every negative join delta became ~4.29e9 and the clamp wrote the grid maximum.
-				local delta_positive = own(delta:clone())
-				GridClamp(delta_positive, 0, 16777216)
-				local delta_negative = own(delta:clone())
-				GridMulDivAdd(delta_negative, -1, 1, 0)
-				GridClamp(delta_negative, 0, 16777216)
-				local layer = own(NewComputeGrid(full_w, full_h, "f", 32))
-				local dx = selected.axis == "x" and group.lo - edge0 or group.along0
-				local dy = selected.axis == "x" and group.along0 or group.lo - edge0
-				GridFill(layer, 0)
-				layer:copyrect(delta_positive, box_fn(0, 0, local_w, local_h), point_fn(dx, dy))
-				GridAdd(correction, layer)
-				GridFill(layer, 0)
-				layer:copyrect(delta_negative, box_fn(0, 0, local_w, local_h), point_fn(dx, dy))
-				GridAddMulDiv(correction, layer, -1, 1)
-				native_feather.groups = native_feather.groups + 1
-				native_feather.cells = native_feather.cells + local_w * local_h
-				release_from(retained)
-			end
-
-			local region_native = own(grid:new_instance(full_w, full_h))
-			local region_box = selected.axis == "x"
-				and box_fn(edge0, 0, edge1 + 1, selected.along_n)
-				or box_fn(0, edge0, selected.along_n, edge1 + 1)
-			region_native:copyrect(grid, region_box, point_fn(0, 0))
-			local result = own(GridRepack(region_native, "f", 32, true))
-			GridAdd(result, correction)
-			GridMulDivAdd(result, 1, 1, 1, 2)
-			GridClamp(result, 0, mx)
-			local packed = own(GridRepack(result, fmt, bits, false, "clamp"))
-			committed = true
-			grid:copyrect(packed, box_fn(0, 0, full_w, full_h),
-				selected.axis == "x" and point_fn(edge0, 0) or point_fn(0, edge0))
-		end)
-		release_from(1)
-		native_feather.ms = native_feather.ms + math.max(0, now_ms() - started)
-		if not ok then
-			if committed then error("native destination feather commit failed: " .. tostring(err), 0) end
-			return false, tostring(err)
-		end
-		native_feather.used = true
-		native_feather.records = native_feather.records + #records
-		return true
-	end
-
 	local pause = Global("PauseInfiniteLoopDetection")
 	local resume = Global("ResumeInfiniteLoopDetection")
 	if type(pause) == "function" then pcall(pause, "SBMInternalHeightStepRepair") end
-	local prepare_status = { pcall(native_discovery.prepare) }
-	if not prepare_status[1] then
-		native_discovery.used = false
-		native_discovery.fallback = true
-		native_discovery.error = tostring(prepare_status[2])
-		native_discovery.indexes = nil
-		native_discovery.bands = 0
-		native_discovery.indexed_cells = 0
-		native_discovery.enumerated = 0
-		native_discovery.survivors = 0
-		native_discovery.sampled_rows = 0
-		native_discovery.compaction_copies = 0
-	end
 	local ok_repair, repair_err = pcall(function()
 		-- X scans catch left/right edge-facing walls; transposed Y scans catch top/bottom walls.
 		-- Keep v839's full-resolution near-edge pass, then coarsely discover paths in the rest of
@@ -2077,12 +1731,14 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 					perp_n - near_margin - 3, wide_sample_step)
 			end
 		end
-		local collect_started_ms = now_ms()
+		local phase_started = ticks()
 		collect_ring("x", w, h, "left", "right")
 		collect_ring("y", h, w, "top", "bottom")
-		phase_ms.collect = math.max(0, now_ms() - collect_started_ms)
+		discovery_stats.discovery_ms = ticks() - phase_started
+		phase_started = ticks()
+		if discovery_error then return end -- No qualification or height writes on failure.
+		if refinement_guide then discovery_stats.refinement = refinement_guide.stats end
 
-		local qualify_started_ms = now_ms()
 		local qualified = {}
 		for _, track in ipairs(tracks) do
 			local coarse_span = track.last_along - track.first_along + 1
@@ -2126,18 +1782,82 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 				qualified[#qualified + 1] = track
 			end
 		end
-		phase_ms.qualify = math.max(0, now_ms() - qualify_started_ms)
+		discovery_stats.qualification_ms = ticks() - phase_started
 		if #qualified == 0 then return end
-		table.sort(qualified, function(a, b) return a.score > b.score end)
+		if not wide_ring_only then
+			-- Where two vanilla seam lines run side by side (about eleven cells apart), repair the
+			-- one deeper inside the map first. Its translation lifts both sides of the outer seam
+			-- and its join stops short of it; the outer join then only smooths an inner seam
+			-- that is already repaired. The other way round, the outer join ramped the inner seam
+			-- in some rows and the inner track lifted it in the next (17S11W: 569 units).
+			for _, track in ipairs(qualified) do
+				local counts, perps, line, best = {}, {}, nil, -1
+				for _, point in ipairs(track.points) do
+					if not counts[point.perp] then perps[#perps + 1] = point.perp end
+					counts[point.perp] = (counts[point.perp] or 0) + 1
+				end
+				table.sort(perps)
+				for _, perp in ipairs(perps) do
+					local pair = counts[perp] + (counts[perp + 1] or 0)
+					if pair > best then line, best = perp, pair end
+				end
+				track.line = line
+				track.depth = (track.edge == "left" or track.edge == "top") and line
+					or track.perp_n - 1 - line
+			end
+			table.sort(qualified, function(a, b)
+				if a.depth ~= b.depth then return a.depth > b.depth end
+				return a.score > b.score
+			end)
+			-- Resampling puts a vanilla seam in the same destination cells in every row, but the
+			-- contrast test picks among equally good cells: about half the rows chose 8159-8162 and
+			-- half 8160-8163, which shifted the translated strip and the join band by a cell from
+			-- row to row and left streaks of up to 255 units across repaired strips. Translate and
+			-- join every row of a seam line with one span, the smallest one containing the spans
+			-- that at least a tenth of its on-line detections use (tracks on one line share it).
+			local groups, order = {}, {}
+			for _, track in ipairs(qualified) do
+				local key = track.axis .. ":" .. track.edge .. ":" .. track.line
+				local group = groups[key]
+				if not group then
+					group = { n = 0, starts = {}, ends = {} }
+					groups[key] = group
+					order[#order + 1] = key
+				end
+				for _, point in ipairs(track.points) do
+					if point.perp >= track.line - 1 and point.perp <= track.line + 2 then
+						local e = point.perp + point.width
+						group.n = group.n + 1
+						group.starts[point.perp] = (group.starts[point.perp] or 0) + 1
+						group.ends[e] = (group.ends[e] or 0) + 1
+					end
+				end
+				track.span_group = group
+			end
+			for _, key in ipairs(order) do
+				local group = groups[key]
+				for perp, count in pairs(group.starts) do
+					if count * 10 >= group.n and (not group.first or perp < group.first) then
+						group.first = perp
+					end
+				end
+				for e, count in pairs(group.ends) do
+					if count * 10 >= group.n and (not group.last or e > group.last) then
+						group.last = e
+					end
+				end
+			end
+		else
+			table.sort(qualified, function(a, b) return a.score > b.score end)
+		end
 		-- The length/density/average/max gate above reduces the first multi-cell attempt's 1,249
 		-- fragments to a small coherent boundary cohort. Keep all of those tracks: a
 		-- second relative-score cutoff discarded a real bottom segment and left a 1,171-cell wall.
 		selected_tracks = qualified
+		phase_started = ticks()
 
-		local apply_started_ms = now_ms()
 		for _, selected in ipairs(selected_tracks) do
 			-- Fill short detection gaps so the translated region cannot retain isolated wall stripes.
-			local expand_started_ms = now_ms()
 			local points = {}
 			local first_point = selected.points[1]
 			if first_point and selected.sample_step > 1 then
@@ -2179,12 +1899,10 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 					}
 				end
 			end
-			phase_ms.point_expand = phase_ms.point_expand
-				+ math.max(0, now_ms() - expand_started_ms)
 
-			local modified, detected, guard_skipped = 0, 0, 0
+			local modified, detected, extended = 0, 0, 0
+			local translation_rows = {}
 			local min_offset, max_offset
-			local translation_records = {}
 			for _, point in ipairs(points) do
 				local along = point.along
 				local perp, width = refine_step(selected, along, point.perp)
@@ -2198,18 +1916,7 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 					local high_perp = selected.low_before and perp + width or perp
 					local low = at(selected.axis, low_perp, along)
 					local high = at(selected.axis, high_perp, along)
-					-- The join band below is clamped away from the physical edge guard. When that
-					-- clamp would leave the step itself outside the band, the join's far anchor
-					-- straddles the step and extrapolates the raw discontinuity as a slope (measured
-					-- live: slope 1422 per cell, far-anchor minima near 5000 -- a trench thousands of
-					-- units deep). Such a record lies within outer_guard + width cells of the edge,
-					-- inside the resample smear of the physical boundary; leave it exactly as resampled.
-					local join_contains_step = wide_ring_only
-						or (before_edge and perp >= outer_guard + 1)
-						or (not before_edge and perp + width <= selected.perp_n - outer_guard - 2)
-					if not join_contains_step then
-						guard_skipped = guard_skipped + 1
-					elseif type(low) == "number" and type(high) == "number" and high > low then
+					if type(low) == "number" and type(high) == "number" and high > low then
 						local offset = high - low
 						min_offset = not min_offset and offset or math.min(min_offset, offset)
 						max_offset = not max_offset and offset or math.max(max_offset, offset)
@@ -2218,91 +1925,153 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 						-- RepairQualifiedSourceHeightSteps after this detector returns; the immediate
 						-- physical-edge path below retains v839's destination behavior.
 						if not wide_ring_only then
-							translation_records[#translation_records + 1] = {
-								along = along, perp = perp, width = width, offset = offset,
-							}
+							-- Translate the low region. The feather below then replaces the inherited
+							-- resampling ramp and a few samples on both sides with a slope-matched join.
+							local perp0 = before_edge and 0 or perp + width
+							local perp1 = before_edge and perp or selected.perp_n - 1
+							local row = { along = along, lo = perp0, hi = perp1, offset = offset,
+								perp = perp, width = width, low_perp = low_perp, high_perp = high_perp }
+							translation_rows[#translation_rows + 1] = row
+							row.join_lo, row.join_hi = join_range(selected, perp, width, low_perp)
 						end
 					end
 				end
 			end
-			if not wide_ring_only and #translation_records > 0 then
-				local native_ok, native_error = native_translate_track(selected, translation_records)
-				if not native_ok and native_error ~= "not requested" then
-					native_translation.fallback = true
-					native_translation.error = tostring(native_error)
+			-- A vanilla seam stays on one grid line, which resampling spreads over two adjacent cells.
+			-- A steep natural slope passes the three-cell contrast test too (its jump is three
+			-- flanks), so a track can wander off its seam onto one, and some short tracks follow
+			-- nothing else. At 39S130W's right edge the off-line tail of a 3,797-row seam also
+			-- smeared the stronger seam beside it in alternate rows: walls of up to 1,873 units.
+			-- Translate only the rows on the track's dominant line pair; the rows between them are
+			-- filled below, and a track whose line alone no longer qualifies is left untouched.
+			if not wide_ring_only and #translation_rows > 0 then
+				local counts, perps, line, best = {}, {}, nil, -1
+				for _, row in ipairs(translation_rows) do
+					if not counts[row.perp] then perps[#perps + 1] = row.perp end
+					counts[row.perp] = (counts[row.perp] or 0) + 1
 				end
-				local feather_native_ok, feather_native_error = false, "translation unavailable"
-				if native_ok then
-					feather_native_ok, feather_native_error =
-						native_feather_records(selected, translation_records)
-					if not feather_native_ok and feather_native_error ~= "not requested" then
-						native_feather.fallback = true
-						native_feather.error = tostring(feather_native_error)
-					end
+				table.sort(perps)
+				for _, perp in ipairs(perps) do
+					local pair = counts[perp] + (counts[perp + 1] or 0)
+					if pair > best then line, best = perp, pair end
 				end
-				for _, record in ipairs(translation_records) do
+				local kept = {}
+				for _, row in ipairs(translation_rows) do
+					if row.perp >= line - 1 and row.perp <= line + 2 then kept[#kept + 1] = row end
+				end
+				local min_count = math.max(8, math.max(96, math.floor(selected.along_n / 50)))
+				local span = #kept > 0 and kept[#kept].along - kept[1].along + 1 or 0
+				if #kept < min_count or (#kept + 0.0) / span < 0.95 then kept = {} end
+				selected.off_line = #translation_rows - #kept
+				translation_rows = kept
+				local group = selected.span_group
+				if #translation_rows > 0 and group and group.first and group.last then
+					local perp, width = group.first, group.last - group.first
 					local before_edge = selected.edge == "left" or selected.edge == "top"
-					local perp0 = before_edge and 0 or record.perp + record.width
-					local perp1 = before_edge and record.perp or selected.perp_n - 1
-					if native_ok then
-						modified = modified + math.max(0, perp1 - perp0 + 1)
-					else
-						for p = perp0, perp1 do
-							local original = at(selected.axis, p, record.along)
-							if type(original) == "number" then
-								put(selected.axis, p, record.along,
-									math.min(mx, original + record.offset))
-								modified = modified + 1
-							end
-						end
-					end
-					local join_lo, join_hi
-					if before_edge then
-						join_lo = math.max(outer_guard + 1, record.perp - 6)
-						join_hi = math.min(selected.perp_n - 2,
-							record.perp + record.width + 12)
-					else
-						join_lo = math.max(1, record.perp - 12)
-						join_hi = math.min(selected.perp_n - outer_guard - 2,
-							record.perp + record.width + 6)
-					end
-					if feather_native_ok then
-						modified = modified + math.max(0, join_hi - join_lo - 1)
-					else
-						modified = modified + feather_join(
-							selected.axis, record.along, join_lo, join_hi)
+					local low_perp = selected.low_before and perp or perp + width
+					local high_perp = selected.low_before and perp + width or perp
+					local join_lo, join_hi = join_range(selected, perp, width, low_perp)
+					for i, row in ipairs(translation_rows) do
+						local low = at(selected.axis, low_perp, row.along)
+						local high = at(selected.axis, high_perp, row.along)
+						translation_rows[i] = { along = row.along,
+							lo = before_edge and 0 or perp + width,
+							hi = before_edge and perp or selected.perp_n - 1,
+							offset = (type(low) == "number" and type(high) == "number") and high - low or 0,
+							perp = perp, width = width, low_perp = low_perp, high_perp = high_perp,
+							join_lo = join_lo, join_hi = join_hi }
 					end
 				end
-				register_translation_writes(selected, translation_records)
+			end
+			if #translation_rows > 0 then
+				-- Refinement and joins read only their own along-row. Batch translations
+				-- within this selected track, then finish every original join before the
+				-- next track can refine against the live, already-repaired grid.
+				-- A row whose span is not a step there (rare) keeps the join alone, below.
+				local raised, level = {}, {}
+				for _, row in ipairs(translation_rows) do
+					if row.offset > 0 then raised[#raised + 1] = row else level[#level + 1] = row end
+				end
+				local call_ok, count, err = pcall(TranslateHeightTrack, discovery_api, grid, selected.axis,
+					selected.edge == "left" or selected.edge == "top", raised, mx)
+				if not call_ok or not count then
+					translation_error = tostring(call_ok and err or count); return
+				end
+				modified = modified + count
+				for _, row in ipairs(raised) do
+					modified = modified + feather_join(selected.axis, row.along, row.join_lo, row.join_hi)
+					-- Include the whole possible join, even when clipping/no-op values made
+					-- fewer writes. Never reuse pre-write exclusions for a later crossing track.
+					refinement_guide.RegisterWrite(selected.axis, row.along,
+						math.min(row.lo, row.join_lo + 1), math.max(row.hi, row.join_hi - 1))
+				end
+				for _, row in ipairs(level) do
+					modified = modified + blend_row(selected, row.along, row, 0, 1)
+				end
+				-- The contrast test loses a fading seam while it is still about a threshold high, and
+				-- skips rows where it dips inside the track (as does the line test above). Stopping
+				-- the translation there left a perpendicular wall across the edge strip (39S130W A0:
+				-- 289 units, every track end on that map 190-280). Follow the seam's live jump at the
+				-- nearest translated row's position instead: repair skipped rows fully; beyond each
+				-- end keep the full repair while the seam stays above half the threshold (one taper
+				-- at most), then blend it out over another taper. Away from the track the offset
+				-- only ever shrinks; where it reaches zero the join still fades out on schedule, as
+				-- stopping there left a wall of its own.
+				local first, last = translation_rows[1], translation_rows[#translation_rows]
+				local taper = math.min(32, math.max(16, math.floor((last.along - first.along + 1) / 6)))
+				for i = 2, #translation_rows do
+					local a, b = translation_rows[i - 1], translation_rows[i]
+					for along = a.along + 1, b.along - 1 do
+						local near = along - a.along <= b.along - along and a or b
+						local offset = math.min(live_jump(selected, near, along), math.max(a.offset, b.offset))
+						modified = modified + blend_row(selected, along, near, math.max(0, offset), 1)
+						extended = extended + 1
+					end
+				end
+				for _, dir in ipairs({ -1, 1 }) do
+					local row = dir < 0 and first or last
+					local offset, fade_from = row.offset, nil
+					for k = 1, 2 * taper do
+						local along = row.along + dir * k
+						if along < 0 or along >= selected.along_n then break end
+						offset = math.min(offset, math.max(0, live_jump(selected, row, along)))
+						if not fade_from and (k > taper or offset * 2 < threshold) then fade_from = k - 1 end
+						local alpha = fade_from and 1 - quintic((k - fade_from) / (taper + 0.0)) or 1
+						if alpha <= 0 then break end
+						modified = modified + blend_row(selected, along, row, offset, alpha)
+						extended = extended + 1
+					end
+				end
 			end
 			selected.modified = modified
+			selected.extended = extended
 			selected.detected = detected
 			selected.min_offset = min_offset
 			selected.max_offset = max_offset
-			selected.guard_skipped = guard_skipped
 		end
-		phase_ms.apply = math.max(0, now_ms() - apply_started_ms)
 		selected_tracks[1].qualified = #qualified
+		discovery_stats.application_ms = ticks() - phase_started
 	end)
 	if type(resume) == "function" then pcall(resume, "SBMInternalHeightStepRepair") end
-	phase_ms.total = math.max(0, now_ms() - wrapper_started_ms)
+	if translation_error then
+		return false, { reason = "native crease translation failed", error = translation_error,
+			error_stage = "native crease translation" }, nil, discovery_stats
+	end
+	if discovery_error then
+		return false, { reason = "native crease discovery failed", error = discovery_error }, nil, discovery_stats
+	end
 	if not ok_repair then
-		return false, native_discovery.decorate({
-			reason = tostring(repair_err), threshold = threshold, min = mn, max = mx,
-			scan_grid_reads = scan_grid_reads, legacy_scan_grid_reads = legacy_scan_grid_reads,
-			rolling_refine = rolling_refine, refine_calls = refine_calls,
-			refine_grid_reads = refine_grid_reads,
-			legacy_refine_grid_reads = legacy_refine_grid_reads,
-		})
+		return false, { reason = tostring(repair_err), threshold = threshold, min = mn, max = mx }
 	end
 
-	local modified, detected, guard_skipped = 0, 0, 0
+	local modified, detected, extended, off_line = 0, 0, 0, 0
 	local edges, axes = {}, {}
 	local min_offset, max_offset
 	for _, selected in ipairs(selected_tracks) do
 		modified = modified + (selected.modified or 0)
 		detected = detected + (selected.detected or 0)
-		guard_skipped = guard_skipped + (selected.guard_skipped or 0)
+		extended = extended + (selected.extended or 0)
+		off_line = off_line + (selected.off_line or 0)
 		edges[#edges + 1] = selected.edge
 		axes[#axes + 1] = selected.axis
 		if selected.min_offset then
@@ -2313,21 +2082,17 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 		end
 	end
 	if (wide_ring_only and detected <= 0) or (not wide_ring_only and modified <= 0) then
-		return false, native_discovery.decorate({
+		return false, {
 			reason = "no edge-facing outer-ring step", threshold = threshold,
 			edge_margin = wide_ring_only and edge_margin or near_margin,
-			outer_guard = outer_guard, candidates = #tracks, guard_skipped = guard_skipped,
+			outer_guard = outer_guard, candidates = #tracks,
 			left_tracks = track_counts.left, right_tracks = track_counts.right,
 			top_tracks = track_counts.top, bottom_tracks = track_counts.bottom,
-			min = mn, max = mx, scan_grid_reads = scan_grid_reads,
-			legacy_scan_grid_reads = legacy_scan_grid_reads,
-			rolling_refine = rolling_refine, refine_calls = refine_calls,
-			refine_grid_reads = refine_grid_reads,
-			legacy_refine_grid_reads = legacy_refine_grid_reads,
-		})
+			min = mn, max = mx,
+		}, nil, discovery_stats
 	end
 	local primary = selected_tracks[1]
-	return true, native_discovery.decorate({
+	return true, {
 		reason = wide_ring_only
 			and "vanilla outer-ring steps qualified for pre-resample repair"
 			or "destination edge lower regions translated with slope-matched feathered joins",
@@ -2337,17 +2102,12 @@ local function RepairInternalHeightStep(grid, wide_ring_only)
 		first_along = primary.first_along, last_along = primary.last_along,
 		edge_perp = primary.last_perp, rows = primary.count,
 		repairs = #selected_tracks, qualified = primary.qualified,
-		modified = modified, detected = detected, guard_skipped = guard_skipped,
-		candidates = #tracks,
+		modified = modified, detected = detected, extended = extended, off_line = off_line,
 		min_offset = min_offset, max_offset = max_offset,
 		left_tracks = track_counts.left, right_tracks = track_counts.right,
 		top_tracks = track_counts.top, bottom_tracks = track_counts.bottom,
-		min = mn, max = mx, scan_grid_reads = scan_grid_reads,
-		legacy_scan_grid_reads = legacy_scan_grid_reads,
-		rolling_refine = rolling_refine, refine_calls = refine_calls,
-		refine_grid_reads = refine_grid_reads,
-		legacy_refine_grid_reads = legacy_refine_grid_reads,
-	}), selected_tracks
+		min = mn, max = mx,
+	}, selected_tracks, discovery_stats
 end
 
 -- Repair already-qualified outer-ring creases on the vanilla grid, before interpolation can
@@ -2504,6 +2264,390 @@ local function RepairQualifiedSourceHeightSteps(grid, source_tracks)
 	}
 end
 
+-- Vanilla keeps a 1,024-cell unplayable border, and some vanilla height fields carry a straight
+-- one-cell seam a few cells inside the physical edge. The expanded map is playable to its edge.
+-- The destination pass translates only long seams whose low side faces the edge, so shorter pieces
+-- and raised edge strips on the same seam lines stayed as straight ridges (49N28E, sector A0: a
+-- strip 300 units proud at depth 7 over 52 rows, on the line of a 1,650-row lowered seam).
+-- Find those pieces at vanilla resolution, where the seam is still one cell wide, and bend only
+-- the narrow edge-side strip onto the inner surface: height and slope match at the seam, the
+-- slope change fades out by the physical edge, and every inner cell stays exactly vanilla. A
+-- piece qualifies only on an exactly grid-aligned line that also carries a long seam, so ordinary
+-- cliffs never match. Seams the destination pass already repairs are left to it unchanged.
+local function RepairNearEdgeSourceSeams(api, grid)
+	local math, type, ipairs, pairs, table = math, type, ipairs, pairs, table
+	if type(api) ~= "table" or type(api.GridMinMax) ~= "function" or not grid
+		or type(grid.size) ~= "function" or type(grid.get) ~= "function"
+		or type(grid.set) ~= "function" then
+		return false, { reason = "height-grid access unavailable" }
+	end
+	local w, h = grid:size()
+	local mn, mx = api.GridMinMax(grid)
+	if type(w) ~= "number" or type(h) ~= "number" or math.min(w, h) < 64
+		or type(mn) ~= "number" or type(mx) ~= "number" or mx <= mn then
+		return false, { reason = "height grid unavailable" }
+	end
+	local relief = mx - mn
+	-- The limits of RepairInternalHeightStep: its source-pass contrast threshold, its destination
+	-- threshold and span (to recognise seams that pass repairs), its guard and near band.
+	local threshold = math.max(128, math.floor(relief * 0.002 + 0.5))
+	local destination_threshold = math.max(256, math.floor(relief * 0.005 + 0.5))
+	local outer_guard = math.min(8, math.max(2, math.floor(math.min(w, h) / 1024)))
+	local near_margin = math.min(64, math.max(8, math.floor(math.min(w, h) / 192)))
+	local min_rows, max_gap = 16, 4
+	local report = { threshold = threshold, candidates = 0, pieces = 0, qualified = 0,
+		ends = 0, rows = 0, modified = 0 }
+	local pieces, line_hits = {}, {}
+	local function scan(axis, edge, perp0, perp1)
+		local along_n = axis == "x" and h or w
+		local rows, detail, offers = BuildHeightStepDiscoveryIndex(api, grid, axis, perp0, perp1,
+			along_n, 1, 1, threshold, true)
+		if not rows then return tostring(detail) end
+		report.candidates = report.candidates + (detail.candidates or 0)
+		local alongs, open = {}, {}
+		for along in pairs(offers) do alongs[#alongs + 1] = along end
+		table.sort(alongs)
+		local function close(run)
+			-- Isolated hits are ordinary relief; only coherent runs support a seam line.
+			if run.count >= 4 then
+				local key = edge .. ":" .. run.perp
+				line_hits[key] = (line_hits[key] or 0) + run.count
+			end
+			if run.count >= min_rows then pieces[#pieces + 1] = run end
+		end
+		for _, along in ipairs(alongs) do
+			local perps = {}
+			for perp in pairs(offers[along]) do perps[#perps + 1] = perp end
+			table.sort(perps)
+			for _, perp in ipairs(perps) do
+				local jump = offers[along][perp][1]
+				if jump then
+					local run = open[perp]
+					if run and (along - run.last > max_gap or (jump > 0) ~= run.low_before) then
+						close(run); run = nil
+					end
+					if not run then
+						run = { axis = axis, edge = edge, perp = perp, along_n = along_n,
+							perp_n = axis == "x" and w or h, first = along, last = along,
+							count = 0, sum = 0, max = 0, low_before = jump > 0 }
+						open[perp] = run
+					end
+					run.last, run.count = along, run.count + 1
+					run.sum = run.sum + math.abs(jump)
+					run.max = math.max(run.max, math.abs(jump))
+				end
+			end
+		end
+		local keys = {}
+		for perp in pairs(open) do keys[#keys + 1] = perp end
+		table.sort(keys)
+		for _, perp in ipairs(keys) do close(open[perp]) end
+	end
+	for _, band in ipairs({
+		{ "x", "left", outer_guard, near_margin },
+		{ "x", "right", w - near_margin - 2, w - outer_guard - 3 },
+		{ "y", "top", outer_guard, near_margin },
+		{ "y", "bottom", h - near_margin - 2, h - outer_guard - 3 },
+	}) do
+		local failure = scan(band[1], band[2], band[3], band[4])
+		if failure then
+			report.reason, report.error = "near-edge seam discovery failed", failure
+			return false, report
+		end
+	end
+	report.pieces = #pieces
+
+	local qualified, lines, destination_pieces = {}, {}, {}
+	for _, piece in ipairs(pieces) do
+		local span = piece.last - piece.first + 1
+		local dense = (piece.count + 0.0) / span
+		local average = (piece.sum + 0.0) / piece.count
+		local before_edge = piece.edge == "left" or piece.edge == "top"
+		local low_faces_edge = piece.low_before == before_edge
+		local min_span = math.max(96, math.floor(piece.along_n / 50))
+		local destination_repairs = low_faces_edge and span >= min_span
+			and average >= destination_threshold * 1.25
+		if destination_repairs then destination_pieces[#destination_pieces + 1] = piece end
+		if dense >= 0.9 and average >= threshold * 1.25 and piece.max >= threshold * 1.75
+			and (line_hits[piece.edge .. ":" .. piece.perp] or 0) >= min_span
+			and not destination_repairs then
+			piece.average = math.floor(average + 0.5)
+			qualified[#qualified + 1] = piece
+		end
+	end
+	local edge_order = { left = 1, right = 2, top = 3, bottom = 4 }
+	table.sort(qualified, function(a, b)
+		if a.edge ~= b.edge then return edge_order[a.edge] < edge_order[b.edge] end
+		if a.perp ~= b.perp then return a.perp < b.perp end
+		return a.first < b.first
+	end)
+	report.qualified = #qualified
+
+	local function at(axis, perp, along)
+		if axis == "x" then return grid:get(perp, along) end
+		return grid:get(along, perp)
+	end
+	local function put(axis, perp, along, value)
+		if axis == "x" then grid:set(perp, along, value) else grid:set(along, perp, value) end
+	end
+	local function clamp(value, lo, hi) return math.max(lo, math.min(hi, value)) end
+	local function quintic(t)
+		t = clamp(t, 0, 1)
+		return t * t * t * (t * (t * 6 - 15) + 10)
+	end
+	for _, piece in ipairs(qualified) do
+		local axis = piece.axis
+		local before_edge = piece.edge == "left" or piece.edge == "top"
+		local outward = before_edge and -1 or 1
+		local edge_perp = before_edge and piece.perp or piece.perp + 1
+		local inner_perp = edge_perp - outward
+		-- Cells from the edge-side seam cell to the physical edge cell.
+		local reach = before_edge and edge_perp or piece.perp_n - 1 - edge_perp
+		local length = piece.last - piece.first + 1
+		-- The seam usually fades rather than stops where the contrast test loses it, so keep the
+		-- full measured correction for one taper beyond each end, then blend it out over another.
+		local taper = math.min(32, math.max(16, math.floor(length / 6)))
+		piece.taper = taper
+		local full_first, full_last = piece.first - taper, piece.last + taper
+		local lo = math.max(0, full_first - taper)
+		local hi = math.min(piece.along_n - 1, full_last + taper)
+		local limit = piece.max * 3 / 2
+		local offsets, bends = {}, {}
+		for along = lo, hi do
+			local inner = at(axis, inner_perp, along)
+			local inner_slope = inner - at(axis, inner_perp - outward, along)
+			local edge_value = at(axis, edge_perp, along)
+			local edge_slope = at(axis, edge_perp + outward, along) - edge_value
+			-- Continue the inner surface one cell across the seam.
+			offsets[along] = clamp(inner + inner_slope - edge_value, -limit, limit)
+			bends[along] = inner_slope - edge_slope
+		end
+		-- Per-row offsets and bends are differences of 8-unit quantised heights; applied per row
+		-- they roughened the strip threefold along the edge (1132 harness). A running median
+		-- removes that noise but, unlike a mean, keeps an abrupt piece end sharp instead of
+		-- smearing its correction into the neighbouring rows.
+		local radius = math.min(12, math.max(6, math.floor(length / 16)))
+		local function median(values, along)
+			-- A centred window: a one-sided one near lo/hi would shift a sloping offset there.
+			local r = math.min(radius, along - lo, hi - along)
+			local window = {}
+			for q = along - r, along + r do
+				window[#window + 1] = values[q]
+			end
+			table.sort(window)
+			local n = #window
+			local middle = math.floor((n + 1) / 2)
+			if n % 2 == 1 then return window[middle] + 0.0 end
+			return (window[middle] + window[middle + 1]) / 2.0
+		end
+		local collar = math.min(3, reach)
+		local rows = 0
+		for along = lo, hi do
+			local offset = median(offsets, along)
+			-- The seam cell still lands exactly on the continued inner surface in its own row: this
+			-- residual fades out within three cells with zero slope at both ends.
+			local residual = offsets[along] - offset
+			-- The slope change must not move the physical edge farther than the seam itself.
+			local bend_limit = math.max(math.abs(offset), threshold) * 3.0 / reach
+			local bend = clamp(median(bends, along), -bend_limit, bend_limit)
+			local alpha = 1
+			if along < full_first then alpha = quintic((along - (full_first - taper)) / (taper + 0.0))
+			elseif along > full_last then alpha = quintic(((full_last + taper) - along) / (taper + 0.0)) end
+			local changed = false
+			for distance = 0, reach do
+				local perp = edge_perp + outward * distance
+				local original = at(axis, perp, along)
+				local t = distance / (reach + 0.0)
+				-- Height and slope match at the seam; zero slope change and curvature at the edge.
+				local correction = offset + bend * reach * (t - t * t + t * t * t / 3)
+				if distance < collar then
+					local u = distance / (collar + 0.0)
+					correction = correction + residual * (1 - u * u * (3 - 2 * u))
+				end
+				local value = clamp(math.floor(original + correction * alpha + 0.5), 0, 65535)
+				if value ~= original then
+					put(axis, perp, along, value)
+					report.modified, changed = report.modified + 1, true
+				end
+			end
+			if changed then rows = rows + 1 end
+		end
+		report.rows = report.rows + rows
+		lines[#lines + 1] = string.format("%s:%d:%d-%d:%s:%d", piece.edge, piece.perp, piece.first,
+			piece.last, piece.low_before == before_edge and "low" or "raised", piece.average)
+	end
+	report.lines = table.concat(lines, ",")
+
+	-- The same vanilla border is built from offset blocks, so seam pieces also end in short
+	-- grid-aligned steps perpendicular to the edge (15S67E bottom edge: up to 920 units at the
+	-- edge). Often the block inside the seam is tilted too, so the end step is a wedge: largest at
+	-- the physical edge, fading to nothing inside the band. A block end starts at the edge, ends
+	-- inside the band and lies along a repaired seam piece; an ordinary cliff does not do all of
+	-- that on one grid line. Split each block-end step between its two sides and blend it out
+	-- over twelve cells, row by row.
+	local band = near_margin + 3
+	local end_runs = {}
+	local function scan_ends(edge)
+		local across = edge == "left" or edge == "right"
+		local axis = across and "y" or "x"
+		local n = across and h or w
+		local sub = grid:new_instance(across and band or w, across and h or band)
+		if not sub then return "near-edge block-end band allocation failed" end
+		local origin = (edge == "right" and w - band) or (edge == "bottom" and h - band) or 0
+		local bounds = across and api.box(origin, 0, origin + band, h)
+			or api.box(0, origin, w, origin + band)
+		local ok, rows, detail, offers = pcall(function()
+			sub:copyrect(grid, bounds, api.point(0, 0))
+			return BuildHeightStepDiscoveryIndex(api, sub, axis, 1, n - 3, band, 1, 1, threshold, true)
+		end)
+		pcall(sub.free, sub)
+		if not ok then return tostring(rows) end
+		if not rows then return tostring(detail) end
+		report.candidates = report.candidates + (detail.candidates or 0)
+		local open = {}
+		local function close(run)
+			if run.count >= 8 then end_runs[#end_runs + 1] = run end
+		end
+		for index = 0, band - 1 do
+			-- Depth counted inward from the physical edge.
+			local depth = (edge == "right" or edge == "bottom") and band - 1 - index or index
+			local row = offers[index] or {}
+			local positions = {}
+			for pos in pairs(row) do positions[#positions + 1] = pos end
+			table.sort(positions)
+			for _, pos in ipairs(positions) do
+				local jump = row[pos][1]
+				local run = open[pos]
+				if run and (index - run.last_index > 2 or (jump > 0) ~= run.rising) then
+					close(run); run = nil
+				end
+				if not run then
+					run = { edge = edge, pos = pos, n = n, rising = jump > 0, count = 0, sum = 0,
+						max = 0, near = depth, far = depth, last_index = index }
+					open[pos] = run
+				end
+				run.last_index, run.count = index, run.count + 1
+				run.near, run.far = math.min(run.near, depth), math.max(run.far, depth)
+				run.sum, run.max = run.sum + math.abs(jump), math.max(run.max, math.abs(jump))
+			end
+		end
+		local keys = {}
+		for pos in pairs(open) do keys[#keys + 1] = pos end
+		table.sort(keys)
+		for _, pos in ipairs(keys) do close(open[pos]) end
+	end
+	for _, edge in ipairs({ "left", "right", "top", "bottom" }) do
+		local failure = scan_ends(edge)
+		if failure then
+			report.reason, report.error = "near-edge block-end discovery failed", failure
+			return false, report
+		end
+	end
+	local ends = {}
+	for _, run in ipairs(end_runs) do
+		local span = run.far - run.near + 1
+		local average = (run.sum + 0.0) / run.count
+		-- Only block ends along a stretch whose seam was repaired above qualify (the contrast test
+		-- often finds a seam a few rows inside its block, and the repair covers those rows), so a
+		-- block end passes the same seam-line gate. Destination-pass seams are translated later,
+		-- ends included.
+		local function within(list, margin_of)
+			for _, piece in ipairs(list) do
+				local margin = margin_of(piece)
+				if piece.edge == run.edge and run.pos >= piece.first - 1 - margin
+					and run.pos <= piece.last + margin then
+					return true
+				end
+			end
+			return false
+		end
+		if run.near <= outer_guard + 2 and run.far <= near_margin - 2
+			and (run.count + 0.0) / span >= 0.9 and average >= threshold * 1.25
+			and run.max >= threshold * 1.75
+			and within(qualified, function(piece) return piece.taper end)
+			and not within(destination_pieces, function() return 3 end) then
+			run.average = math.floor(average + 0.5)
+			ends[#ends + 1] = run
+		end
+	end
+	table.sort(ends, function(a, b)
+		if a.edge ~= b.edge then return edge_order[a.edge] < edge_order[b.edge] end
+		return a.pos < b.pos
+	end)
+	report.ends = #ends
+	local width = 12
+	local end_lines = {}
+	for _, run in ipairs(ends) do
+		local across = run.edge == "left" or run.edge == "right"
+		local depth_n = across and w or h
+		local far_side = run.edge == "right" or run.edge == "bottom"
+		local function height(pos, depth)
+			local d = far_side and depth_n - 1 - depth or depth
+			if across then return grid:get(d, pos) end
+			return grid:get(pos, d)
+		end
+		local function set_height(pos, depth, value)
+			local d = far_side and depth_n - 1 - depth or depth
+			if across then grid:set(d, pos, value) else grid:set(pos, d, value) end
+		end
+		-- The wedge fades below the contrast test before it ends; keep the measured correction for
+		-- one taper beyond the detected inner end, then blend it out over another.
+		local taper = math.max(8, math.min(16, math.floor((run.far - run.near + 1) / 2)))
+		local full_far = run.far + taper
+		local last_depth = math.min(depth_n - 1, full_far + taper)
+		local c = run.pos
+		local limit = run.max * 3 / 2
+		local excess = {}
+		for depth = 0, last_depth do
+			local v0, a = height(c - 1, depth), height(c, depth)
+			local b, v3 = height(c + 1, depth), height(c + 2, depth)
+			-- The step beyond the average slope of the cells on either side.
+			excess[depth] = clamp((b - a) - ((a - v0) + (v3 - b)) / 2.0, -limit, limit)
+		end
+		local radius = 3
+		local rows = 0
+		for depth = 0, last_depth do
+			-- Centred, so the wedge's slope does not bias the value at either end of the range.
+			local r = math.min(radius, depth, last_depth - depth)
+			local window = {}
+			for q = depth - r, depth + r do
+				window[#window + 1] = excess[q]
+			end
+			table.sort(window)
+			local middle = math.floor((#window + 1) / 2)
+			local e = #window % 2 == 1 and window[middle]
+				or (window[middle] + window[middle + 1]) / 2.0
+			local alpha = 1
+			if depth > full_far then alpha = quintic((last_depth - depth) / (taper + 0.0)) end
+			local changed = false
+			for i = 0, width - 1 do
+				local g = 1 - quintic(i / (width + 0.0))
+				for side = -1, 1, 2 do
+					local pos = side < 0 and c - i or c + 1 + i
+					if pos >= 0 and pos < run.n then
+						local original = height(pos, depth)
+						-- Raise the low side and lower the high side by half the excess each.
+						local value = clamp(math.floor(original - side * e / 2 * g * alpha + 0.5),
+							0, 65535)
+						if value ~= original then
+							set_height(pos, depth, value)
+							report.modified, changed = report.modified + 1, true
+						end
+					end
+				end
+			end
+			if changed then rows = rows + 1 end
+		end
+		report.rows = report.rows + rows
+		end_lines[#end_lines + 1] = string.format("%s:%d:d%d-%d:%d", run.edge, run.pos, run.near,
+			run.far, run.average)
+	end
+	report.end_lines = table.concat(end_lines, ",")
+	report.reason = report.modified > 0 and "near-edge seam pieces bent onto the inner surface"
+		or "no near-edge seam piece outside the destination pass"
+	return report.modified > 0, report
+end
+
 -- Reserve genuinely buildable foothill opportunities without drawing artificial platforms into
 -- the terrain. This runs on the final destination height grid, AFTER the exact v738 affine Z
 -- transform has been captured/dumped and BEFORE the authoritative passability and buildable-grid
@@ -2515,19 +2659,421 @@ end
 -- its short axis toward the adjacent mountain. A wide, slightly lobed quintic feather blends the
 -- core into the original height field. The quintic has zero first and second derivative at both
 -- ends, so neither the core join nor the untouched outer boundary leaves a lighting scar.
-local function CreateNaturalMountainBaseBuildableAprons(map, grid)
-	local precise_ticks = Global("GetPreciseTicks")
-	local function now_ms()
-		if type(precise_ticks) ~= "function" then return 0 end
-		local ok, value = pcall(precise_ticks)
-		return ok and type(value) == "number" and value or 0
+-- Full-resolution native apron blend. Rounding envelopes wider than the allowed
+-- stored-height tolerance use the original scalar expression. Strict callers
+-- default to zero; release foothills permit one height quantum per patch.
+-- NATURAL_APRON_BUILDABLE_POLICY_BEGIN
+local function NaturalApronBuildableCorePolicy(minimum_area, minimum_delta,
+		cells_per_hex, configured_core, configured_feather)
+	local values = {minimum_area, minimum_delta, cells_per_hex, configured_core, configured_feather}
+	for index = 1, 5 do
+		local value = values[index]
+		if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge then
+			return nil, "non-finite native apron buildability policy"
+		end
 	end
-	local total_started_ms = now_ms()
+	if minimum_area < 0 or minimum_area > 1000000 or minimum_delta <= 2
+		or cells_per_hex <= 0 or configured_core <= 0 or configured_feather <= 0 then
+		return nil, "invalid native apron buildability policy"
+	end
+	-- Native ProcessBuildableGrid requires STRICTLY more than minimum_area
+	-- connected hexes. Keep three extra rings for hex alignment, the complete
+	-- terrain sample footprint, and the native unbuildable-neighbour erosion.
+	local rings = 0
+	while 1 + 3 * rings * (rings + 1) <= minimum_area do rings = rings + 1 end
+	-- The apron mask's short-axis variant is at least .952 and its angular
+	-- boundary at least .91. Use .90 here to leave a rounding margin.
+	local core = math.max(configured_core, math.ceil((rings + 3) / (0.952 * 0.90)))
+	local feather = math.max(configured_feather, core + 2, math.ceil(core / 0.75))
+	-- A native flood fill can start at either side of the patch and tests
+	-- 2*abs(z-start_z) <= minimum_delta. Bound the entire plane's diameter,
+	-- including the longest variant/lobe and two U16 rounding quanta.
+	local maximum_radius = core * cells_per_hex * 1.35 * 1.036 * 1.09
+	local maximum_gradient = (minimum_delta - 2.0) / (4 * maximum_radius)
+	return {core_hexes = core, feather_hexes = feather,
+		maximum_gradient = maximum_gradient, support_rings = rings,
+		minimum_area = minimum_area, minimum_delta = minimum_delta}
+end
+-- NATURAL_APRON_BUILDABLE_POLICY_END
+
+local function RasterNaturalMountainBaseAprons(api, grid, selected, policy)
+	local math, type, ipairs, pairs, table = math, type, ipairs, pairs, table
+	local floor, ceil, min, max, sqrt = math.floor, math.ceil, math.min, math.max, math.sqrt
+	local rounding_tolerance=policy.rounding_tolerance==1 and 1 or 0
+	local stats = { modified=0, shaped=0, raster_cells=0, mask_samples=0, exact_samples=0,
+		bounded_rounding_cells=0,rounding_tolerance=rounding_tolerance,
+		mask_cells_skipped=0, mask_fast_zero=0, mask_fast_one=0,
+		native_mask_cells=0, native_mask_patches=0, scalar_mask_patches=0 }
+	local W, H = 16777216, 256
+	local NativeApronMask = function(api, own, candidate, policy, short_radius, long_radius, x0, y0, w, h)
+	    local Q, S, W = 4194304, 1048576, 16777216
+	    local function finite(v) return type(v)=='number' and v==v and math.abs(v)<=1048576 end
+	    if not finite(policy.core_fraction) or policy.core_fraction<0.2 or policy.core_fraction>0.75
+	        or short_radius<0.00000095367431640625 or long_radius<0.00000095367431640625 or w<2 or h<2 or w>16384 or h>16384 then return nil end
+	    for _,v in ipairs({candidate.x,candidate.y,candidate.mountain_x,candidate.mountain_y,
+	        short_radius,long_radius,x0,y0}) do if not finite(v) then return nil end end
+	    local specs={}
+	    for _,component in ipairs({'u','v'}) do
+	        local radius=component=='u' and short_radius or long_radius
+	        local cx=component=='u' and candidate.mountain_x or -candidate.mountain_y
+	        local cy=component=='u' and candidate.mountain_y or candidate.mountain_x
+	        local xv,yv={},{}
+	        for x=0,w-1 do xv[x]=(x+x0-candidate.x)*cx/radius end
+	        for y=0,h-1 do yv[y]=(y+y0-candidate.y)*cy/radius end
+	        for _,values in ipairs({xv,yv}) do
+	            for _,value in pairs(values) do if not finite(value) or math.abs(value)>4 then return nil end end
+	        end
+	        for _,x in ipairs({0,w-1}) do for _,y in ipairs({0,h-1}) do
+	            if math.abs(xv[x]+yv[y])>4 then return nil end
+	            -- Quantized corner sums must still be exactly representable f32 integers.
+	            if math.abs(math.floor(xv[x]*Q+0.5)+math.floor(yv[y]*Q+0.5))>W then return nil end
+	        end end
+	        specs[component]={x=xv,y=yv}
+	    end
+	    local function field(values,axis)
+	        -- The native setter is unsigned even for f32. Adapt the positive
+	        -- bias to this axis, then decode with native signed arithmetic.
+	        local encoded_values,minimum,maximum={},nil,nil
+	        for index,value in pairs(values) do
+	            local encoded=math.floor(value*Q+0.5)
+	            encoded_values[index]=encoded
+	            minimum=minimum and math.min(minimum,encoded) or encoded
+	            maximum=maximum and math.max(maximum,encoded) or encoded
+	        end
+	        if maximum-minimum>W then return nil end
+	        local grid=own(api.NewComputeGrid(w,h,'f',32))
+	        if not grid then return nil,'native mask coordinate allocation failed' end
+	        for index,value in pairs(encoded_values) do
+	            local encoded=value-minimum
+	            if axis=='x' then grid:set(index,0,encoded) else grid:set(0,index,encoded) end
+	        end
+	        local filled,extent=1,axis=='x' and h or w
+	        while filled<extent do
+	            local count=math.min(filled,extent-filled)
+	            local bounds=axis=='x' and api.box(0,0,w,count) or api.box(0,0,count,h)
+	            local destination=axis=='x' and api.point(0,filled) or api.point(filled,0)
+	            grid:copyrect(grid,bounds,destination)
+	            filled=filled+count
+	        end
+	        api.GridMulDivAdd(grid,1,1,minimum)
+	        api.GridMulDivAdd(grid,1,Q,0)
+	        return grid
+	    end
+	    local function plane(component)
+	        local spec=specs[component]
+	        local x,why=field(spec.x,'x');if not x then return nil,why end
+	        local y,why=field(spec.y,'y');if not y then return nil,why end
+	        api.GridAdd(x,y)
+	        return x
+	    end
+	    local function zero_count(grid,lower)
+	        local count=api.GridCount(grid,lower,2147483647)
+	        return type(count)=='number' and count==0
+	    end
+	    local function reciprocal(grid)
+	        local original=own(grid:clone())
+	        if not original then return nil,'native mask reciprocal snapshot allocation failed' end
+	        api.GridPow(grid,-1,1)
+	        api.GridMulDivAdd(original,grid,1,-1);api.GridAbs(original)
+	        api.GridMulDivAdd(original,W,1,0)
+	        if not zero_count(original,16) then return nil,'native mask reciprocal residual failed' end
+	        return true
+	    end
+	    local u,why=plane('u');if not u then return nil,why end
+	    local v,why=plane('v');if not v then return nil,why end
+	    local radius,v2=own(u:clone()),own(v:clone())
+	    if not radius or not v2 then return nil,'native mask square allocation failed' end
+	    api.GridMulDivAdd(radius,u,1,0);api.GridMulDivAdd(v2,v,1,0)
+	    api.GridAdd(radius,v2)
+	    local squared=own(radius:clone())
+	    if not squared then return nil,'native mask root snapshot allocation failed' end
+	    api.GridPow(radius,1,2)
+	    local residual=own(radius:clone())
+	    if not residual then return nil,'native mask root certificate allocation failed' end
+	    api.GridMulDivAdd(residual,radius,1,0)
+	    api.GridAddMulDiv(residual,squared,-1);api.GridAbs(residual)
+	    api.GridAddMulDiv(residual,squared,-1,S)
+	    api.GridMulDivAdd(residual,W,1,0)
+	    if not zero_count(residual,1) then return nil,'native mask square-root residual failed' end
+	    local inverse=own(radius:clone())
+	    if not inverse then return nil,'native mask inverse allocation failed' end
+	    -- Clamp away the singularity strictly inside the minimum allowed core.
+	    api.GridMulDivAdd(inverse,8,1,0); api.GridClamp(inverse,1,2147483647)
+	    local valid,why=reciprocal(inverse);if not valid then return nil,why end
+	    api.GridMulDivAdd(inverse,8,1,0)
+	    api.GridMulDivAdd(u,inverse,1,0); api.GridMulDivAdd(v,inverse,1,0)
+	    local u2=own(u:clone())
+	    if not u2 then return nil,'native mask normalized square allocation failed' end
+	    api.GridMulDivAdd(u2,u,1,0)
+	    api.GridMulDivAdd(v,v,1,0)
+	    local lobe3=own(u2:clone())
+	    if not lobe3 then return nil,'native mask lobe allocation failed' end
+	    api.GridMulDivAdd(lobe3,u,1,0)
+	    local cross=own(v:clone())
+	    if not cross then return nil,'native mask cross allocation failed' end
+	    api.GridMulDivAdd(cross,u,1,0)
+	    api.GridAddMulDiv(lobe3,cross,-3)
+	    local lobe2=own(u2:clone())
+	    if not lobe2 then return nil,'native mask second lobe allocation failed' end
+	    api.GridAddMulDiv(lobe2,v,-1)
+	    -- Coefficients use integer-ratio native arguments, never float API arguments.
+	    api.GridMulDivAdd(lobe3,55,1000,1)
+	    api.GridAddMulDiv(lobe3,lobe2,35,1000)
+	    local valid,why=reciprocal(lobe3);if not valid then return nil,why end
+	    api.GridMulDivAdd(radius,lobe3,1,0)
+	    local core=math.floor(policy.core_fraction*W+0.5)
+	    api.GridMulDivAdd(radius,W,1,-core)
+	    api.GridMulDivAdd(radius,1,W-core,0)
+	    api.GridClamp(radius,0,1)
+	    local polynomial=own(radius:clone())
+	    if not polynomial then return nil,'native mask polynomial allocation failed' end
+	    api.GridMulDivAdd(polynomial,6,1,-15)
+	    api.GridMulDivAdd(polynomial,radius,1,10)
+	    local cube=own(radius:clone())
+	    if not cube then return nil,'native mask cubic allocation failed' end
+	    api.GridMulDivAdd(cube,radius,1,0);api.GridMulDivAdd(cube,radius,1,0)
+	    api.GridMulDivAdd(polynomial,cube,1,0)
+	    api.GridMulDivAdd(polynomial,-1,1,1)
+	    api.GridClamp(polynomial,0,1)
+	    api.GridMulDivAdd(polynomial,W,1,0)
+	    api.GridRound(polynomial)
+	    return polynomial
+	end
+	local required = {"NewComputeGrid","GridRepack","IsComputeGrid","GridResample",
+		"GridMulDivAdd","GridAddMulDiv","GridAdd","GridClamp","GridAbs","GridCount","GridForeach",
+		"GridFill","GridRound","GridMinMax","GridPow","box","point"}
+	for _,key in ipairs(required) do
+		if type(api[key])~="function" then return false,stats,"native apron API unavailable: "..key end
+	end
+	local width,height=grid:size()
+	local format,bits=api.IsComputeGrid(grid)
+	if tostring(format):lower()~="u" or bits~=16 then
+		return false,stats,"native apron requires an unsigned 16-bit height grid"
+	end
+	local core_radius2=(policy.core_fraction*0.90)*(policy.core_fraction*0.90)
+	local function mask_row_bounds(candidate, short_radius, long_radius, x0,x1)
+		-- Conservative enclosing ellipse, NOT a different mask. The original weight
+		-- is zero at radius>=1.12; enclose radius1.14 and pad two whole cells against
+		-- floating-point endpoint error. Every retained cell uses the original weight.
+		local mx,my=candidate.mountain_x,candidate.mountain_y
+		local short2,long2=short_radius*short_radius,long_radius*long_radius
+		local a=mx*mx/short2+my*my/long2
+		if a<=0 then return function() return x0,x1 end end
+		local cross=mx*my*(1/short2-1/long2)
+		local norm2=mx*mx+my*my
+		-- det/quadratic-leading-coefficient avoids subtracting nearly equal terms.
+		local vertical2=(norm2/(short_radius*long_radius))^2/a
+		return function(y)
+			local dy=y-candidate.y
+			local remaining=1.14*1.14-vertical2*dy*dy
+			if remaining<0 then return 1,0 end
+			local center=candidate.x-cross*dy/a
+			local radius=sqrt(remaining/a)
+			return max(x0,floor(center-radius)-2),min(x1,ceil(center+radius)+2)
+		end
+	end
+	local function weight(candidate, short_radius, long_radius, dx,dy)
+		local u=dx*candidate.mountain_x+dy*candidate.mountain_y
+		local v=-dx*candidate.mountain_y+dy*candidate.mountain_x
+		local ru,rv=u/short_radius,v/long_radius
+		local radius2=ru*ru+rv*rv
+		-- On a unit direction lobe2/lobe3 are in [-1,1], so boundary is in
+		-- [0.91,1.09]. The generous 0.90/1.10 gaps keep roundoff away from the
+		-- certificates. Transition cells retain the exact original expression.
+		if radius2>=1.21 then stats.mask_fast_zero=stats.mask_fast_zero+1;return 0 end
+		if policy.core_fraction>=0 and radius2<=core_radius2 then
+			stats.mask_fast_one=stats.mask_fast_one+1;return 1
+		end
+		local radius=sqrt(radius2)
+		if radius>=1.12 then return 0 end
+		local nx,ny=1,0
+		if radius>0.0001 then nx,ny=ru/radius,rv/radius end
+		local lobe3=nx*nx*nx-3*nx*ny*ny
+		local lobe2=nx*nx-ny*ny
+		local boundary=1+0.055*lobe3+0.035*lobe2
+		local normalized=radius/boundary
+		if normalized>=1 then return 0 end
+		if normalized<=policy.core_fraction then return 1 end
+		local t=(normalized-policy.core_fraction)/(1-policy.core_fraction)
+		return 1-t*t*t*(t*(t*6-15)+10)
+	end
+	for index,candidate in ipairs(selected) do
+		if candidate.requires_edit then
+			local owned, seen = {},{}
+			local function own(value)
+				if not value then return nil end
+				if value~=grid and not seen[value] then seen[value]=true;owned[#owned+1]=value end
+				return value
+			end
+			local ok,reason=pcall(function()
+				local variant=((candidate.sector_x*17+candidate.sector_y*31+index*13)%9)-4
+				local short_radius=policy.outer_short*(1+variant*0.012)
+				local long_radius=policy.outer_long*(1-variant*0.009)
+				local x0=max(0,floor(candidate.x-long_radius-2))
+				local y0=max(0,floor(candidate.y-long_radius-2))
+				local x1=min(width-1,ceil(candidate.x+long_radius+2))
+				local y1=min(height-1,ceil(candidate.y+long_radius+2))
+				local w,h=x1-x0+1,y1-y0+1
+				if w<2 or h<2 then return "empty native apron bounds" end
+				local source=own(grid:new_instance(w,h))
+				if not source then return "native apron snapshot allocation failed" end
+				source:copyrect(grid,api.box(x0,y0,x1+1,y1+1),api.point(0,0))
+				local float_source=own(api.GridRepack(source,"f",32,true))
+				local seed=own(api.NewComputeGrid(2,2,"f",32))
+				local mask
+				if not float_source or not seed then return "native apron grid allocation failed" end
+				local function target(x,y)
+					return candidate.gx*(x-candidate.x)+candidate.gy*(y-candidate.y)
+				end
+				-- ComputeGrid:set takes unsigned values, even for an f32 grid. Encode the
+				-- signed plane as nonnegative integers, then remove the bias natively.
+				local p00,p10=floor(target(x0,y0)*H+0.5),floor(target(x1,y0)*H+0.5)
+				local p01,p11=floor(target(x0,y1)*H+0.5),floor(target(x1,y1)*H+0.5)
+				local bias=max(0,-min(p00,p10,p01,p11))
+				if max(p00,p10,p01,p11)+bias>16777216 then
+					return "native apron plane exceeds exact f32 integer encoding"
+				end
+				seed:set(0,0,p00+bias);seed:set(1,0,p10+bias)
+				seed:set(0,1,p01+bias);seed:set(1,1,p11+bias)
+				api.GridMulDivAdd(seed,1,1,-bias)
+				local plane=own(api.GridResample(seed,w,h,true))
+				if not plane then return "native apron plane allocation failed" end
+				local native_mask,mask_error=NativeApronMask(api,own,candidate,policy,short_radius,long_radius,x0,y0,w,h)
+				if mask_error then return mask_error end
+				local mask_samples=0
+				if native_mask then
+					mask=native_mask
+					stats.native_mask_cells=stats.native_mask_cells+w*h
+					stats.native_mask_patches=stats.native_mask_patches+1
+				else
+					stats.scalar_mask_patches=stats.scalar_mask_patches+1
+					mask=own(api.NewComputeGrid(w,h,"f",32))
+					if not mask then return "native apron scalar-mask allocation failed" end
+					api.GridFill(mask,0)
+				local row_bounds=mask_row_bounds(candidate,short_radius,long_radius,x0,x1)
+				mask_samples=0
+				for y=y0,y1 do
+					local row0,row1=row_bounds(y)
+					mask_samples=mask_samples+max(0,row1-row0+1)
+					for x=row0,row1 do
+						local value=weight(candidate,short_radius,long_radius,x-candidate.x,y-candidate.y)
+						if value>0 then mask:set(x-x0,y-y0,floor(value*W+0.5)) end
+					end
+				end
+				end
+				local cube=own(mask:clone())
+				if not cube then return "native apron mask clone failed" end
+				api.GridMulDivAdd(cube,mask,W,0)
+				api.GridMulDivAdd(cube,mask,W,0)
+				local inverse=own(cube:clone())
+				if not inverse then return "native apron inverse clone failed" end
+				api.GridMulDivAdd(inverse,-1,1,W)
+				local result=own(float_source:clone())
+				if not result then return "native apron result clone failed" end
+				-- Blend offsets from the integer center, not absolute elevations. This reduces
+				-- f32 cancellation and keeps the rounding bracket small even near the height cap.
+				api.GridMulDivAdd(result,1,1,-candidate.center)
+				local relative_min,relative_max=api.GridMinMax(result)
+				api.GridMulDivAdd(result,H,1,0)
+				-- Adaptively biased Q22 coordinates and the unchanged residual certificate bound error
+				-- by5/65536 through core0.60, and7/65536 for the remaining qualified cores.
+				local error_numerator = policy.core_fraction <= 0.60 and 5 or 7
+				-- Cubic Lipschitz bound uses the upper possible local weight, not global 1.
+				local uncertainty=own(result:clone())
+				if not uncertainty then return "native apron uncertainty allocation failed" end
+				api.GridAddMulDiv(uncertainty,plane,-1);api.GridAbs(uncertainty)
+				local sensitivity=own(mask:clone())
+				if not sensitivity then return "native apron sensitivity allocation failed" end
+				api.GridMulDivAdd(sensitivity,1,1,error_numerator*256);api.GridClamp(sensitivity,0,W)
+				api.GridMulDivAdd(sensitivity,sensitivity,W,0)
+				api.GridMulDivAdd(uncertainty,sensitivity,W,0)
+				api.GridMulDivAdd(uncertainty,3*error_numerator,65536,0)
+				if not native_mask then api.GridFill(uncertainty,0) end
+				api.GridMulDivAdd(result,inverse,W,0)
+				api.GridMulDivAdd(plane,cube,W,0)
+				api.GridAdd(result,plane)
+				-- Conservative f32/plane/mask rounding bracket. The live probe compares every
+				-- candidate cell with the literal pre-port raster before this can become production.
+				local magnitude=max(math.abs(target(x0,y0)),math.abs(target(x1,y0)),
+					math.abs(target(x0,y1)),math.abs(target(x1,y1)))
+				local margin=ceil((max(math.abs(relative_min),math.abs(relative_max))+magnitude)*H/524288)+4
+				local function rounded(offset)
+					local value=own(result:clone())
+					if not value then return nil end
+					api.GridAddMulDiv(value,uncertainty,offset<0 and -1 or 1)
+					api.GridMulDivAdd(value,1,1,offset)
+					api.GridMulDivAdd(value,1,H,0)
+					api.GridRound(value)
+					api.GridMulDivAdd(value,1,1,candidate.center)
+					api.GridClamp(value,0,65535)
+					return own(api.GridRepack(value,api.IsComputeGrid(grid)))
+				end
+				local packed,upper=rounded(-margin),rounded(margin)
+				if not packed or not upper then return "native apron rounding allocation failed" end
+				local difference=own(api.GridRepack(upper,"f",32,true))
+				local lower=own(api.GridRepack(packed,"f",32,true))
+				if not difference or not lower then return "native apron comparison allocation failed" end
+				api.GridAddMulDiv(difference,lower,-1)
+				api.GridAbs(difference)
+				-- Separate zero and nonzero integer differences by a gap, so callback filtering
+				-- is unambiguous for either inclusive or exclusive native lower-bound semantics.
+				api.GridMulDivAdd(difference,2,1,0)
+				-- A one-quantum envelope already bounds the stored height to within
+				-- one U16 terrain step of the literal double-precision expression.
+				-- Release foothill blending accepts that tiny quantization difference;
+				-- larger/uncertified envelopes still execute the exact scalar repair.
+				-- Strict differential callers retain tolerance zero by default.
+				local ambiguous=api.GridCount(difference,0,2147483647)
+				local expected_exact=rounding_tolerance==0 and ambiguous
+					or api.GridCount(difference,2*rounding_tolerance,2147483647)
+				stats.bounded_rounding_cells=stats.bounded_rounding_cells+ambiguous-expected_exact
+				local exact,callback_error=0,nil
+				api.GridForeach(difference,function(value,x,y)
+					if callback_error then return end
+					if type(x)~="number" or type(y)~="number" or x~=floor(x) or y~=floor(y)
+						or x<0 or y<0 or x>=w or y>=h then
+						callback_error="native apron rounding coordinate escaped patch";return
+					end
+					local dx,dy=x+x0-candidate.x,y+y0-candidate.y
+					local blend=weight(candidate,short_radius,long_radius,dx,dy)
+					local old=source:get(x,y)
+					local aim=candidate.center+candidate.gx*dx+candidate.gy*dy
+					local retention=1-blend*blend*blend
+					local expected=floor(aim+(old-aim)*retention+0.5)
+					packed:set(x,y,max(0,min(65535,expected)))
+					exact=exact+1
+				end,1+2*rounding_tolerance,2147483647)
+				if callback_error then return callback_error end
+				if exact~=expected_exact then return "native apron rounding enumeration mismatch" end
+				-- Count exact U16 changes before publication; preserve the existing report.
+				local delta=own(api.GridRepack(packed,"f",32,true))
+				if not delta then return "native apron census allocation failed" end
+				api.GridAddMulDiv(delta,float_source,-1)
+				api.GridAbs(delta)
+				local modified=api.GridCount(delta,0,2147483647)
+				grid:copyrect(packed,api.box(0,0,w,h),api.point(x0,y0))
+				stats.modified=stats.modified+modified;stats.shaped=stats.shaped+1
+				stats.raster_cells=stats.raster_cells+w*h;stats.mask_samples=stats.mask_samples+mask_samples
+				stats.mask_cells_skipped=stats.mask_cells_skipped+(native_mask and 0 or w*h-mask_samples)
+				stats.exact_samples=stats.exact_samples+exact
+			end)
+			local cleanup={}
+			for i=#owned,1,-1 do
+				local freed,err=pcall(owned[i].free,owned[i]);if not freed then cleanup[#cleanup+1]=tostring(err) end
+			end
+			if not ok or reason then return false,stats,tostring(reason) end
+			if #cleanup>0 then return false,stats,"native apron cleanup: "..table.concat(cleanup," | ") end
+		end
+	end
+	return true,stats
+end
+
+local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 	if not cfg_bool("CREATE_NATURAL_MOUNTAIN_BASE_BUILDABLE_APRONS", true) then
 		return false, { reason = "disabled", created = 0, modified = 0 }
 	end
 	local mapdata = map and map.mapdata
-	if type(mapdata) ~= "table" or mapdata.Environment == "Underground"
+	if type(mapdata) ~= "table" or Engine.MapDataEnvironment(mapdata) == "Underground"
 		or not grid or type(grid.size) ~= "function"
 		or type(grid.get) ~= "function" or type(grid.set) ~= "function" then
 		return false, { reason = "surface height grid unavailable", created = 0, modified = 0 }
@@ -2537,11 +3083,16 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		or width < 512 or height < 512 then
 		return false, { reason = "destination height grid too small", created = 0, modified = 0 }
 	end
+	-- Candidate discovery and the scalar raster repeat these pure numeric primitives across the
+	-- complete outer-sector opportunity set. Bind them once so the hot paths avoid global table
+	-- lookups without changing arguments, call order, grid operations, or rounding.
+	local apron_floor, apron_ceil = math.floor, math.ceil
+	local apron_min, apron_max, apron_sqrt = math.min, math.max, math.sqrt
 
-	local ring_sectors = math.max(0,
-		math.floor(cfg_number("MOUNTAIN_BASE_APRON_OUTER_RING_SECTORS", 2)))
-	local maximum_count = math.max(0,
-		math.floor(cfg_number("MOUNTAIN_BASE_APRON_MAXIMUM_COUNT", 288)))
+	local ring_sectors = apron_max(0,
+		apron_floor(cfg_number("MOUNTAIN_BASE_APRON_OUTER_RING_SECTORS", 2)))
+	local maximum_count = apron_max(0,
+		apron_floor(cfg_number("MOUNTAIN_BASE_APRON_MAXIMUM_COUNT", 288)))
 	if ring_sectors <= 0 or maximum_count <= 0 then
 		return false, { reason = "empty apron policy", created = 0, modified = 0 }
 	end
@@ -2554,30 +3105,35 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		and type(const_tbl.HexSize) == "number" and const_tbl.HexSize > 0)
 		and const_tbl.HexSize or 1000
 	local guim_v = tonumber(Global("guim")) or 100
-	local cells_per_hex = math.max(1, (hex_size + 0.0) / height_tile)
-	local core_hexes = math.max(2,
+	local cells_per_hex = apron_max(1, (hex_size + 0.0) / height_tile)
+	local core_hexes = apron_max(2,
 		cfg_number("MOUNTAIN_BASE_APRON_CORE_RADIUS_HEXES", 4))
-	local feather_hexes = math.max(core_hexes + 2,
+	local feather_hexes = apron_max(core_hexes + 2,
 		cfg_number("MOUNTAIN_BASE_APRON_FEATHER_RADIUS_HEXES", 12))
-	local core_fraction = math.min(0.75, math.max(0.20,
+	local buildable_policy, policy_error = NaturalApronBuildableCorePolicy(
+		Global("g_NCF_MinArea"), Global("g_NCF_FlatThresholdAreaMinHeightDelta"),
+		cells_per_hex, core_hexes, feather_hexes)
+	if not buildable_policy then error(policy_error) end
+	core_hexes, feather_hexes = buildable_policy.core_hexes, buildable_policy.feather_hexes
+	local core_fraction = apron_min(0.75, apron_max(0.20,
 		(core_hexes + 0.0) / feather_hexes))
 	local outer_short = feather_hexes * cells_per_hex
 	local outer_long = outer_short * 1.35
-	local edge_margin = math.ceil(outer_long + cells_per_hex * 2)
+	local edge_margin = apron_ceil(outer_long + cells_per_hex * 2)
 
 	-- A sector remains the vanilla 409.6 height tiles wide. Derive the final count from the grid
 	-- rather than reading process-global const.SectorCount, which can temporarily describe the
 	-- other map during paired surface/underground generation.
 	local vanilla_sector_tiles = (4096 + 0.0) / 10
-	local count_x = math.max(10, math.floor(width / vanilla_sector_tiles + 0.5))
-	local count_y = math.max(10, math.floor(height / vanilla_sector_tiles + 0.5))
-	ring_sectors = math.min(ring_sectors, math.floor(math.min(count_x, count_y) / 2))
+	local count_x = apron_max(10, apron_floor(width / vanilla_sector_tiles + 0.5))
+	local count_y = apron_max(10, apron_floor(height / vanilla_sector_tiles + 0.5))
+	ring_sectors = apron_min(ring_sectors, apron_floor(apron_min(count_x, count_y) / 2))
 	local sector_w = (width + 0.0) / count_x
 	local sector_h = (height + 0.0) / count_y
 
 	local function sample(x, y)
-		x = math.max(0, math.min(width - 1, math.floor(x + 0.5)))
-		y = math.max(0, math.min(height - 1, math.floor(y + 0.5)))
+		x = apron_max(0, apron_min(width - 1, apron_floor(x + 0.5)))
+		y = apron_max(0, apron_min(height - 1, apron_floor(y + 0.5)))
 		local value = grid:get(x, y)
 		return type(value) == "number" and value or nil
 	end
@@ -2592,8 +3148,8 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		{ 8 * cells_per_hex, 2 },
 		{ 12 * cells_per_hex, 1 },
 	}
-	local fit_radius = math.max(2, math.floor(2 * cells_per_hex + 0.5))
-	local minimum_rise = math.max(5 * guim_v, 400)
+	local fit_radius = apron_max(2, apron_floor(2 * cells_per_hex + 0.5))
+	local minimum_rise = apron_max(5 * guim_v, 400)
 	-- Eight irregular interior samples per axis expose narrow foothill bands without ever touching
 	-- the sector boundary. The resulting opportunity set is ranked by minimum terrain work first
 	-- and a coordinate hash second, giving reproducible pseudorandom choices without consuming or
@@ -2613,12 +3169,12 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 
 		local gx = (right - left + 0.0) / (2 * fit_radius)
 		local gy = (bottom - top + 0.0) / (2 * fit_radius)
-		local maximum_local_slope = math.max(math.abs(gx), math.abs(gy))
+		local maximum_local_slope = apron_max(math.abs(gx), math.abs(gy))
 		for _, direction in ipairs(directions) do
 			local z = sample(cx + direction[1] * fit_radius,
 				cy + direction[2] * fit_radius)
 			if z then
-				maximum_local_slope = math.max(maximum_local_slope,
+				maximum_local_slope = apron_max(maximum_local_slope,
 					math.abs(z - center) / fit_radius)
 			end
 		end
@@ -2641,7 +3197,7 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 					if rise <= -minimum_rise then lower_samples = lower_samples + 1 end
 					if rise > 0 then
 						relief_score = relief_score + rise * ring[2]
-						maximum_rise = math.max(maximum_rise, rise)
+						maximum_rise = apron_max(maximum_rise, rise)
 						mountain_x = mountain_x + direction[1] * rise * ring[2]
 						mountain_y = mountain_y + direction[2] * rise * ring[2]
 					end
@@ -2653,27 +3209,28 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 			return nil
 		end
 
-		local mountain_length = math.sqrt(mountain_x * mountain_x + mountain_y * mountain_y)
+		local mountain_length = apron_sqrt(mountain_x * mountain_x + mountain_y * mountain_y)
 		if mountain_length < 1 then
 			mountain_x, mountain_y = gx, gy
-			mountain_length = math.sqrt(mountain_x * mountain_x + mountain_y * mountain_y)
+			mountain_length = apron_sqrt(mountain_x * mountain_x + mountain_y * mountain_y)
 		end
 		if mountain_length < 1 then mountain_x, mountain_y, mountain_length = 1, 0, 1 end
 		mountain_x, mountain_y = mountain_x / mountain_length, mountain_y / mountain_length
 
-		-- Leave a gentle natural grade in the core. Four height units per 100-wu tile is well under
-		-- the top-up suite's five-degree terrain-normal ceiling, even diagonally.
-		local gradient_length = math.sqrt(gx * gx + gy * gy)
-		if gradient_length > 4 then
-			gx, gy = gx * 4 / gradient_length, gy * 4 / gradient_length
+		-- A locally gentle slope can still fail the native minimum connected-area
+		-- and total-height-spread tests. Derive the retained grade from those tests.
+		local gradient_length = apron_sqrt(gx * gx + gy * gy)
+		if gradient_length > buildable_policy.maximum_gradient then
+			gx, gy = gx * buildable_policy.maximum_gradient / gradient_length,
+				gy * buildable_policy.maximum_gradient / gradient_length
 		end
 		local edit_tier = maximum_local_slope < 9 and 0
-			or math.max(1, math.ceil((maximum_local_slope - 8) / 4))
-		local pseudorandom_rank = (math.floor(cx + 0.5) * 73856093
-			+ math.floor(cy + 0.5) * 19349663
+			or apron_max(1, apron_ceil((maximum_local_slope - 8) / 4))
+		local pseudorandom_rank = (apron_floor(cx + 0.5) * 73856093
+			+ apron_floor(cy + 0.5) * 19349663
 			+ sx * 83492791 + sy * 2654435761) % 2147483647
 		return {
-			x = math.floor(cx + 0.5), y = math.floor(cy + 0.5),
+			x = apron_floor(cx + 0.5), y = apron_floor(cy + 0.5),
 			sector_x = sx, sector_y = sy, center = center,
 			gx = gx, gy = gy, mountain_x = mountain_x, mountain_y = mountain_y,
 			score = relief_score - maximum_local_slope * guim_v * 2
@@ -2734,389 +3291,30 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 			if #selected >= maximum_count then break end
 		end
 	end
-	local planning_finished_ms = now_ms()
-	local modified = 0
-	local shaped = 0
-
-	-- Keep this literal scalar implementation as the compatibility path. Native failures may enter
-	-- it only after every already-copied patch has been restored from its exact preimage.
-	local function legacy_apply(target_grid)
-		for index, candidate in ipairs(selected) do
-			-- An already-flat mountain base is a zero-edit opportunity. Retain its original terrain
-			-- exactly; only marginal sites enter the feathered shaping loop below.
-			if candidate.requires_edit then
-				shaped = shaped + 1
-				-- Vary scale and lobe phase deterministically by sector; there is no random-stream cost.
-				local variant = ((candidate.sector_x * 17 + candidate.sector_y * 31
-					+ index * 13) % 9) - 4
-				local short_radius = outer_short * (1 + variant * 0.012)
-				local long_radius = outer_long * (1 - variant * 0.009)
-				local x0 = math.max(0, math.floor(candidate.x - long_radius - 2))
-				local y0 = math.max(0, math.floor(candidate.y - long_radius - 2))
-				local x1 = math.min(width - 1, math.ceil(candidate.x + long_radius + 2))
-				local y1 = math.min(height - 1, math.ceil(candidate.y + long_radius + 2))
-				for y = y0, y1 do
-					for x = x0, x1 do
-						local dx, dy = x - candidate.x, y - candidate.y
-						local u = dx * candidate.mountain_x + dy * candidate.mountain_y
-						local v = -dx * candidate.mountain_y + dy * candidate.mountain_x
-						local ru, rv = u / short_radius, v / long_radius
-						local radius = math.sqrt(ru * ru + rv * rv)
-						if radius < 1.12 then
-							local nx, ny = 1, 0
-							if radius > 0.0001 then nx, ny = ru / radius, rv / radius end
-							local lobe3 = nx * nx * nx - 3 * nx * ny * ny
-							local lobe2 = nx * nx - ny * ny
-							local boundary = 1 + 0.055 * lobe3 + 0.035 * lobe2
-							local normalized = radius / boundary
-							if normalized < 1 then
-								local weight
-								if normalized <= core_fraction then
-									weight = 1
-								else
-									local t = (normalized - core_fraction) / (1 - core_fraction)
-									local smooth = t * t * t * (t * (t * 6 - 15) + 10)
-									weight = 1 - smooth
-								end
-								local old = target_grid:get(x, y)
-								if type(old) == "number" then
-									local target = candidate.center
-										+ candidate.gx * dx + candidate.gy * dy
-									local detail = old - target
-									local detail_retention = 1 - weight * weight * weight
-									local value = math.floor(target
-										+ detail * detail_retention + 0.5)
-									value = math.max(0, math.min(65535, value))
-									if value ~= old then
-										target_grid:set(x, y, value)
-										modified = modified + 1
-									end
-								end
-							end
-						end
-					end
-				end
-			end
-		end
-	end
-
-	local native_new_grid = Global("NewComputeGrid")
-	local native_resample = Global("GridResample")
-	local native_mul_div_add = Global("GridMulDivAdd")
-	local native_add_mul_div = Global("GridAddMulDiv")
-	local native_add = Global("GridAdd")
-	local native_clamp = Global("GridClamp")
-	local native_abs = Global("GridAbs")
-	local native_count = Global("GridCount")
-	local native_repack = Global("GridRepack")
-	local native_is_compute = Global("IsComputeGrid")
-	local point_fn = Global("point")
-	local box_fn = Global("box")
-	local native_requested = cfg_bool("OPTIMIZE_MOUNTAIN_BASE_APRON_NATIVE_RASTER", true)
-	local native_available = native_requested
-		and type(native_new_grid) == "function" and type(native_resample) == "function"
-		and type(native_mul_div_add) == "function" and type(native_add_mul_div) == "function"
-		and type(native_add) == "function" and type(native_clamp) == "function"
-		and type(native_abs) == "function" and type(native_count) == "function"
-		and type(native_repack) == "function" and type(native_is_compute) == "function"
-		and type(point_fn) == "function" and type(box_fn) == "function"
-		and type(grid.copyrect) == "function" and type(grid.new_instance) == "function"
-	local native_weight_scale, native_height_scale, native_sample_step = 4096, 256, 4
-	local native_raster_cells, native_mask_samples, native_core_samples = 0, 0, 0
-	local native_inner_restored_patch_cells = 0
-	local native_raster_used, native_raster_fallback = false, false
-	local native_raster_error = ""
-	local native_patch_journal_used, native_patch_journal_snapshots = false, 0
-	local native_patch_journal_rollback_failed = false
-	local native_raster_ms, legacy_raster_ms = 0, 0
-	local journal = {}
-	-- This raster evaluates the same pure numeric primitives across both exact core passes for all
-	-- 288 ordered opportunities. Bind them once so the hot loop does not repeat global table lookups;
-	-- arguments, call order, native-grid operations, and rounding remain unchanged.
-	local apron_floor, apron_ceil = math.floor, math.ceil
-	local apron_min, apron_max, apron_sqrt = math.min, math.max, math.sqrt
-
-	-- These cell-center bounds are the exact complement of the physical perimeter ring. Native
-	-- packing is allowed to round first; then the local U16 preimage restores this rectangle.
-	local inner_x0 = apron_ceil(ring_sectors * sector_w - 0.5)
-	local inner_y0 = apron_ceil(ring_sectors * sector_h - 0.5)
-	local inner_x1 = apron_ceil((count_x - ring_sectors) * sector_w - 0.5) - 1
-	local inner_y1 = apron_ceil((count_y - ring_sectors) * sector_h - 0.5) - 1
-
-	local function apron_weight(candidate, short_radius, long_radius, dx, dy)
-		local u = dx * candidate.mountain_x + dy * candidate.mountain_y
-		local v = -dx * candidate.mountain_y + dy * candidate.mountain_x
-		local ru, rv = u / short_radius, v / long_radius
-		local radius = apron_sqrt(ru * ru + rv * rv)
-		if radius >= 1.12 then return 0, false end
-		local nx, ny = 1, 0
-		if radius > 0.0001 then nx, ny = ru / radius, rv / radius end
-		local lobe3 = nx * nx * nx - 3 * nx * ny * ny
-		local lobe2 = nx * nx - ny * ny
-		local boundary = 1 + 0.055 * lobe3 + 0.035 * lobe2
-		local normalized = radius / boundary
-		if normalized >= 1 then return 0, false end
-		if normalized <= core_fraction then return 1, true end
-		local t = (normalized - core_fraction) / (1 - core_fraction)
-		local smooth = t * t * t * (t * (t * 6 - 15) + 10)
-		return 1 - smooth, false
-	end
-
-	-- Always attempt every copy and every free. Reverse replay is required before legacy fallback;
-	-- a failed replay is fatal because the scalar path must never start from a partially edited grid.
-	local function release_native_patch_journal(restore)
-		local errors = {}
-		for journal_index = #journal, 1, -1 do
-			local record = journal[journal_index]
-			if restore and record and record.snapshot then
-				local ok_copy, copy_error = pcall(grid.copyrect, grid, record.snapshot,
-					record.local_box, record.destination)
-				if not ok_copy then errors[#errors + 1] = "restore: " .. tostring(copy_error) end
-			end
-			if record and record.snapshot and type(record.snapshot.free) == "function" then
-				local ok_free, free_error = pcall(record.snapshot.free, record.snapshot)
-				if not ok_free then errors[#errors + 1] = "free: " .. tostring(free_error) end
-			end
-			if record then record.snapshot = nil end
-			journal[journal_index] = nil
-		end
-		return #errors == 0, table.concat(errors, " | ")
-	end
-
-	local function apply_native_patch(candidate, index)
-		local owned, owned_lookup = {}, {}
-		local source_native, journaled = nil, false
-		local function own(value)
-			if value and value ~= source_native and not owned_lookup[value] then
-				owned_lookup[value] = true
-				owned[#owned + 1] = value
-			end
-			return value
-		end
-		local ok, changed, raster_cells, mask_samples, core_samples,
-			restored_patch_cells = pcall(function()
-			local variant = ((candidate.sector_x * 17 + candidate.sector_y * 31
-				+ index * 13) % 9) - 4
-			local short_radius = outer_short * (1 + variant * 0.012)
-			local long_radius = outer_long * (1 - variant * 0.009)
-			local x0 = apron_max(0, apron_floor(candidate.x - long_radius - 2))
-			local y0 = apron_max(0, apron_floor(candidate.y - long_radius - 2))
-			local x1 = apron_min(width - 1, apron_ceil(candidate.x + long_radius + 2))
-			local y1 = apron_min(height - 1, apron_ceil(candidate.y + long_radius + 2))
-			local local_width, local_height = x1 - x0 + 1, y1 - y0 + 1
-			assert(local_width > 1 and local_height > 1, "empty native apron bounds")
-			local local_box = box_fn(0, 0, local_width, local_height)
-			local source_box = box_fn(x0, y0, x1 + 1, y1 + 1)
-			source_native = grid:new_instance(local_width, local_height)
-			assert(source_native and type(source_native.copyrect) == "function",
-				"native apron source allocation failed")
-			source_native:copyrect(grid, source_box, point_fn(0, 0))
-			local source = own(native_repack(source_native, "f", 32, true))
-			local source_format, source_bits
-			if source then source_format, source_bits = native_is_compute(source) end
-			assert(source and string.lower(tostring(source_format)) == "f" and source_bits == 32,
-				"native apron f32 source conversion failed")
-			local height_grid = own(source:clone())
-			assert(height_grid, "native apron height snapshot failed")
-			native_mul_div_add(height_grid, native_height_scale, 1, 0)
-
-			local plane_seed = own(native_new_grid(2, 2, "f", 32))
-			assert(plane_seed, "native apron plane allocation failed")
-			local function scaled_plane(x, y)
-				local value = candidate.center + candidate.gx * (x - candidate.x)
-					+ candidate.gy * (y - candidate.y)
-				return apron_floor(value * native_height_scale + 0.5)
-			end
-			plane_seed:set(0, 0, scaled_plane(x0, y0))
-			plane_seed:set(1, 0, scaled_plane(x1, y0))
-			plane_seed:set(0, 1, scaled_plane(x0, y1))
-			plane_seed:set(1, 1, scaled_plane(x1, y1))
-			local plane = own(native_resample(plane_seed, local_width, local_height, true))
-			assert(plane, "native apron plane resample failed")
-
-			local coarse_width = math.ceil((local_width - 1) / native_sample_step) + 1
-			local coarse_height = math.ceil((local_height - 1) / native_sample_step) + 1
-			local coarse = own(native_new_grid(coarse_width, coarse_height, "f", 32))
-			assert(coarse, "native apron coarse-mask allocation failed")
-			for coarse_y = 0, coarse_height - 1 do
-				local y = y0 + coarse_y * (local_height - 1) / (coarse_height - 1)
-				for coarse_x = 0, coarse_width - 1 do
-					local x = x0 + coarse_x * (local_width - 1) / (coarse_width - 1)
-					local weight = apron_weight(candidate, short_radius, long_radius,
-						x - candidate.x, y - candidate.y)
-					coarse:set(coarse_x, coarse_y,
-						apron_floor(weight * native_weight_scale + 0.5))
-				end
-			end
-			local mask = own(native_resample(coarse, local_width, local_height, true))
-			assert(mask, "native apron mask resample failed")
-			native_clamp(mask, 0, native_weight_scale)
-
-			-- Re-evaluate the complete conservative core box at full resolution. The mask is forced to
-			-- one here, and the final packed U16 result is overwritten with the literal scalar plane.
-			local core_extent = apron_ceil(long_radius * core_fraction * 1.12 + 2)
-			local core_x0 = apron_max(x0, candidate.x - core_extent)
-			local core_y0 = apron_max(y0, candidate.y - core_extent)
-			local core_x1 = apron_min(x1, candidate.x + core_extent)
-			local core_y1 = apron_min(y1, candidate.y + core_extent)
-			local exact_core_samples = 0
-			for y = apron_floor(core_y0), apron_ceil(core_y1) do
-				for x = apron_floor(core_x0), apron_ceil(core_x1) do
-					local _, in_core = apron_weight(candidate, short_radius, long_radius,
-						x - candidate.x, y - candidate.y)
-					if in_core then mask:set(x - x0, y - y0, native_weight_scale) end
-					exact_core_samples = exact_core_samples + 1
-				end
-			end
-
-			local weight_cube = own(mask:clone())
-			native_mul_div_add(weight_cube, mask, native_weight_scale, 0)
-			native_mul_div_add(weight_cube, mask, native_weight_scale, 0)
-			local inverse_cube = own(weight_cube:clone())
-			native_mul_div_add(inverse_cube, -1, 1, native_weight_scale)
-			local result = own(height_grid:clone())
-			native_mul_div_add(result, inverse_cube, native_weight_scale, 0)
-			local plane_term = own(plane:clone())
-			native_mul_div_add(plane_term, weight_cube, native_weight_scale, 0)
-			native_add(result, plane_term)
-			native_mul_div_add(result, 1, 1, 128)
-			native_mul_div_add(result, 1, native_height_scale, 0)
-			native_clamp(result, 0, 65535)
-			local packed_result = own(native_repack(result, native_is_compute(grid)))
-			assert(packed_result, "native apron result conversion failed")
-
-			for y = apron_floor(core_y0), apron_ceil(core_y1) do
-				for x = apron_floor(core_x0), apron_ceil(core_x1) do
-					local _, in_core = apron_weight(candidate, short_radius, long_radius,
-						x - candidate.x, y - candidate.y)
-					if in_core then
-						local value = apron_floor(candidate.center + candidate.gx * (x - candidate.x)
-							+ candidate.gy * (y - candidate.y) + 0.5)
-						packed_result:set(x - x0, y - y0,
-							apron_max(0, apron_min(65535, value)))
-					end
-				end
-			end
-
-			local restore_x0, restore_y0 = apron_max(x0, inner_x0), apron_max(y0, inner_y0)
-			local restore_x1, restore_y1 = apron_min(x1, inner_x1), apron_min(y1, inner_y1)
-			local restored = 0
-			if restore_x0 <= restore_x1 and restore_y0 <= restore_y1 then
-				local restore_box = box_fn(restore_x0 - x0, restore_y0 - y0,
-					restore_x1 - x0 + 1, restore_y1 - y0 + 1)
-				packed_result:copyrect(source_native, restore_box,
-					point_fn(restore_x0 - x0, restore_y0 - y0))
-				restored = (restore_x1 - restore_x0 + 1) * (restore_y1 - restore_y0 + 1)
-			end
-
-			local result_difference = native_repack(packed_result, "f", 32, true)
-			if result_difference == packed_result then result_difference = packed_result:clone() end
-			result_difference = own(result_difference)
-			local source_difference = own(native_repack(source_native, "f", 32, true))
-			assert(result_difference and result_difference ~= packed_result and source_difference,
-				"native apron difference conversion failed")
-			native_add_mul_div(result_difference, source_difference, -1)
-			native_abs(result_difference)
-			-- GridCount uses a half-open lower bound: (minimum, maximum]. Zero therefore counts every
-			-- nonzero U16 difference, including the one-unit transition changes omitted by a bound of 1.
-			local changed_cells = native_count(result_difference, 0, 2147483647)
-
-			-- Journal ownership is established before copyback so even a partially failed copy is
-			-- covered. The snapshot deliberately stays out of the transient ownership list.
-			journal[#journal + 1] = {
-				snapshot = source_native, local_box = local_box, destination = point_fn(x0, y0),
-			}
-			journaled = true
-			native_patch_journal_used = true
-			native_patch_journal_snapshots = native_patch_journal_snapshots + 1
-			grid:copyrect(packed_result, local_box, point_fn(x0, y0))
-			return changed_cells, local_width * local_height,
-				coarse_width * coarse_height, exact_core_samples, restored
-		end)
-		local cleanup_errors = {}
-		for owned_index = #owned, 1, -1 do
-			local value = owned[owned_index]
-			if value and type(value.free) == "function" then
-				local free_ok, free_error = pcall(value.free, value)
-				if not free_ok then cleanup_errors[#cleanup_errors + 1] = tostring(free_error) end
-			end
-		end
-		if not journaled and source_native and type(source_native.free) == "function" then
-			local free_ok, free_error = pcall(source_native.free, source_native)
-			if not free_ok then cleanup_errors[#cleanup_errors + 1] = tostring(free_error) end
-		end
-		if not ok then error(changed, 0) end
-		if #cleanup_errors > 0 then
-			error("native apron transient cleanup failed: "
-				.. table.concat(cleanup_errors, " | "), 0)
-		end
-		return changed, raster_cells, mask_samples, core_samples, restored_patch_cells
-	end
-
-	local function native_apply()
-		for index, candidate in ipairs(selected) do
-			if candidate.requires_edit then
-				shaped = shaped + 1
-				local changed, raster_cells, mask_samples, core_samples, restored =
-					apply_native_patch(candidate, index)
-				modified = modified + changed
-				native_raster_cells = native_raster_cells + raster_cells
-				native_mask_samples = native_mask_samples + mask_samples
-				native_core_samples = native_core_samples + core_samples
-				native_inner_restored_patch_cells = native_inner_restored_patch_cells + restored
-			end
-		end
-	end
-
 	local pause = Global("PauseInfiniteLoopDetection")
 	local resume = Global("ResumeInfiniteLoopDetection")
 	if type(pause) == "function" then pcall(pause, "SBMMountainBaseAprons") end
-	local ok_apply, apply_error
-	if native_available then
-		local native_started_ms = now_ms()
-		local ok_native, native_error = pcall(native_apply)
-		native_raster_ms = now_ms() - native_started_ms
-		if ok_native then
-			local released, release_error = release_native_patch_journal(false)
-			if not released then
-				if type(resume) == "function" then pcall(resume, "SBMMountainBaseAprons") end
-				error("native apron journal cleanup failed: " .. tostring(release_error), 0)
-			end
-			native_raster_used, ok_apply = true, true
-		else
-			native_raster_fallback = true
-			native_raster_error = tostring(native_error)
-			local restored, restore_error = release_native_patch_journal(true)
-			if not restored then
-				native_patch_journal_rollback_failed = true
-				if type(resume) == "function" then pcall(resume, "SBMMountainBaseAprons") end
-				error("native apron rollback failed: " .. tostring(restore_error), 0)
-			end
-			modified, shaped = 0, 0
-			native_raster_cells, native_mask_samples, native_core_samples = 0, 0, 0
-			native_inner_restored_patch_cells = 0
-			local legacy_started_ms = now_ms()
-			ok_apply, apply_error = pcall(legacy_apply, grid)
-			legacy_raster_ms = now_ms() - legacy_started_ms
-		end
-	else
-		if native_requested then
-			native_raster_fallback = true
-			native_raster_error = "native grid APIs unavailable"
-		end
-		local legacy_started_ms = now_ms()
-		ok_apply, apply_error = pcall(legacy_apply, grid)
-		legacy_raster_ms = now_ms() - legacy_started_ms
+	local api = {}
+	for _, name in ipairs({"NewComputeGrid", "GridRepack", "IsComputeGrid", "GridResample",
+		"GridMulDivAdd", "GridAddMulDiv", "GridAdd", "GridClamp", "GridAbs", "GridCount",
+		"GridForeach", "GridFill", "GridRound", "GridMinMax", "GridPow", "box", "point"}) do
+		api[name] = Global(name)
 	end
+	local ok_call, ok_apply, stats, apply_error = pcall(RasterNaturalMountainBaseAprons,
+		api, grid, selected, {outer_short=outer_short, outer_long=outer_long,
+			core_fraction=core_fraction,rounding_tolerance=1})
+	if not ok_call then apply_error=ok_apply;ok_apply=false;stats={} end
+	local modified, shaped = stats.modified or 0, stats.shaped or 0
+	map.SuperBigMapNativeApronStats = stats
+	if not ok_apply then OptimizationFailure("native mountain-base aprons", apply_error, map) end
 	if type(resume) == "function" then pcall(resume, "SBMMountainBaseAprons") end
-	local raster_finished_ms = now_ms()
 
 	local centers = {}
 	if ok_apply then
 		for _, candidate in ipairs(selected) do
 			centers[#centers + 1] = {
-				x = math.floor(candidate.x * height_tile + 0.5),
-				y = math.floor(candidate.y * height_tile + 0.5),
+				x = apron_floor(candidate.x * height_tile + 0.5),
+				y = apron_floor(candidate.y * height_tile + 0.5),
 				sector_x = candidate.sector_x, sector_y = candidate.sector_y,
 				maximum_rise = candidate.maximum_rise,
 				original_local_slope = candidate.local_slope,
@@ -3136,23 +3334,7 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		candidates = #candidates, considered = considered,
 		relief_rejections = relief_rejections, slope_rejections = slope_rejections,
 		ring_sectors = ring_sectors, error = ok_apply and "" or tostring(apply_error),
-		native_raster_requested = native_requested,
-		native_raster_used = native_raster_used,
-		native_raster_fallback = native_raster_fallback,
-		native_raster_error = native_raster_error,
-		native_sample_step = native_sample_step,
-		native_raster_cells = native_raster_cells,
-		native_mask_samples = native_mask_samples,
-		native_core_samples = native_core_samples,
-		native_inner_restored_patch_cells = native_inner_restored_patch_cells,
-		native_patch_journal_used = native_patch_journal_used,
-		native_patch_journal_snapshots = native_patch_journal_snapshots,
-		native_patch_journal_rollback_failed = native_patch_journal_rollback_failed,
-		planning_ms = planning_finished_ms - total_started_ms,
-		native_raster_ms = native_raster_ms,
-		legacy_raster_ms = legacy_raster_ms,
-		raster_ms = raster_finished_ms - planning_finished_ms,
-		total_ms = raster_finished_ms - total_started_ms,
+		buildable_core_policy = buildable_policy,
 	}
 	map.SuperBigMapNaturalMountainBaseApronReport = report
 	LoadingStep("natural mountain-base buildable aprons", report, map)
@@ -3163,6 +3345,12 @@ end
 -- not move or relax a top-up candidate; it proves how many of the terrain edits actually became
 -- usable construction coordinates under the game's own final grid.
 local function AuditNaturalMountainBaseBuildableAprons(map)
+	local diagnostics = SuperBigMap.Diagnostics
+	if not (diagnostics and diagnostics.GenerationAuditEnabled
+		and diagnostics.GenerationAuditEnabled()) then
+		if map then map.SuperBigMapNaturalMountainBaseApronAudit = nil end
+		return true, { skipped = true, reason = "diagnostic audit disabled" }
+	end
 	local centers = map and map.SuperBigMapNaturalMountainBaseApronCenters
 	if type(centers) ~= "table" or #centers == 0 then
 		return true, { created = 0, buildable_centers = 0, reason = "no aprons" }
@@ -3212,34 +3400,169 @@ end
 -- byte-for-byte unchanged; only failed footprints are shaped. Building gameplay cores remain exact
 -- planes, while surface collection cores retain a safe fitted grade. A slope-aligned, irregular-width
 -- C2 quintic feather prevents either transition from reading as a stamped circular terrace.
-local function PrepareOuterResourceTerrain(map, options)
-	local passage_only = type(options) == "table" and options.passage_only == true
+-- A protected, already-usable deposit must keep its original footprint, but a hard zero in a
+-- neighboring pad's deformation mask cuts a circular wall around that footprint. Fade the
+-- DEFORMATION (not the source terrain) to zero with matching slope/curvature at both ends.
+local function ProtectedTerrainBlendWeight(distance, radius, transition)
+	if distance <= radius then return 0 end
+	if transition <= 0 or distance >= radius + transition then return 1 end
+	local t = (distance - radius) / (transition + 0.0)
+	return t * t * t * (t * (t * 6 - 15) + 10)
+end
+
+-- The old predicates reject distance < minimum, not <= minimum. Axial hex
+-- distance is integral, so ceil(minimum)-1 is the exact forbidden disk radius.
+-- Each preparation owns its indexes; only selected pads extend the mutable one.
+local function NewRocketClearanceIndex(minimum)
+	local rows = {}
+	local radius = math.ceil(minimum) - 1
+	local function add(q, r)
+		for dq = -radius, radius do
+			local row = rows[q + dq]
+			if not row then row = {}; rows[q + dq] = row end
+			local first = math.max(-radius, -dq - radius)
+			local last = math.min(radius, -dq + radius)
+			for dr = first, last do row[r + dr] = true end
+		end
+	end
+	local function contains(q, r)
+		local row = rows[q]
+		return row ~= nil and row[r] == true
+	end
+	return { Add = add, Contains = contains }
+end
+-- ROCKET_CLEARANCE_INDEX_END
+
+-- Deterministic candidate-first rocket search; no engine/global RNG dependency.
+local function NewBoundedRocketSearch(search_limit, preferred_minimum, seed)
+	local preferred, remaining = {}, {}
+	for dq = -search_limit, search_limit do
+		for dr = -search_limit, search_limit do
+			local distance = math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr))
+			if distance <= search_limit then
+				local list = distance >= preferred_minimum and preferred or remaining
+				list[#list + 1] = { dq, dr, distance }
+			end
+		end
+	end
+	local stats = { seed = seed, universe = #preferred + #remaining,
+		groups = 0, attempts = 0, continued_groups = 0, exhausted_groups = 0 }
+	local function permutation(list, value)
+		local count, cursor = #list, 0
+		if count == 0 then return function() return nil end end
+		local first = value % count
+		local step = math.max(1, math.floor(value / count) % count)
+		local function coprime(a, b)
+			while b ~= 0 do a, b = b, a % b end
+			return a == 1
+		end
+		while not coprime(step, count) do
+			step = step + 1
+			if step >= count then step = 1 end
+		end
+		return function()
+			if cursor >= count then return nil end
+			local value = list[(first + cursor * step) % count + 1]
+			cursor = cursor + 1
+			return value
+		end
+	end
+	local function choose(plan, score)
+		local value = (seed + plan * 83492791 + (stats.groups + 1) * 19349663) % 2147483647
+		local next_preferred = permutation(preferred, value)
+		local next_remaining = permutation(remaining, (value + 104729) % 2147483647)
+		local best, attempts = nil, 0
+		local function visit(next_offset, budget)
+			for _ = 1, budget do
+				local offset = next_offset()
+				if not offset then return end
+				attempts = attempts + 1
+				local candidate = score(offset[1], offset[2], offset[3], best and best.score)
+				if candidate and (not best or candidate.score < best.score) then best = candidate end
+			end
+		end
+		-- A quality sample, not an acceptance waiver: every surviving candidate goes
+		-- through the unchanged scorer. Preserve the historical 3:1 sampling balance.
+		visit(next_preferred, 192)
+		visit(next_remaining, 256 - attempts)
+		if not best then
+			stats.continued_groups = stats.continued_groups + 1
+			-- Continue these same finite iterators without re-testing a single offset.
+			-- Sparse terrain cannot fail merely because the first budget was unlucky.
+			while not best and attempts < stats.universe do
+				local before = attempts
+				visit(next_preferred, 192)
+				visit(next_remaining, 256 - (attempts - before))
+				if attempts == before then break end
+			end
+		end
+		stats.groups = stats.groups + 1
+		stats.attempts = stats.attempts + attempts
+		if not best then stats.exhausted_groups = stats.exhausted_groups + 1 end
+		return best, attempts
+	end
+	return { Choose = choose, stats = stats }
+end
+-- BOUNDED_ROCKET_SEARCH_END
+
+-- The generator object is transient. Cache this private phase seed on its map so
+-- later terrain-repair attempts cannot silently switch to a constant-zero seed.
+local function ResolveBoundedRocketSeed(map)
+	local cached = map.SuperBigMapBoundedRocketSeed
+	if cached ~= nil then
+		if type(cached) ~= "number" or cached ~= math.floor(cached) or cached < 1 or cached >= 2147483647 then
+			return nil, "invalid cached private rocket seed"
+		end
+		return cached
+	end
+	local generator = map.RandomMapGenObject
+	local numeric = tonumber(type(generator) == "table" and generator.Seed or nil)
+		or tonumber(map.SuperBigMapPlacementSeed)
+	if not numeric then return nil, "map generation seed unavailable for rocket planning" end
+	local private_seed = math.abs(math.floor(numeric)) % 2147483647
+	local material = tostring(type(generator) == "table" and generator.GenerationHash or "")
+		.. "|" .. tostring(map.mapdata and map.mapdata.RandomMapPreset or "")
+		.. "|sbm-bounded-rocket-v1"
+	for index = 1, #material do
+		private_seed = (private_seed * 48271 + string.byte(material, index) + 1) % 2147483647
+	end
+	if private_seed == 0 then private_seed = 1 end
+	map.SuperBigMapBoundedRocketSeed = private_seed
+	return private_seed
+end
+-- BOUNDED_ROCKET_SEED_END
+
+local function NewRocketBlendEdgeGuard(width, height, core, outer, transition, cells_per_hex)
+	-- Bound the complete native raster, not just the landing footprint. These are
+	-- the raster's adaptive cap and maximum angular width; the regression checks
+	-- them against the application code so a future change cannot stale this bound.
+	local radius = core + math.max(outer - core, transition,
+		36 * cells_per_hex, 2 * cells_per_hex) * 1.35
+	-- Two cells of interpolation margin plus outward four-cell alignment on both
+	-- ends. Keep the physical boundary strictly outside even the rounded rectangle.
+	local clearance = radius + 10
+	return function(cx, cy)
+		return cx > clearance and cy > clearance
+			and cx < width - 1 - clearance and cy < height - 1 - clearance
+	end
+end
+-- ROCKET_BLEND_EDGE_GUARD_END
+
+local function PrepareOuterResourceTerrain(map)
+	local math, type, ipairs, pairs, table = math, type, ipairs, pairs, table
 	if not cfg_bool("PREPARE_OUTER_RESOURCE_TERRAIN", true) then
 		return false, { reason = "disabled", resources = 0, patches = 0 }
 	end
 	local mapdata = map and map.mapdata
-	if type(mapdata) ~= "table" or mapdata.Environment == "Underground"
+	if type(mapdata) ~= "table" or Engine.MapDataEnvironment(mapdata) == "Underground"
 		or type(map.MapForEach) ~= "function" then
 		return false, { reason = "surface map unavailable", resources = 0, patches = 0 }
-	end
-	if passage_only then
-		-- A fresh invocation owns these primitive records. Never let a failed retry expose a stale
-		-- two-pad certificate from an earlier attempt on the same map instance.
-		map.SuperBigMapOuterPassagePads = nil
-		map.SuperBigMapOuterPassageTerrainReport = nil
 	end
 	local terrain_api = Global("terrain")
 	local grid_to_compute = Global("GridToCompute")
 	local world_to_hex = Global("WorldToHex")
 	local hex_to_world = Global("HexToWorld")
 	local point_fn = Global("point")
-	local precise_ticks = Global("GetPreciseTicks")
-	local function now_ms()
-		if type(precise_ticks) ~= "function" then return 0 end
-		local ok, value = pcall(precise_ticks)
-		return ok and type(value) == "number" and value or 0
-	end
-	local prepare_started_ms = now_ms()
 	if type(terrain_api) ~= "table" or type(terrain_api.GetHeightGrid) ~= "function"
 		or type(terrain_api.SetHeightGrid) ~= "function"
 		or type(grid_to_compute) ~= "function" or type(world_to_hex) ~= "function"
@@ -3300,8 +3623,6 @@ local function PrepareOuterResourceTerrain(map, options)
 	-- carry the marker identity into the bounded retry so it becomes a patch
 	-- candidate even if a transient grid read says it is ready again.  This does
 	-- not broaden terrain edits: all other ready footprints remain protected.
-	local prior_terrain_plan_present = type(map.SuperBigMapOuterResourceTerrainSites) == "table"
-		or type(map.SuperBigMapOuterResourceRocketPads) == "table"
 	local retry_failed_sites, retry_failed_markers, retry_failed_resource_kinds = {}, {}, {}
 	if type(map.SuperBigMapOuterResourceTerrainSites) == "table" then
 		for _, previous in ipairs(map.SuperBigMapOuterResourceTerrainSites) do
@@ -3329,7 +3650,7 @@ local function PrepareOuterResourceTerrain(map, options)
 
 	local resources = {}
 	local class_counts = { surface = 0, extractor = 0 }
-	pcall(map.MapForEach, map, "map", "DepositMarker", function(marker)
+	local scan_ok, scan_error = pcall(map.MapForEach, map, "map", "DepositMarker", function(marker)
 		if not marker then return end
 		local surface = IsKindOfSafe(marker, "SurfaceDepositMarker")
 		local extractor = IsKindOfSafe(marker, "SubsurfaceDepositMarker")
@@ -3355,10 +3676,58 @@ local function PrepareOuterResourceTerrain(map, options)
 				marker.SuperBigMapResourceClusterAnomalyCapacity),
 			cluster_reward_capacity = tonumber(
 				marker.SuperBigMapResourceClusterRewardCapacity),
+			cluster_dome_bonus = marker.SuperBigMapResourceClusterDomeBonus == true,
 			cluster_anchor = marker.SuperBigMapResourceClusterAnchor == true,
 			cluster_premium = marker.SuperBigMapResourceClusterPremium == true,
+			cluster_premium_limit = tonumber(marker.SuperBigMapResourceClusterPremiumLimit),
+			cluster_settled = marker.SuperBigMapResourceClusterSettled == true,
 		}
 	end)
+	local found = {}
+	local seen_by_plan = {}
+	for _, entry in ipairs(resources) do
+		found[entry.marker] = true
+		if entry.cluster_plan then
+			seen_by_plan[entry.cluster_plan] = (seen_by_plan[entry.cluster_plan] or 0) + 1
+		end
+	end
+	local missing_cluster_markers = {}
+	local captured_by_plan, plan_differences = {}, {}
+	for _, original in ipairs(map.SuperBigMapTopUpClusterMarkerDebug or {}) do
+		captured_by_plan[original.plan] = (captured_by_plan[original.plan] or 0) + 1
+		local current_plan = tonumber(original.marker
+			and original.marker.SuperBigMapResourceClusterPlan)
+		if current_plan ~= original.plan then
+			plan_differences[#plan_differences + 1] = tostring(original.plan)
+				.. "->" .. tostring(current_plan) .. "@" .. tostring(original.x)
+				.. "," .. tostring(original.y)
+		end
+		if not found[original.marker] then
+			local marker = original.marker
+			local position = ObjectPosition(marker)
+			local x, y = PointXY(position)
+			missing_cluster_markers[#missing_cluster_markers + 1] = string.format(
+				"plan=%s resource=%s initial=%s,%s current=%s,%s class=%s surface=%s subsurface=%s terrain=%s band=%s",
+				tostring(original.plan), tostring(original.resource), tostring(original.x),
+				tostring(original.y), tostring(x), tostring(y), tostring(marker and marker.class),
+				tostring(IsKindOfSafe(marker, "SurfaceDepositMarker")),
+				tostring(IsKindOfSafe(marker, "SubsurfaceDepositMarker")),
+				tostring(IsKindOfSafe(marker, "TerrainDepositMarker")),
+				tostring(in_outer_band(x, y)))
+		end
+	end
+	local plan_counts = {}
+	for plan, count in pairs(captured_by_plan) do
+		plan_counts[#plan_counts + 1] = tostring(plan) .. ":" .. tostring(count)
+			.. "/" .. tostring(seen_by_plan[plan] or 0)
+	end
+	table.sort(plan_counts)
+	map.SuperBigMapTopUpClusterMarkerDebugSummary =
+		"scan=" .. tostring(scan_ok) .. " error=" .. tostring(scan_error)
+		.. " captured=" .. tostring(#(map.SuperBigMapTopUpClusterMarkerDebug or {}))
+		.. " plans=" .. table.concat(plan_counts, ",")
+		.. " plan_differences=" .. table.concat(plan_differences, "; ")
+		.. " missing=" .. table.concat(missing_cluster_markers, "; ")
 	table.sort(resources, function(a, b)
 		if a.q == b.q then
 			if a.r == b.r then return a.resource < b.resource end
@@ -3446,7 +3815,7 @@ local function PrepareOuterResourceTerrain(map, options)
 		return exact_offsets_ready(q, r, rocket_offsets, true)
 	end
 
-	local patches, resource_sites, rocket_sites, passage_sites = {}, {}, {}, {}
+	local patches, resource_sites, rocket_sites = {}, {}, {}
 	local extractor_core = math.max(2,
 		cfg_number("OUTER_RESOURCE_EXTRACTOR_CORE_RADIUS_HEXES", 3))
 	local extractor_feather = math.max(extractor_core + 2,
@@ -3585,7 +3954,7 @@ local function PrepareOuterResourceTerrain(map, options)
 	local protected_ready_sites = {}
 	local forced_resource_repairs = 0
 	local maximum_resource_core = 0
-	for _, entry in ipairs(passage_only and {} or resources) do
+	for _, entry in ipairs(resources) do
 		local exact_extractor_offsets = entry.kind == "extractor"
 			and extractor_offsets(entry.resource) or nil
 		local radius = entry.kind == "extractor"
@@ -3606,19 +3975,10 @@ local function PrepareOuterResourceTerrain(map, options)
 		local grid_ready = exact_extractor_offsets
 			and exact_offsets_ready(entry.q, entry.r, exact_extractor_offsets, true)
 			or axial_disk_ready(entry.q, entry.r, radius, entry.kind == "extractor")
-		-- Streamed clusters deliberately group several footprints inside one terrain component.
-		-- Settle every planned extractor in the initial transaction even when the stale pre-rebuild
-		-- BuildableGrid calls it ready: otherwise a neighbouring cluster feather can expose that
-		-- skipped footprint only after the authoritative rebuild and force a complete repair cycle.
-		-- Retries retain their existing failure-directed scope.
-		local stream_planned_extractor = not prior_terrain_plan_present
-			and entry.kind == "extractor" and entry.cluster_plan ~= nil
 		local ready = grid_ready and entry.force_retry ~= true
-			and not stream_planned_extractor
 		local site = {
 			marker = entry.marker, x = entry.x, y = entry.y, q = entry.q, r = entry.r,
 			kind = entry.kind, resource = entry.resource, ready_before = grid_ready,
-			cluster_plan = entry.cluster_plan,
 			force_retry = entry.force_retry == true,
 			core_radius = radius, world_core_radius = world_radius,
 			required_core_radius = required_core, level_core_radius = level_core,
@@ -3675,8 +4035,10 @@ local function PrepareOuterResourceTerrain(map, options)
 			math.floor(cfg_number("OUTER_RESOURCE_CLUSTER_MAXIMUM_EXTRACTOR_DEPOSITS", 3))))
 	local cluster_radius = math.max(4,
 		math.floor(cfg_number("OUTER_RESOURCE_CLUSTER_RADIUS_HEXES", 12)))
-	local maximum_rocket_pads = passage_only and 0 or math.max(0,
-		math.floor(cfg_number("OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT", 10)))
+	-- One pad per cluster, so this ceiling may never sit below the cluster ceiling.
+	local maximum_rocket_pads = math.max(
+		math.floor(cfg_number("OUTER_RESOURCE_CLUSTER_MAXIMUM_COUNT", 12)),
+		math.floor(cfg_number("OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT", 12)))
 	local rocket_extra_feather = math.max(3,
 		cfg_number("OUTER_RESOURCE_ROCKET_PAD_EXTRA_FEATHER_HEXES", 6))
 	local radius_reference = resources[1]
@@ -3685,177 +4047,140 @@ local function PrepareOuterResourceTerrain(map, options)
 			rocket_offsets, rocket_hex_radius) or rocket_hex_radius
 	local rocket_level_core = math.ceil(rocket_world_radius + 1)
 	local rocket_required_core = math.ceil(rocket_world_radius + 3)
-	local rocket_outer_radius = rocket_required_core + rocket_extra_feather
-	-- Candidate searches revisit the same clearance neighbourhood tens of thousands of times. Build
-	-- exact axial forbidden-cell masks once, retaining the original strict-distance predicate while
-	-- replacing repeated full scans of every resource and previously selected landing pad.
-	local function mark_axial_forbidden(mask, cq, cr, radius)
-		local added = 0
-		for dq = -radius, radius do
-			local q = cq + dq
-			local row = mask[q]
-			if not row then
-				row = {}
-				mask[q] = row
-			end
-			local dr_min = math.max(-radius, -dq - radius)
-			local dr_max = math.min(radius, -dq + radius)
-			for dr = dr_min, dr_max do
-				local r = cr + dr
-				if row[r] ~= true then
-					row[r] = true
-					added = added + 1
-				end
-			end
+	-- The level core reaches the centres of the first ring outside the pad shape, not their outer
+	-- halves. Against a steep slope that ring stays steep, and the engine then marks every shape
+	-- edge hex with two such neighbours unbuildable (g_NCF_MinUnbuildableNeighbours), so the same
+	-- patch fails again on every repair. A pad that failed the previous authoritative audit levels
+	-- one more hex per repair (at most up to the required core); pads that passed are untouched.
+	local rocket_level_boost = type(map.SuperBigMapRocketPadLevelBoost) == "table"
+		and map.SuperBigMapRocketPadLevelBoost or {}
+	for _, previous in ipairs(type(map.SuperBigMapOuterResourceRocketPads) == "table"
+		and map.SuperBigMapOuterResourceRocketPads or {}) do
+		if previous.verified == false and previous.cluster_plan ~= nil then
+			rocket_level_boost[previous.cluster_plan] = math.min(
+				rocket_required_core - rocket_level_core,
+				(rocket_level_boost[previous.cluster_plan] or 0) + 1)
 		end
-		return added
 	end
-	local function axial_mask_contains(mask, q, r)
-		local row = mask[q]
-		return row ~= nil and row[r] == true
-	end
-	local resource_clearance_minimum = rocket_required_core + maximum_resource_core + 1
-	local resource_clearance_radius = math.max(0, math.ceil(resource_clearance_minimum) - 1)
-	local resource_clearance_mask, resource_clearance_mask_cells = {}, 0
-	for _, entry in ipairs(resources) do
-		resource_clearance_mask_cells = resource_clearance_mask_cells
-			+ mark_axial_forbidden(resource_clearance_mask, entry.q, entry.r,
-				resource_clearance_radius)
-	end
-	local rocket_clearance_minimum = rocket_hex_radius * 2 + 4
-	local rocket_clearance_radius = math.max(0, math.ceil(rocket_clearance_minimum) - 1)
-	local rocket_clearance_mask, rocket_clearance_mask_cells = {}, 0
-	local resource_clearance_queries, resource_clearance_rejections = 0, 0
-	local rocket_clearance_queries, rocket_clearance_rejections = 0, 0
-	local function inner_rectangle_clearance(x, y)
-		local inner_left, inner_top = band_x, band_y
-		local inner_right, inner_bottom = map_w - band_x, map_h - band_y
-		local nearest_x = math.max(inner_left, math.min(inner_right, x))
-		local nearest_y = math.max(inner_top, math.min(inner_bottom, y))
-		local dx, dy = x - nearest_x, y - nearest_y
-		return math.sqrt(dx * dx + dy * dy)
-	end
+	map.SuperBigMapRocketPadLevelBoost = rocket_level_boost
+	local rocket_outer_radius = rocket_required_core + rocket_extra_feather
+	local rocket_blend_fits = NewRocketBlendEdgeGuard(width, height,
+		rocket_level_core * cells_per_hex, rocket_outer_radius * cells_per_hex,
+		transition_minimum_width * cells_per_hex, cells_per_hex)
+	local resource_clearance_index = NewRocketClearanceIndex(
+		rocket_required_core + maximum_resource_core + 1)
+	for _, entry in ipairs(resources) do resource_clearance_index.Add(entry.q, entry.r) end
+	local rocket_clearance_index = NewRocketClearanceIndex(rocket_hex_radius * 2 + 4)
 	local function resource_clearance(q, r)
-		resource_clearance_queries = resource_clearance_queries + 1
-		local clear = not axial_mask_contains(resource_clearance_mask, q, r)
-		if not clear then resource_clearance_rejections = resource_clearance_rejections + 1 end
-		return clear
+		return not resource_clearance_index.Contains(q, r)
 	end
-	local function separated_from_rocket_pads(q, r, clearance_mask)
-		rocket_clearance_queries = rocket_clearance_queries + 1
-		local clear = not axial_mask_contains(clearance_mask or rocket_clearance_mask, q, r)
-		if not clear then rocket_clearance_rejections = rocket_clearance_rejections + 1 end
-		return clear
+	local function separated_from_rocket_pads(q, r)
+		return not rocket_clearance_index.Contains(q, r)
 	end
 	local relief_directions = {
 		{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
 		{ 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 },
 	}
-	-- Relief is descriptive metadata for the selected pad and is not part of the score below.
-	-- Keep the literal eager path behind a switch, but normally defer its identical eight samples
-	-- until after each group's winner is fixed. The extra winner-center read certifies that the
-	-- immutable height grid still matches the exact center retained by the existing height cache.
-	local rocket_relief_deferral_requested =
-		cfg_bool("OPTIMIZE_OUTER_RESOURCE_ROCKET_RELIEF_DEFERRAL", true)
-	local rocket_relief_deferral_used = rocket_relief_deferral_requested
-	local rocket_relief_viable_candidates = 0
-	local rocket_relief_selected_groups = 0
-	local rocket_relief_deferred_reads = 0
-	local rocket_relief_center_mismatches = 0
-	local rocket_bounded = {
-		requested = cfg_bool("OPTIMIZE_OUTER_RESOURCE_ROCKET_BOUNDED_PLANNER", true),
-		used = false, fallback = false, error = "", private_seed = 0,
-		groups_attempted = 0, groups_completed = 0, candidates_scored = 0,
-		full_budget_groups = 0,
-		viable_candidates = 0, ready_candidates = 0,
-		offset_universe = 0, preferred_offsets = 0, group_trace = "", private_rng_draws = 0,
-		private_mask_cells = 0, selected_max_height_range = 0,
-		offsets_attempted = 0, preferred_attempted = 0, remaining_attempted = 0,
-		private_ready_choices = 0,
-		precommit_published_pads = -1, precommit_committed_mask_cells = -1,
-		committed_mask_matches_private = false, plan_digest = 0,
-	}
-	rocket_bounded.scored_budget_per_group = 256
-	rocket_bounded.preferred_scored_budget_per_group = math.max(1,
-		math.floor(rocket_bounded.scored_budget_per_group * 0.75))
-	-- The exhaustive rocket-pad scorer evaluates heavily overlapping footprints. The height grid is
-	-- immutable throughout planning, so cache each axial hex sample exactly once instead of repeating
-	-- the same WorldToHex/grid lookup for every neighbouring candidate. A false sentinel preserves
-	-- out-of-map failures without changing candidate order, scoring, or the selected pad.
+	-- Planning only collects patches: this compute grid is immutable until all pad winners
+	-- have been chosen. Keep samples local to this invocation (including repair retries), update
+	-- pad exclusions at each commit, never cache readiness, and retain strict score ties.
 	local rocket_height_cache = {}
-	local rocket_height_cache_hits, rocket_height_cache_misses = 0, 0
-	local rocket_candidates_scored = 0
+	local rocket_sampling = {
+		height_hits = 0, height_misses = 0, viable_candidates = 0,
+		selected_groups = 0, relief_reads = 0,
+		pruned_score = 0, pruned_range = 0,
+	}
 	local function cached_rocket_height(q, r, known_x, known_y)
 		local row = rocket_height_cache[q]
-		if not row then
-			row = {}
-			rocket_height_cache[q] = row
+		if not row then row = {}; rocket_height_cache[q] = row end
+		local value = row[r]
+		if value ~= nil then
+			rocket_sampling.height_hits = rocket_sampling.height_hits + 1
+			return value ~= false and value or nil
 		end
-		local cached = row[r]
-		if cached ~= nil then
-			rocket_height_cache_hits = rocket_height_cache_hits + 1
-			return cached ~= false and cached or nil
-		end
-		rocket_height_cache_misses = rocket_height_cache_misses + 1
+		rocket_sampling.height_misses = rocket_sampling.height_misses + 1
 		local x, y = known_x, known_y
 		if x == nil then x, y = world_xy(q, r) end
-		if not x then
-			row[r] = false
-			return nil
-		end
-		local value = grid_value(x / height_tile, y / height_tile)
+		value = x and grid_value(x / height_tile, y / height_tile) or nil
 		row[r] = value ~= nil and value or false
 		return value
 	end
-	local function candidate_score(q, r, cq, cr, clearance_mask)
-		rocket_candidates_scored = rocket_candidates_scored + 1
-		if not resource_clearance(q, r)
-			or not separated_from_rocket_pads(q, r, clearance_mask) then return nil end
+	local function candidate_score(q, r, cq, cr, best_score, known_distance)
+		local distance = known_distance or axial_distance(q, r, cq, cr)
+		-- Range is nonnegative, and even a ready footprint cannot score below this.
+		-- Equality cannot replace the earlier winner: the traversal uses strict '<'.
+		if best_score and -1000000000 + distance >= best_score then
+			rocket_sampling.pruned_score = rocket_sampling.pruned_score + 1
+			return nil
+		end
+		if not resource_clearance(q, r) or not separated_from_rocket_pads(q, r) then return nil end
 		local x, y = world_xy(q, r)
 		if not x or not in_outer_band(x, y) then return nil end
-		-- The central 16x16 sectors are a hard no-write area. Keep the conservative live landing
-		-- footprint wholly on the outer side before scoring the candidate; the broader natural
-		-- feather may approach that boundary because the raster restores all inner cells exactly.
-		local inner_clearance = inner_rectangle_clearance(x, y)
-		if inner_clearance <= rocket_required_core * hex_size then return nil end
 		local edge_world = (rocket_outer_radius + 1) * hex_size
 		if x < edge_world or y < edge_world or x >= map_w - edge_world
 			or y >= map_h - edge_world then return nil end
-		local cx, cy = x / height_tile, y / height_tile
 		local center = cached_rocket_height(q, r, x, y)
 		if not center then return nil end
+		local ready, score_bias
+		if best_score then
+			-- Read-only live predicate, not a cached verdict. Planning does not mutate
+			-- terrain/buildability or pads within this group's candidate traversal.
+			ready = rocket_shape_ready(q, r)
+			score_bias = ready and -1000000000 or 0
+			if score_bias + distance >= best_score then
+				rocket_sampling.pruned_score = rocket_sampling.pruned_score + 1
+				return nil
+			end
+		end
 		local range_min, range_max = center, center
 		for _, offset in ipairs(rocket_offsets) do
 			local z = cached_rocket_height(q + offset[1], r + offset[2])
 			if not z then return nil end
 			range_min, range_max = math.min(range_min, z), math.max(range_max, z)
-		end
-		rocket_relief_viable_candidates = rocket_relief_viable_candidates + 1
-		local maximum_rise, higher, mountain = 0, 0, false
-		if not rocket_relief_deferral_used then
-			-- Literal compatibility path: retain the accepted eager read order and predicate.
-			for _, direction in ipairs(relief_directions) do
-				local z = grid_value(cx + direction[1] * 12 * cells_per_hex,
-					cy + direction[2] * 12 * cells_per_hex)
-				if z and z - center >= 5 * guim_v then
-					maximum_rise = math.max(maximum_rise, z - center)
-					higher = higher + 1
-				end
+			-- Additional samples can only widen the range. Use the original score's
+			-- operation order; no approximate tolerance, changed weights or quota.
+			if best_score and score_bias + (range_max - range_min) * 100 + distance
+				>= best_score then
+				rocket_sampling.pruned_range = rocket_sampling.pruned_range + 1
+				return nil
 			end
-			mountain = maximum_rise >= 5 * guim_v and higher >= 2
 		end
-		local ready = rocket_shape_ready(q, r)
+		rocket_sampling.viable_candidates = rocket_sampling.viable_candidates + 1
+		if ready == nil then ready = rocket_shape_ready(q, r) end
 		return {
 			x = x, y = y, q = q, r = r, ready_before = ready,
-			mountain = mountain, maximum_rise = maximum_rise, higher_samples = higher,
 			height_range = range_max - range_min,
-			inner_clearance = inner_clearance,
 			score = (ready and -1000000000 or 0) + (range_max - range_min) * 100
-				+ axial_distance(q, r, cq, cr),
+				+ distance,
 		}
 	end
-	local passage_plan
-	do
+	local function finalize_rocket_relief(best)
+		-- Surrounding relief is descriptive metadata, not a selection predicate or score.
+		-- Reuse the winning center and perform the same eight reads only after selection.
+		-- A direct center read certifies the immutable planning epoch before publication.
+		local row = rocket_height_cache[best.q]
+		local center = row and row[best.r]
+		local cx, cy = best.x / height_tile, best.y / height_tile
+		local reloaded_center = grid_value(cx, cy)
+		rocket_sampling.relief_reads = rocket_sampling.relief_reads + 1
+		if type(center) ~= "number" or reloaded_center ~= center then
+			return false, "deferred rocket relief immutable-grid certificate failed"
+		end
+		local maximum_rise, higher = 0, 0
+		for _, direction in ipairs(relief_directions) do
+			local z = grid_value(cx + direction[1] * 12 * cells_per_hex,
+				cy + direction[2] * 12 * cells_per_hex)
+			rocket_sampling.relief_reads = rocket_sampling.relief_reads + 1
+			if z and z - center >= 5 * guim_v then
+				maximum_rise = math.max(maximum_rise, z - center)
+				higher = higher + 1
+			end
+		end
+		best.mountain = maximum_rise >= 5 * guim_v and higher >= 2
+		best.maximum_rise, best.higher_samples = maximum_rise, higher
+		rocket_sampling.selected_groups = rocket_sampling.selected_groups + 1
+		return true
+	end
 	local cluster_groups_by_plan, cluster_groups = {}, {}
 	for index, entry in ipairs(resources) do
 		if entry.cluster_plan then
@@ -3867,8 +4192,9 @@ local function PrepareOuterResourceTerrain(map, options)
 					resource_target = entry.cluster_resource_target,
 					extractor_target = entry.cluster_extractor_target,
 					anomaly_capacity = entry.cluster_anomaly_capacity,
+					dome_bonus = entry.cluster_dome_bonus == true,
 					reward_capacity = entry.cluster_reward_capacity,
-					anchors = 0, premiums = 0,
+					anchors = 0, premiums = 0, premium_limit = 1, settled = false,
 				}
 				cluster_groups_by_plan[entry.cluster_plan] = group
 				cluster_groups[#cluster_groups + 1] = group
@@ -3876,432 +4202,28 @@ local function PrepareOuterResourceTerrain(map, options)
 			group.members[#group.members + 1] = index
 			if entry.cluster_anchor then group.anchors = group.anchors + 1 end
 			if entry.cluster_premium then group.premiums = group.premiums + 1 end
+			-- A cluster that settled (sbm_deposits) may hold more than one premium deposit.
+			if entry.cluster_premium_limit then
+				group.premium_limit = math.max(group.premium_limit, entry.cluster_premium_limit)
+			end
+			if entry.cluster_settled then group.settled = true end
 		end
-	end
-
-	-- v972 lazy-underground pad reservation. This passage-only invocation runs after every
-	-- resource/anomaly/effect placement and audit, while the outer pass-edit transaction is still
-	-- suspended and before the scheduled canonical Surface rebuild. It does not alter the six
-	-- resource-cluster rocket pads or any top-up quota. Two private, deterministic Elevator centers
-	-- are selected from the physical outer two-sector band, replayed exactly, and added to this same
-	-- organic native patch journal. No engine/global RNG is consumed and no object is published here.
-	passage_plan = passage_only and {
-		requested = passage_only and cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false)
-			and cfg_bool("LAZY_UNDERGROUND_OUTER_PASSAGE_PADS", true),
-		used = false, error = "", required = 2, selected = 0,
-		direct_outer_sampling = true,
-		plan_started_ms = now_ms(), plan_ms = 0,
-		attempt_cap_per_site = 32, viable_target_per_site = 4,
-		attempts = 0, viable = 0, shape_checks = 0,
-		resource_rejections = 0, rocket_rejections = 0, patch_rejections = 0,
-		object_rejections = 0, ring_rejections = 0, spacing_rejections = 0,
-		deposit_filter_checks = 0, deposit_filter_rejections = 0,
-		concrete_markers = 0, geyser_markers = 0,
-		private_seed = 0, private_final_state = 0, private_draws = 0,
-		replay_attempts = 0, replay_viable = 0, replay_exact = false,
-		shape_hexes = 0, shape_radius = 0, level_core_hexes = 0,
-		outer_feather_hexes = 0, conservative_visit_radius_world = 0,
-		inner_no_write = false, all_changed_cells_outer = false, plan_digest = 0,
-	} or nil
-	if passage_plan and passage_plan.requested then
-		local get_shape = Global("GetExtendedSpawnShape")
-		local validate_shape = Global("ValidateEachShapeHexPos")
-		local snap_world = Global("SnapWorldToHex")
-		local object_grid = map.object_hex_grid
-		local get_obstructions = object_grid and object_grid.GetBuildObstructions
-		local shape_ok, passage_shape = false, nil
-		if type(get_shape) == "function" then
-			shape_ok, passage_shape = pcall(get_shape, "Elevator")
-		end
-		local const_random = type(const_tbl) == "table" and const_tbl.RandomMap or nil
-		local minimum_passage_distance = type(const_random) == "table"
-			and tonumber(const_random.UndergroundPassagesMinDistance) or nil
-		if ring_sectors ~= 2 then
-			passage_plan.error = "physical outer passage ring must be exactly two sectors"
-		elseif not shape_ok or type(passage_shape) ~= "table" or #passage_shape == 0
-			or type(validate_shape) ~= "function" or type(snap_world) ~= "function"
-			or not object_grid or type(get_obstructions) ~= "function"
-			or type(minimum_passage_distance) ~= "number" or minimum_passage_distance <= 0 then
-			passage_plan.error = "exact Elevator/passage planning APIs are unavailable"
-		else
-			local passage_offsets, passage_radius = {}, 0
-			for _, shape_pt in ipairs(passage_shape) do
-				local dq, dr = PointXY(shape_pt)
-				if type(dq) == "number" and type(dr) == "number" then
-					dq, dr = math.floor(dq + 0.5), math.floor(dr + 0.5)
-					passage_offsets[#passage_offsets + 1] = { dq, dr }
-					passage_radius = math.max(passage_radius,
-						math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr)))
-				end
-			end
-			passage_plan.shape_hexes = #passage_offsets
-			passage_plan.shape_radius = passage_radius
-			local radius_reference = resources[1]
-			local reference_q = radius_reference and radius_reference.q
-			local reference_r = radius_reference and radius_reference.r
-			if type(reference_q) ~= "number" or type(reference_r) ~= "number" then
-				local reference_ok, q, r = pcall(world_to_hex, point_fn(map_w / 2, map_h / 2))
-				if reference_ok and type(q) == "number" and type(r) == "number" then
-					reference_q, reference_r = q, r
-				end
-			end
-			local passage_world_radius = type(reference_q) == "number"
-				and offsets_world_radius_hexes(reference_q, reference_r,
-					passage_offsets, passage_radius) or nil
-			if type(passage_world_radius) ~= "number" or passage_world_radius <= 0 then
-				passage_plan.error = "Elevator world-radius certificate is unavailable"
-				passage_world_radius = math.max(1, passage_radius)
-			end
-			local passage_level_core = math.ceil(passage_world_radius + 1)
-			local passage_required_core = math.ceil(passage_world_radius + 3)
-			local passage_feather = passage_required_core + math.max(3,
-				cfg_number("OUTER_RESOURCE_ROCKET_PAD_EXTRA_FEATHER_HEXES", 6))
-			-- Adaptive transition is capped at 36 height cells. The native mask can widen that
-			-- transition by 1.35, so certify the complete worst-case visit disk up front.
-			local base_transition_cells = math.max((passage_feather - passage_level_core)
-				* cells_per_hex, 36 * cells_per_hex)
-			local conservative_visit_cells = passage_level_core * cells_per_hex
-				+ base_transition_cells * 1.35 + 2
-			local conservative_visit_world = conservative_visit_cells * height_tile
-			passage_plan.level_core_hexes = passage_level_core
-			passage_plan.outer_feather_hexes = passage_feather
-			passage_plan.conservative_visit_radius_world = conservative_visit_world
-
-			local enrichment_sites, concrete_markers, geyser_markers = {}, {}, {}
-			local enrichment_scan_ok = pcall(map.MapForEach, map, "map", "DepositMarker",
-				function(marker)
-					local position = ObjectPosition(marker)
-					local x, y = PointXY(position)
-					if type(x) ~= "number" or type(y) ~= "number" then return end
-					local hex_ok, q, r = pcall(world_to_hex, point_fn(x, y))
-					if hex_ok and type(q) == "number" and type(r) == "number" then
-						enrichment_sites[#enrichment_sites + 1] = { q = q, r = r, x = x, y = y }
-					end
-					if marker.resource == "Concrete" and IsKindOfSafe(marker, "TerrainDepositMarker")
-						and type(marker.GetObstructionRadius) == "function" then
-						local radius_ok, radius = pcall(marker.GetObstructionRadius, marker)
-						if radius_ok and type(radius) == "number" and radius >= 0 then
-							concrete_markers[#concrete_markers + 1] = {
-								marker = marker, radius = radius, x = x, y = y }
-						end
-					end
-				end)
-			local feature_presets = Global("PrefabFeaturePresets")
-			local char_presets = Global("PrefabFeatureCharPresets")
-			local geyser_scan_ok = pcall(map.MapForEach, map, "map", "PrefabFeatureMarker",
-				function(marker)
-					local feature = type(feature_presets) == "table"
-						and feature_presets[marker.FeatureType] or nil
-					if type(feature) ~= "table" or type(feature.chars) ~= "table" then return end
-					for _, char_name in ipairs(feature.chars) do
-						local preset = type(char_presets) == "table" and char_presets[char_name] or nil
-						if IsKindOfSafe(preset, "PrefabFeatureCharPreset_Geyser") then
-							local marker_x, marker_y = PointXY(ObjectPosition(marker))
-							if type(marker.FeatureRadius) == "number" and marker.FeatureRadius >= 0
-								and type(marker_x) == "number" and type(marker_y) == "number" then
-								geyser_markers[#geyser_markers + 1] = {
-									marker = marker, radius = marker.FeatureRadius,
-									x = marker_x, y = marker_y }
-							end
-							return
-						end
-					end
-				end)
-			passage_plan.concrete_markers = #concrete_markers
-			passage_plan.geyser_markers = #geyser_markers
-			local existing_rockets = type(map.SuperBigMapOuterResourceRocketPads) == "table"
-				and map.SuperBigMapOuterResourceRocketPads or {}
-			local existing_resource_sites = type(map.SuperBigMapOuterResourceTerrainSites) == "table"
-				and map.SuperBigMapOuterResourceTerrainSites or {}
-			-- Align the precondition with the producer's own contract instead of a fixed six.
-			-- The resource stage clamps its cluster population to
-			-- [OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT, OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT]
-			-- and reports cluster_shortfall/cluster_excess against exactly that range, so a
-			-- pad count anywhere inside it is a healthy population, not a defect. Six is the
-			-- minimum of that range, not its only legal value. The pads are consumed below
-			-- purely as spacing obstacles (one ipairs walk per candidate), so any count works.
-			local rocket_pad_minimum = math.max(0,
-				math.floor(cfg_number("OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT", 6)))
-			local rocket_pad_maximum = math.max(rocket_pad_minimum,
-				math.floor(cfg_number("OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT", 10)))
-			local rocket_pads_in_range = #existing_rockets >= rocket_pad_minimum
-				and #existing_rockets <= rocket_pad_maximum
-			passage_plan.rocket_pads = #existing_rockets
-			passage_plan.rocket_pad_minimum = rocket_pad_minimum
-			passage_plan.rocket_pad_maximum = rocket_pad_maximum
-			if passage_plan.error ~= "" or #passage_offsets == 0
-				or not enrichment_scan_ok or not geyser_scan_ok
-				or not rocket_pads_in_range then
-				passage_plan.error = passage_plan.error ~= "" and passage_plan.error
-					or not rocket_pads_in_range
-					and string.format(
-						"verified resource rocket pad count %d is outside the producer range [%d, %d]",
-						#existing_rockets, rocket_pad_minimum, rocket_pad_maximum)
-					or "live enrichment/Elevator footprint enumeration failed"
-			else
-				local modulus = 2147483647
-				local generator = map.RandomMapGenObject
-				local numeric_seed = type(generator) == "table" and tonumber(generator.Seed) or 0
-				local seed_material = tostring(type(generator) == "table"
-					and generator.GenerationHash or "") .. "|"
-					.. tostring(map.mapdata and map.mapdata.RandomMapPreset or "")
-					.. "|v972-direct-outer-passage-pad-reservation"
-				local private_seed = math.abs(math.floor(numeric_seed or 0)) % modulus
-				for index = 1, #seed_material do
-					private_seed = (private_seed * 48271
-						+ string.byte(seed_material, index) + 1) % modulus
-				end
-				if private_seed == 0 then private_seed = 1 end
-				passage_plan.private_seed = private_seed
-
-				local function select_private_sites(replay)
-					local state, chosen = private_seed, {}
-					local attempts, viable = 0, 0
-					local function next_private()
-						state = (state * 48271 + 1) % modulus
-						if state == 0 then state = 1 end
-						return state
-					end
-					local inner_left, inner_top = band_x, band_y
-					local inner_right, inner_bottom = map_w - band_x, map_h - band_y
-					local minimum_distance2 = minimum_passage_distance * minimum_passage_distance
-					local safe_edge = math.ceil(conservative_visit_world)
-					local along_x_span = math.max(1, math.floor(map_w - safe_edge * 2))
-					local along_y_span = math.max(1, math.floor(map_h - safe_edge * 2))
-					local perpendicular_x_span = math.max(1,
-						math.floor(band_x - conservative_visit_world - 2) - safe_edge + 1)
-					local perpendicular_y_span = math.max(1,
-						math.floor(band_y - conservative_visit_world - 2) - safe_edge + 1)
-					for site_index = 1, passage_plan.required do
-						local best, site_viable = nil, 0
-						for _ = 1, passage_plan.attempt_cap_per_site do
-							attempts = attempts + 1
-							-- Sample directly inside one of the four certified outer strips. The former
-							-- whole-map sampler rejected most draws before doing any useful work.
-							local side_draw, along_draw, angle_draw =
-								next_private(), next_private(), next_private()
-							local side = side_draw % 4
-							local depth_span = side < 2 and perpendicular_x_span or perpendicular_y_span
-							local depth = safe_edge + (math.floor(side_draw / 4) % depth_span)
-							local sample_x, sample_y
-							if side == 0 then
-								sample_x = depth
-								sample_y = safe_edge + along_draw % along_y_span
-							elseif side == 1 then
-								sample_x = map_w - 1 - depth
-								sample_y = safe_edge + along_draw % along_y_span
-							elseif side == 2 then
-								sample_x = safe_edge + along_draw % along_x_span
-								sample_y = depth
-							else
-								sample_x = safe_edge + along_draw % along_x_span
-								sample_y = map_h - 1 - depth
-							end
-							local angle = (angle_draw % 6) * 3600
-							local center = snap_world(point_fn(sample_x, sample_y))
-							local x, y = PointXY(center)
-							local hex_ok, q, r = false, nil, nil
-							if type(x) == "number" and type(y) == "number" then
-								hex_ok, q, r = pcall(world_to_hex, point_fn(x, y))
-							end
-							local valid = hex_ok and type(q) == "number" and type(r) == "number"
-							if valid then
-								local nearest_x = math.max(inner_left, math.min(inner_right, x))
-								local nearest_y = math.max(inner_top, math.min(inner_bottom, y))
-								local dx, dy = x - nearest_x, y - nearest_y
-								local inner_distance = math.sqrt(dx * dx + dy * dy)
-								valid = in_outer_band(x, y)
-									and x >= conservative_visit_world and y >= conservative_visit_world
-									and x < map_w - conservative_visit_world
-									and y < map_h - conservative_visit_world
-									and inner_distance > conservative_visit_world
-								if not valid and not replay then passage_plan.ring_rejections = passage_plan.ring_rejections + 1 end
-							end
-							if valid then
-								for _, entry in ipairs(enrichment_sites) do
-									if axial_distance(q, r, entry.q, entry.r) < passage_required_core + 3 then
-										valid = false
-										if not replay then passage_plan.resource_rejections = passage_plan.resource_rejections + 1 end
-										break
-									end
-								end
-							end
-							if valid then
-								for _, rocket in ipairs(existing_rockets) do
-									local rocket_radius = tonumber(rocket.shape_radius) or rocket_hex_radius
-									if type(rocket.q) ~= "number" or type(rocket.r) ~= "number"
-										or axial_distance(q, r, rocket.q, rocket.r)
-											< passage_required_core + rocket_radius + 4 then
-										valid = false
-										if not replay then passage_plan.rocket_rejections = passage_plan.rocket_rejections + 1 end
-										break
-									end
-								end
-							end
-							if valid then
-								for _, prior in ipairs(chosen) do
-									local dx, dy = x - prior.x, y - prior.y
-									if dx * dx + dy * dy < minimum_distance2 then
-										valid = false
-										if not replay then passage_plan.spacing_rejections = passage_plan.spacing_rejections + 1 end
-										break
-									end
-								end
-							end
-							if valid then
-								for _, existing in ipairs(existing_resource_sites) do
-									local radius_cells = (tonumber(existing.patch_core_cells) or 0)
-										+ (tonumber(existing.patch_transition_cells) or 0) * 1.35 + 2
-									local dx, dy = x - (tonumber(existing.x) or x), y - (tonumber(existing.y) or y)
-									local reach = conservative_visit_world + radius_cells * height_tile
-									if dx * dx + dy * dy <= reach * reach then
-										valid = false
-										if not replay then passage_plan.patch_rejections = passage_plan.patch_rejections + 1 end
-										break
-									end
-								end
-							end
-							if valid then
-								-- A single center-distance test using the certified maximum Elevator
-								-- footprint radius conservatively replaces the old shape-hex x marker
-								-- Cartesian product. Passing it proves every footprint hex is outside.
-								for _, entry in ipairs(concrete_markers) do
-									if not replay then passage_plan.deposit_filter_checks =
-										passage_plan.deposit_filter_checks + 1 end
-									local dx, dy = x - entry.x, y - entry.y
-									local clearance = passage_world_radius * hex_size + entry.radius
-									if dx * dx + dy * dy <= clearance * clearance then
-										valid = false
-										if not replay then passage_plan.deposit_filter_rejections =
-											passage_plan.deposit_filter_rejections + 1 end
-										break
-									end
-								end
-							end
-							if valid then
-								for _, entry in ipairs(geyser_markers) do
-									if not replay then passage_plan.deposit_filter_checks =
-										passage_plan.deposit_filter_checks + 1 end
-									local dx, dy = x - entry.x, y - entry.y
-									local clearance = passage_world_radius * hex_size + entry.radius
-									if dx * dx + dy * dy <= clearance * clearance then
-										valid = false
-										if not replay then passage_plan.deposit_filter_rejections =
-											passage_plan.deposit_filter_rejections + 1 end
-										break
-									end
-								end
-							end
-							if valid then
-								local shape_valid = validate_shape(passage_shape, point_fn(x, y), angle,
-									function(hq, hr)
-										local ok, obstructions = pcall(get_obstructions, object_grid, hq, hr)
-										return ok and type(obstructions) == "table" and #obstructions == 0
-									end)
-								valid = shape_valid == true
-								if not replay then
-									passage_plan.shape_checks = passage_plan.shape_checks + 1
-									if not valid then passage_plan.object_rejections = passage_plan.object_rejections + 1 end
-								end
-							end
-							if valid then
-								local center_height = grid_value(x / height_tile, y / height_tile)
-								local range_min, range_max = center_height, center_height
-								if range_min then
-									for _, offset in ipairs(passage_offsets) do
-										local hx, hy = world_xy(q + offset[1], r + offset[2])
-										local value = hx and grid_value(hx / height_tile, hy / height_tile) or nil
-										if not value then range_min, range_max = nil, nil; break end
-										range_min, range_max = math.min(range_min, value), math.max(range_max, value)
-									end
-								end
-								if range_min then
-									viable = viable + 1
-									site_viable = site_viable + 1
-									local candidate = { index = site_index, x = x, y = y, z = 0,
-										q = q, r = r, angle = angle, height_range = range_max - range_min,
-										shape_radius = passage_radius, required_core_radius = passage_required_core,
-										inner_clearance = conservative_visit_world, modified = true }
-									if not best or candidate.height_range < best.height_range then best = candidate end
-									if site_viable >= passage_plan.viable_target_per_site then break end
-								end
-							end
-						end
-						if not best then return nil, state, attempts, viable end
-						chosen[#chosen + 1] = best
-					end
-					return chosen, state, attempts, viable
-				end
-
-				local selected, final_state, attempts, viable = select_private_sites(false)
-				local replay, replay_state, replay_attempts, replay_viable = select_private_sites(true)
-				passage_plan.attempts, passage_plan.viable = attempts, viable
-				passage_plan.private_final_state = final_state or 0
-				passage_plan.private_draws = attempts * 3
-				passage_plan.replay_attempts, passage_plan.replay_viable = replay_attempts, replay_viable
-				local replay_exact = selected and replay and #selected == 2 and #replay == 2
-					and final_state == replay_state and attempts == replay_attempts and viable == replay_viable
-				if replay_exact then
-					for index, site in ipairs(selected) do
-						local twin = replay[index]
-						if not twin or site.x ~= twin.x or site.y ~= twin.y or site.q ~= twin.q
-							or site.r ~= twin.r or site.angle ~= twin.angle
-							or site.height_range ~= twin.height_range then
-							replay_exact = false
-							break
-						end
-					end
-				end
-				passage_plan.replay_exact = replay_exact == true
-				if replay_exact then
-					local digest = private_seed
-					local dirty_digest = private_seed
-					for site_index, site in ipairs(selected) do
-						digest = (digest * 48271 + math.abs(math.floor(site.q)) + 1) % modulus
-						digest = (digest * 48271 + math.abs(math.floor(site.r)) + 1) % modulus
-						digest = (digest * 48271 + site.angle + 1) % modulus
-						-- This radius is the already-proven upper bound used while choosing a pad:
-						-- core + the capped adaptive feather widened by the native 1.35 mask, plus
-						-- its two-cell raster guard. Retain it as primitives so final grid work can
-						-- be restricted only when both exact terrain-write footprints are known.
-						site.finalization_dirty_radius_world =
-							math.ceil(conservative_visit_world)
-						site.finalization_dirty_provenance_version = 1
-						dirty_digest = (dirty_digest * 48271
-							+ math.abs(math.floor(site.x)) + site_index) % modulus
-						dirty_digest = (dirty_digest * 48271
-							+ math.abs(math.floor(site.y)) + site_index) % modulus
-						dirty_digest = (dirty_digest * 48271
-							+ site.finalization_dirty_radius_world + site_index) % modulus
-						local patch = add_patch("passage", site.x, site.y, site.q, site.r,
-							passage_level_core, passage_feather,
-							{ passage_site = site,
-								support_cells = passage_required_core * cells_per_hex })
-						if not patch then replay_exact = false; passage_plan.error = "passage patch target unavailable"; break end
-						passage_sites[#passage_sites + 1] = site
-					end
-					passage_plan.plan_digest = digest
-					passage_plan.finalization_dirty_digest = dirty_digest == 0 and 1
-						or dirty_digest
-					passage_plan.finalization_dirty_regions = #selected
-					passage_plan.finalization_dirty_provenance_exact =
-						replay_exact == true and #selected == passage_plan.required
-				end
-				passage_plan.used = replay_exact and #passage_sites == passage_plan.required
-				passage_plan.selected = #passage_sites
-				passage_plan.inner_no_write = passage_plan.used == true
-				if not passage_plan.used and passage_plan.error == "" then
-					passage_plan.error = "private outer passage-pad plan did not repeat exactly"
-				end
-			end
-		end
-	end
-	if passage_plan then
-		passage_plan.plan_ms = math.max(0, now_ms() - passage_plan.plan_started_ms)
 	end
 	table.sort(cluster_groups, function(a, b) return a.plan < b.plan end)
-	local cluster_contexts = {}
+	local search_limit = cluster_radius + rocket_outer_radius + maximum_resource_core + 4
+	local private_seed, seed_error = ResolveBoundedRocketSeed(map)
+	if not private_seed then
+		OptimizationFailure("seeded rocket planner", seed_error, map)
+		if grid ~= raw and type(grid.free) == "function" then pcall(grid.free, grid) end
+		return false, { reason = "rocket planning failed", error = seed_error,
+			resources = #resources, patches = 0, rocket_sampling = rocket_sampling }
+	end
+	local rocket_search = NewBoundedRocketSearch(search_limit,
+		math.min(search_limit, math.ceil(cluster_radius + rocket_required_core + maximum_resource_core + 1)),
+		private_seed)
+	rocket_sampling.bounded = rocket_search.stats
 	for _, group in ipairs(cluster_groups) do
+		if #rocket_sites >= maximum_rocket_pads then break end
 		local members, extractor_members, sum_q, sum_r = group.members, 0, 0, 0
 		for _, index in ipairs(members) do
 			local entry = resources[index]
@@ -4313,321 +4235,64 @@ local function PrepareOuterResourceTerrain(map, options)
 		if #members >= cluster_minimum and #members <= cluster_maximum_resources
 			and extractor_members >= cluster_minimum_extractors
 			and extractor_members <= cluster_maximum_extractors then
-			cluster_contexts[#cluster_contexts + 1] = {
-				group = group, members = members, extractor_members = extractor_members,
-				cq = math.floor(sum_q / #members + 0.5),
-				cr = math.floor(sum_r / #members + 0.5),
-			}
-		end
-	end
-
-	local function commit_rocket_site(context, best)
-		local group = context.group
-		rocket_relief_selected_groups = rocket_relief_selected_groups + 1
-		if rocket_relief_deferral_used then
-			local row = rocket_height_cache[best.q]
-			local center = row and row[best.r]
-			if center == false then center = nil end
-			-- This direct read plus the eight ordered direction reads below is the exact
-			-- winner-only nine-read contract. The cached value remains canonical because it
-			-- is the center observed by candidate_score before the winner was selected.
-			local cx, cy = best.x / height_tile, best.y / height_tile
-			local reloaded_center = grid_value(cx, cy)
-			rocket_relief_deferred_reads = rocket_relief_deferred_reads + 1
-			if reloaded_center ~= center then
-				rocket_relief_center_mismatches = rocket_relief_center_mismatches + 1
-			end
-			assert(type(center) == "number",
-				"deferred rocket relief center cache invariant failed")
-			assert(reloaded_center == center,
-				"deferred rocket relief immutable-grid certificate failed")
-			local maximum_rise, higher = 0, 0
-			for _, direction in ipairs(relief_directions) do
-				local z = grid_value(cx + direction[1] * 12 * cells_per_hex,
-					cy + direction[2] * 12 * cells_per_hex)
-				rocket_relief_deferred_reads = rocket_relief_deferred_reads + 1
-				if z and z - center >= 5 * guim_v then
-					maximum_rise = math.max(maximum_rise, z - center)
-					higher = higher + 1
-				end
-			end
-			best.maximum_rise = maximum_rise
-			best.higher_samples = higher
-			best.mountain = maximum_rise >= 5 * guim_v and higher >= 2
-		end
-		best.members = #context.members
-		best.extractor_members = context.extractor_members
-		best.cluster_plan = group.plan
-		best.strength = group.strength
-		best.resource_target = group.resource_target
-		best.extractor_target = group.extractor_target
-		best.anomaly_capacity = group.anomaly_capacity
-		best.reward_capacity = group.reward_capacity
-		best.anchor_members = group.anchors
-		best.premium_members = group.premiums
-		best.cluster_q, best.cluster_r = context.cq, context.cr
-		-- Rebuild every planned landing footprint from the finalized height field. The engine's
-		-- pre-rebuild buildable grid can report a pad ready and then invalidate an edge hex on the
-		-- authoritative rebuild, so readiness is not safe as a write skip.
-		best.modified = true
-		best.shape_radius = rocket_hex_radius
-		best.world_shape_radius = rocket_world_radius
-		add_patch("rocket", best.x, best.y, best.q, best.r,
-			-- As with extractors, the live shape is center-based but the final buildable verdict
-			-- consumes surrounding cells. Only the shape plus one hex is perfectly level.
-			rocket_level_core, rocket_outer_radius,
-			{ rocket_site = best, support_cells = rocket_required_core * cells_per_hex })
-		rocket_sites[#rocket_sites + 1] = best
-		if rocket_bounded.used then
-			rocket_bounded.selected_max_height_range = math.max(
-				rocket_bounded.selected_max_height_range, best.height_range or 0)
-		end
-		rocket_clearance_mask_cells = rocket_clearance_mask_cells
-			+ mark_axial_forbidden(rocket_clearance_mask, best.q, best.r,
-				rocket_clearance_radius)
-	end
-
-	local search_limit = cluster_radius + rocket_outer_radius + maximum_resource_core + 4
-	local bounded_choices = {}
-	if rocket_bounded.requested and maximum_rocket_pads > 0
-		and #cluster_contexts > 0 then
-		local modulus = 2147483647
-		local generator = map.RandomMapGenObject
-		local numeric_seed = type(generator) == "table" and tonumber(generator.Seed) or 0
-		local seed_material = tostring(type(generator) == "table"
-			and generator.GenerationHash or "") .. "|"
-			.. tostring(map.mapdata and map.mapdata.RandomMapPreset or "")
-			.. "|v963-fixed-budget-rocket-pad-planner"
-		rocket_bounded.private_seed = math.abs(math.floor(numeric_seed or 0)) % modulus
-		for index = 1, #seed_material do
-			rocket_bounded.private_seed = (rocket_bounded.private_seed * 48271
-				+ string.byte(seed_material, index) + 1) % modulus
-		end
-		if rocket_bounded.private_seed == 0 then rocket_bounded.private_seed = 1 end
-
-		local preferred_offsets, remaining_offsets = {}, {}
-		local preferred_minimum_distance = math.min(search_limit,
-			math.ceil(cluster_radius + resource_clearance_minimum))
-		for dq = -search_limit, search_limit do
-			for dr = -search_limit, search_limit do
-				local distance = math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr))
-				if distance <= search_limit then
-					local offset = { dq = dq, dr = dr, distance = distance }
-					local destination = distance >= preferred_minimum_distance
-						and preferred_offsets or remaining_offsets
-					destination[#destination + 1] = offset
-				end
-			end
-		end
-		rocket_bounded.offset_universe = #preferred_offsets + #remaining_offsets
-		rocket_bounded.preferred_offsets = #preferred_offsets
-
-		local function greatest_common_divisor(a, b)
-			while b ~= 0 do a, b = b, a % b end
-			return math.abs(a)
-		end
-		local function visit_private_permutation(offsets, seed, visit)
-			local count = #offsets
-			if count == 0 then return false end
-			local start = seed % count
-			local step = math.floor(seed / math.max(1, count)) % count
-			if step < 1 then step = 1 end
-			while greatest_common_divisor(step, count) ~= 1 do
-				step = step + 1
-				if step >= count then step = 1 end
-			end
-			for ordinal = 0, count - 1 do
-				local offset = offsets[(start + ordinal * step) % count + 1]
-				if visit(offset) then return true end
-			end
-			return false
-		end
-
-		-- This mask and every candidate table remain private until all requested groups complete.
-		-- A failure discards them; the published pad list, patch journal, and committed mask are still
-		-- empty when the literal exhaustive branch starts.
-		-- A candidate's raw height range is not a terrain-quality certificate: accepted exhaustive
-		-- winners routinely saturate the later adaptive-transition cap. Score the full fixed budget,
-		-- retain the unchanged scorer's minimum, and leave terrain quality to the canonical rebuild,
-		-- repair, and authoritative final audit that already govern every exhaustive winner.
-		local private_rocket_mask = {}
-		local trace = {}
-		local expected_groups = math.min(#cluster_contexts, maximum_rocket_pads)
-		for context_index = 1, expected_groups do
-			local context = cluster_contexts[context_index]
-			rocket_bounded.groups_attempted = rocket_bounded.groups_attempted + 1
-			local group_seed = (rocket_bounded.private_seed
-				+ math.floor(tonumber(context.group.plan) or context_index) * 83492791
-				+ context_index * 19349663) % modulus
-			local best, scored, viable, ready = nil, 0, 0, 0
-			local preferred_scored, remaining_scored = 0, 0
-			local visiting_preferred = true
-			local function visit(offset)
-				if scored >= rocket_bounded.scored_budget_per_group then return true end
-				scored = scored + 1
-				rocket_bounded.candidates_scored = rocket_bounded.candidates_scored + 1
-				rocket_bounded.offsets_attempted = rocket_bounded.offsets_attempted + 1
-				if visiting_preferred then
-					preferred_scored = preferred_scored + 1
-					rocket_bounded.preferred_attempted = rocket_bounded.preferred_attempted + 1
-				else
-					remaining_scored = remaining_scored + 1
-					rocket_bounded.remaining_attempted = rocket_bounded.remaining_attempted + 1
-				end
-				local candidate = candidate_score(context.cq + offset.dq,
-					context.cr + offset.dr, context.cq, context.cr, private_rocket_mask)
-				if candidate then
-					viable = viable + 1
-					rocket_bounded.viable_candidates = rocket_bounded.viable_candidates + 1
-					if candidate.ready_before then
-						ready = ready + 1
-						rocket_bounded.ready_candidates = rocket_bounded.ready_candidates + 1
+				local cq = math.floor(sum_q / #members + 0.5)
+				local cr = math.floor(sum_r / #members + 0.5)
+				local best = rocket_search.Choose(group.plan, function(dq, dr, distance, incumbent)
+					local x, y = world_xy(cq + dq, cr + dr)
+					if not x or not rocket_blend_fits(x / height_tile, y / height_tile) then
+						rocket_sampling.edge_rejected = (rocket_sampling.edge_rejected or 0) + 1
+						return nil
 					end
-					if not best or candidate.score < best.score then best = candidate end
+					return candidate_score(cq + dq, cr + dr, cq, cr, incumbent, distance)
+				end)
+				if not best then
+					local reason = "finite seeded rocket search exhausted for cluster " .. tostring(group.plan)
+					OptimizationFailure("seeded rocket planner", reason, map)
+					if grid ~= raw and type(grid.free) == "function" then pcall(grid.free, grid) end
+					return false, { reason = "rocket planning failed", error = reason,
+						resources = #resources, patches = 0, rocket_sampling = rocket_sampling }
 				end
-				return scored >= rocket_bounded.scored_budget_per_group
-			end
-			local function visit_preferred(offset)
-				if scored >= rocket_bounded.preferred_scored_budget_per_group then return true end
-				return visit(offset)
-			end
-			visit_private_permutation(preferred_offsets, group_seed, visit_preferred)
-			if scored < rocket_bounded.scored_budget_per_group then
-				visiting_preferred = false
-				visit_private_permutation(remaining_offsets,
-					(group_seed + 104729) % modulus, visit)
-			end
-			if scored == rocket_bounded.scored_budget_per_group then
-				rocket_bounded.full_budget_groups = rocket_bounded.full_budget_groups + 1
-			end
-			trace[#trace + 1] = table.concat({
-				"plan=" .. tostring(context.group.plan),
-				"scored=" .. tostring(scored), "viable=" .. tostring(viable),
-				"ready=" .. tostring(ready),
-				"preferred=" .. tostring(preferred_scored),
-				"remaining=" .. tostring(remaining_scored),
-				"q=" .. tostring(best and best.q),
-				"r=" .. tostring(best and best.r),
-				"range=" .. tostring(best and best.height_range),
-				"score=" .. tostring(best and best.score),
-				"selected=" .. tostring(best ~= nil),
-			}, ":")
-			if not best then
-				rocket_bounded.error = "bounded permutation found no viable candidate"
-				break
-			end
-			bounded_choices[#bounded_choices + 1] = { context = context, best = best }
-			if best.ready_before == true then
-				rocket_bounded.private_ready_choices = rocket_bounded.private_ready_choices + 1
-			end
-			rocket_bounded.private_mask_cells = rocket_bounded.private_mask_cells
-				+ mark_axial_forbidden(private_rocket_mask, best.q, best.r,
-					rocket_clearance_radius)
-			rocket_bounded.groups_completed = rocket_bounded.groups_completed + 1
-		end
-		rocket_bounded.group_trace = table.concat(trace, "|")
-		if rocket_bounded.groups_completed == expected_groups
-			and #bounded_choices == expected_groups then
-			rocket_bounded.used = true
-			local digest = rocket_bounded.private_seed
-			for _, choice in ipairs(bounded_choices) do
-				digest = (digest * 48271 + math.abs(math.floor(choice.best.q)) + 1) % modulus
-				digest = (digest * 48271 + math.abs(math.floor(choice.best.r)) + 1) % modulus
-				digest = (digest * 48271
-					+ math.abs(math.floor(choice.best.height_range or 0)) + 1) % modulus
-			end
-			rocket_bounded.plan_digest = digest
-		else
-			rocket_bounded.fallback = true
-			bounded_choices = {}
-			if rocket_bounded.error == "" then
-				rocket_bounded.error = "private group plan incomplete"
-			end
-		end
-	end
-
-	rocket_bounded.precommit_published_pads = #rocket_sites
-	rocket_bounded.precommit_committed_mask_cells = rocket_clearance_mask_cells
-	if rocket_bounded.used and (rocket_bounded.precommit_published_pads ~= 0
-		or rocket_bounded.precommit_committed_mask_cells ~= 0) then
-		rocket_bounded.used = false
-		rocket_bounded.fallback = true
-		rocket_bounded.error = "private planner observed pre-publication state mutation"
-		bounded_choices = {}
-	end
-	if rocket_bounded.used then
-		-- Only now publish pad patches and mutate the committed clearance mask, in group order.
-		for _, choice in ipairs(bounded_choices) do
-			commit_rocket_site(choice.context, choice.best)
-		end
-		rocket_bounded.committed_mask_matches_private =
-			rocket_clearance_mask_cells == rocket_bounded.private_mask_cells
-	else
-		if rocket_bounded.requested and maximum_rocket_pads > 0
-			and #cluster_contexts > 0
-			and not rocket_bounded.fallback then
-			rocket_bounded.fallback = true
-			rocket_bounded.error = rocket_bounded.error ~= ""
-				and rocket_bounded.error or "bounded planner unavailable"
-		end
-		-- Literal exhaustive fallback: retain the accepted disk order, predicates, score, strict
-		-- comparison, per-group commit order, and committed-mask timing.
-		for _, context in ipairs(cluster_contexts) do
-			if #rocket_sites >= maximum_rocket_pads then break end
-			local best
-			for dq = -search_limit, search_limit do
-				for dr = -search_limit, search_limit do
-					local distance = math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr))
-					if distance <= search_limit then
-						local candidate = candidate_score(
-							context.cq + dq, context.cr + dr, context.cq, context.cr)
-						if candidate and (not best or candidate.score < best.score) then
-							best = candidate
-						end
+				if best then
+					local relief_ok, relief_error = finalize_rocket_relief(best)
+					if not relief_ok then
+						OptimizationFailure("rocket terrain sampling", relief_error, map)
+						if grid ~= raw and type(grid.free) == "function" then pcall(grid.free, grid) end
+						return false, { reason = "rocket planning failed", error = relief_error,
+							resources = #resources, patches = 0, rocket_sampling = rocket_sampling }
 					end
+					best.members = #members
+					best.extractor_members = extractor_members
+					best.cluster_plan = group.plan
+					best.strength = group.strength
+					best.resource_target = group.resource_target
+					best.extractor_target = group.extractor_target
+					best.anomaly_capacity = group.anomaly_capacity
+					best.dome_bonus = group.dome_bonus == true
+					best.reward_capacity = group.reward_capacity
+					best.anchor_members = group.anchors
+					best.premium_members = group.premiums
+					best.premium_limit = group.premium_limit
+					best.settled = group.settled
+					best.cluster_q, best.cluster_r = cq, cr
+					-- Rebuild every planned landing footprint from the finalized height field. The
+					-- engine's pre-rebuild buildable grid can report a pad ready and then invalidate an
+					-- edge hex on the authoritative rebuild, so readiness is not safe as a write skip.
+					best.modified = true
+					best.shape_radius = rocket_hex_radius
+					best.world_shape_radius = rocket_world_radius
+					best.level_boost = rocket_level_boost[group.plan]
+					add_patch("rocket", best.x, best.y, best.q, best.r,
+						-- As with extractors, the live shape is center-based but the final buildable
+						-- verdict consumes the surrounding cells of every edge hex. Keep that broad
+						-- support band gently graded; only the shape plus one hex is perfectly level.
+						rocket_level_core + (rocket_level_boost[group.plan] or 0),
+						rocket_outer_radius,
+						{ rocket_site = best,
+							support_cells = rocket_required_core * cells_per_hex })
+					rocket_sites[#rocket_sites + 1] = best
+					rocket_clearance_index.Add(best.q, best.r)
 				end
-			end
-			if best then commit_rocket_site(context, best) end
 		end
-	end
-	end
-	if passage_only and (not passage_plan or passage_plan.requested ~= true
-		or passage_plan.used ~= true or #passage_sites ~= 2) then
-		if grid and grid ~= raw and type(grid.free) == "function" then pcall(grid.free, grid) end
-		local failure = passage_plan or { requested = false, used = false,
-			error = "outer passage-pad reservation is disabled" }
-		failure.reason = failure.error ~= "" and failure.error
-			or "outer passage-pad reservation did not produce exactly two sites"
-		failure.patches = 0
-		failure.modified_cells = 0
-		map.SuperBigMapOuterPassageTerrainReport = failure
-		LoadingStep("outer passage terrain reservation", failure, map)
-		return false, failure
-	end
-	-- The passage-only transaction is allowed to publish terrain only after its private plan has
-	-- replayed exactly. Retain an immutable preimage so a SetHeightGrid implementation that mutates
-	-- and then throws can be rolled back and verified before this function reports failure. The
-	-- accepted resource path does not allocate this snapshot.
-	if passage_only then
-		passage_plan.transaction = {
-			original = false, rollback_attempted = false, rollback_completed = false,
-			rollback_verified = false, rollback_mismatches = -1, rollback_error = "",
-		}
-		local snapshot_ok, snapshot_or_error = pcall(function()
-			assert(type(grid.clone) == "function", "height-grid clone unavailable")
-			local snapshot = grid:clone()
-			assert(snapshot and snapshot ~= grid and snapshot ~= raw,
-				"immutable passage height preimage unavailable")
-			return snapshot
-		end)
-		if not snapshot_ok then
-			if grid ~= raw and type(grid.free) == "function" then pcall(grid.free, grid) end
-			local failure = { reason = "passage terrain transaction unavailable",
-				passage_only = true, passage_pads = 0, error = tostring(snapshot_or_error) }
-			map.SuperBigMapOuterPassageTerrainReport = failure
-			return false, failure
-		end
-		passage_plan.transaction.original = snapshot_or_error
 	end
 
 	-- If a required new core actually intersects an already-valid resource guard, preserving the old
@@ -4699,7 +4364,9 @@ local function PrepareOuterResourceTerrain(map, options)
 		for index, patch in ipairs(patches) do
 			if root(index) == group then
 				patch.target = target
-				patch.component = group
+				-- Touching footprints must share the whole plane, not just its center height.
+				-- Otherwise restoring a sloped pile inside a level extractor cuts another rim.
+				if #targets > 1 then patch.grade_x, patch.grade_y = 0, 0 end
 			end
 		end
 	end
@@ -4728,71 +4395,35 @@ local function PrepareOuterResourceTerrain(map, options)
 		local existing_transition = patch.outer_cells - patch.core_cells
 		local adaptive_transition = math.min(adaptive_transition_cap,
 			maximum_core_delta * 0.65)
-		patch.base_transition_cells = existing_transition
 		patch.outer_cells = patch.core_cells
 			+ math.max(existing_transition, adaptive_transition)
 		patch.maximum_core_delta = maximum_core_delta
-		local diagnostic_site = patch.resource_site or patch.rocket_site or patch.passage_site
-		if diagnostic_site then
-			diagnostic_site.patch_maximum_core_delta = maximum_core_delta
-			diagnostic_site.patch_core_cells = patch.core_cells
-			diagnostic_site.patch_transition_cells = patch.outer_cells - patch.core_cells
-			diagnostic_site.patch_target = patch.target
-		end
 	end
-	-- A successful repair does not repeat the original broad high-relief masks. It replans after the
-	-- first rebuild, where the fitted cores already have zero residual delta and therefore contract to
-	-- the configured minimum transition. Mark whole connected components here so a later base-width
-	-- settling pass retains the same shared target and overlap order for their surface members.
-	local precondition_components = {}
-	local precondition_minimum_delta = 2 * guim_v
-	for _, patch in ipairs(patches) do
-		local site = patch.resource_site or patch.rocket_site or patch.passage_site
-		local planned_cluster_footprint = type(site) == "table"
-			and site.cluster_plan ~= nil and patch.kind ~= "surface"
-		if patch.kind ~= "surface"
-			and (planned_cluster_footprint
-				or patch.maximum_core_delta >= precondition_minimum_delta) then
-			precondition_components[patch.component] = true
-		end
-	end
-	for _, patch in ipairs(patches) do
-		patch.precondition_selected = precondition_components[patch.component] == true
-		local diagnostic_site = patch.resource_site or patch.rocket_site or patch.passage_site
-		if diagnostic_site then
-			diagnostic_site.patch_component = patch.component
-			diagnostic_site.patch_base_transition_cells = patch.base_transition_cells
-		end
-	end
-	-- A patch can visit only cells inside its maximum radius. By triangle inequality, a protected
-	-- guard whose center is farther away than visit_radius + guard_radius cannot contain any visited
-	-- cell. Build that conservative subset once per patch, retaining the original guard order and the
-	-- exact per-cell circle predicate.
-	local function protected_ready_sites_near(cx, cy, visit_radius)
+	-- Later feathers must preserve earlier gameplay cores as well as native-ready footprints.
+	-- This lets one smooth pass satisfy every core without a hard-edged restoration pass afterward.
+	local completed_patch_cores = {}
+	local function protected_ready_sites_near(cx, cy, visit_radius, transition)
 		local nearby = {}
-		for _, protected in ipairs(protected_ready_sites) do
+		local function consider(protected)
 			local dx, dy = protected.cx - cx, protected.cy - cy
-			local reach = visit_radius + protected.radius
+			local reach = visit_radius + protected.radius + (transition or 0)
 			if dx * dx + dy * dy <= reach * reach then
 				nearby[#nearby + 1] = protected
 			end
 		end
+		for _, protected in ipairs(protected_ready_sites) do consider(protected) end
+		for _, protected in ipairs(completed_patch_cores) do consider(protected) end
 		return nearby
 	end
-	local function is_protected_ready_cell(x, y, nearby)
-		for _, protected in ipairs(nearby) do
-			local dx, dy = x - protected.cx, y - protected.cy
-			if dx * dx + dy * dy <= protected.radius * protected.radius then return true end
-		end
-		return false
-	end
 
-	local modified_cells, shaped_patches = 0, 0
-	-- The organic feather is intentionally low-frequency. Evaluate its trigonometric boundary on
-	-- one sample per four height cells, resample that bounded mask natively, and keep the exact
-	-- gameplay core/protected circles native at full resolution. The height formula itself is the
-	-- same fixed-order expression as the legacy pixel loop, but native grid arithmetic applies it to
-	-- the patch-local height data. Terrain remains untouched until the one proven SetHeightGrid below.
+	-- Native raster (ported from the optimization line: adabf65, 217275b, caf42f4, 71b4948). The
+	-- organic feather is intentionally low-frequency: evaluate its trigonometric boundary on one
+	-- sample per four height cells, resample that bounded mask natively, keep the exact gameplay
+	-- core/protected circles native at full resolution, and apply the same fixed-order height formula
+	-- as the former pixel loop with native grid arithmetic on patch-local data. Terrain remains
+	-- untouched until the one SetHeightGrid below.
+	-- There is deliberately no scalar fallback. A missing primitive or a failed native step is an
+	-- optimization failure that must be seen (OptimizationFailure), never a quietly repaired map.
 	local native_new_grid = Global("NewComputeGrid")
 	local native_resample = Global("GridResample")
 	local native_mul_div_add = Global("GridMulDivAdd")
@@ -4804,40 +4435,46 @@ local function PrepareOuterResourceTerrain(map, options)
 	local native_count = Global("GridCount")
 	local native_repack = Global("GridRepack")
 	local native_is_compute = Global("IsComputeGrid")
+	local mask_api = {}
+	for _, name in ipairs({ "NewComputeGrid", "GridMulDivAdd",
+		"GridAdd", "GridAddMulDiv", "GridPow", "GridAbs", "GridMask", "GridClamp",
+		"GridRound", "GridCount", "GridForeach", "point", "box" }) do
+		mask_api[name] = Global(name)
+	end
 	local box_fn = Global("box")
-	local native_requested = cfg_bool("OPTIMIZE_OUTER_RESOURCE_TERRAIN_NATIVE_RASTER", true)
-	local native_precondition_enabled = native_requested and (passage_only or not prior_terrain_plan_present)
-		and cfg_bool("OPTIMIZE_OUTER_RESOURCE_TERRAIN_NATIVE_PRECONDITION", true)
-	local native_available = native_requested
-		and type(native_new_grid) == "function" and type(native_resample) == "function"
-		and type(native_mul_div_add) == "function" and type(native_add_mul_div) == "function"
-		and type(native_add) == "function" and type(native_circle_set) == "function"
-		and type(native_clamp) == "function" and type(native_abs) == "function"
-		and type(native_count) == "function" and type(native_repack) == "function"
-		and type(native_is_compute) == "function" and type(box_fn) == "function"
-		and type(grid.copyrect) == "function" and type(grid.new_instance) == "function"
-		and (grid ~= raw or type(grid.clone) == "function")
+	local native_missing = {}
+	local function require_native(name, value)
+		if type(value) ~= "function" then native_missing[#native_missing + 1] = name end
+	end
+	require_native("NewComputeGrid", native_new_grid)
+	require_native("GridResample", native_resample)
+	require_native("GridMulDivAdd", native_mul_div_add)
+	require_native("GridAddMulDiv", native_add_mul_div)
+	require_native("GridAdd", native_add)
+	require_native("GridCircleSet", native_circle_set)
+	require_native("GridClamp", native_clamp)
+	require_native("GridAbs", native_abs)
+	require_native("GridCount", native_count)
+	require_native("GridRepack", native_repack)
+	require_native("IsComputeGrid", native_is_compute)
+	for name, value in pairs(mask_api) do require_native(name, value) end
+	for _, name in ipairs({ "GridPow", "GridMask", "GridRound", "GridForeach" }) do
+		require_native(name, mask_api[name])
+	end
+	require_native("box", box_fn)
+	require_native("grid.copyrect", grid.copyrect)
+	require_native("grid.new_instance", grid.new_instance)
+	if grid == raw then require_native("grid.clone", grid.clone) end
 	local native_weight_scale, native_height_scale = 4096, 256
 	local native_tile_step = math.floor(height_tile + 0.5)
-	local native_sample_step = 8
-	-- Grid cells are classified by their centers. The central 80% is therefore the exact
-	-- 16x16-sector no-write rectangle used by the retained raw-grid comparator.
-	local inner_x0 = math.ceil(width * 0.1 - 0.5)
-	local inner_y0 = math.ceil(height * 0.1 - 0.5)
-	local inner_x1 = math.ceil(width * 0.9 - 0.5) - 1
-	local inner_y1 = math.ceil(height * 0.9 - 0.5) - 1
-	local native_raster_cells, native_mask_samples = 0, 0
-	local native_inner_restored_patch_cells = 0
-	local native_precondition_sites, native_precondition_patches, native_precondition_cells = 0, 0, 0
-	local native_precondition_extra_passes = 1
-	local native_precondition_site_records = {}
-	local native_raster_used, native_raster_fallback = false, false
-	local native_raster_error = ""
+	local native_sample_step = 4
+	local native_raster_cells, native_mask_samples, dirty_height_regions = 0, 0, {}
+	local modified_cells, shaped_patches = 0, 0
 
 	local function patch_sort()
 		-- Resource access first, then rocket pads. A rocket core therefore remains exactly level even
 		-- where its feather overlaps a smaller resource-access feather.
-		local patch_order = { surface = 1, extractor = 2, rocket = 3, passage = 4 }
+		local patch_order = { surface = 1, extractor = 2, rocket = 3 }
 		table.sort(patches, function(a, b)
 			local a_order = patch_order[a.kind] or 2
 			local b_order = patch_order[b.kind] or 2
@@ -4875,7 +4512,285 @@ local function PrepareOuterResourceTerrain(map, options)
 		return x0, y0, x1, y1, sample_step
 	end
 
-	local function apply_native_patch(patch, core_only, transition_override)
+	-- Qualified f32 mask with scalar correction at uncertain rounding boundaries.
+	-- Bounds and arithmetic premises: native_outer_mask_source_audit.md in _ralph.
+	-- Unsupported numeric domains retain the literal scalar mask below.
+	local NativeOuterMask = function(api, row, scalar, epsilon_numerator)
+	    local math, type, ipairs = math, type, ipairs
+	    local w, h, step = row.width, row.height, row.sample_step
+	    local p = row.patch
+	    local stats = { corrected = 0, changed_by_correction = 0, samples = w*h,
+	        experimental_epsilon_numerator = epsilon_numerator, certificate_proved = false, domain_qualified = false }
+	    local function integer(v) return type(v)=='number' and v==math.floor(v) end
+	    local function finite(v) return type(v)=='number' and v==v and math.abs(v)<=1048576 end
+	    local failure
+	    local function require_value(ok, why)
+	        if not ok then failure=failure or why;return false end
+	        return true
+	    end
+	    if row.atan2_present or not integer(w) or not integer(h) or w<2 or h<2
+	        or w>4096 or h>4096 or (step~=1 and step~=4) or not integer(row.x0)
+	        or not finite(row.x0) or not integer(row.y0) or not finite(row.y0)
+	        or not finite(p.core_cells) or p.core_cells<1 or not finite(p.phase)
+	        or not finite(row.base_transition) or row.base_transition<1 or p.core_cells>row.base_transition
+	        or not finite(p.relief_x) or not finite(p.relief_y)
+	        or math.abs(p.relief_x)>1 or math.abs(p.relief_y)>1
+	        or not finite(row.irregularity) or row.irregularity<0 or row.irregularity>0.45
+	        or (epsilon_numerator~=nil and (not integer(epsilon_numerator)
+	            or epsilon_numerator<1 or epsilon_numerator>16)) then
+	        return nil, stats, 'unsupported research domain'
+	    end
+	    if not finite(row.radius) or row.radius~=p.core_cells+row.base_transition*1.35 then
+	        return nil,stats,'outer radius does not match scalar bound'
+	    end
+	    local harmonic=.52*math.sin(p.phase)+.30*math.sin(-p.phase*1.37)+.18*math.sin(p.phase*.73)
+	    if not finite(harmonic) or math.abs(harmonic)>1
+	        or (row.cached_zero_harmonic~=nil and row.cached_zero_harmonic~=harmonic) then
+	        return nil,stats,'native outer harmonic domain/cache'
+	    end
+	    local function domain(cx, cy)
+	        if not integer(cx) or not finite(cx) or not integer(cy) or not finite(cy) then return false end
+	        local dx=math.max(math.abs(row.x0-cx),math.abs(row.x0+(w-1)*step-cx))
+	        local dy=math.max(math.abs(row.y0-cy),math.abs(row.y0+(h-1)*step-cy))
+	        return dx*dx+dy*dy<=16777216
+	    end
+	    if not domain(p.cx,p.cy) then return nil,stats,'coordinate square domain' end
+	    local allowance_units=324
+	    local hard_cutoffs={}
+	    for index,g in ipairs(row.guards) do
+	        if not domain(g.cx,g.cy) or not finite(g.radius) or g.radius<1
+	            or not finite(g.transition) or g.transition<0
+	            or (g.transition>0 and (g.transition<0.25 or g.transition>128)) then
+	            return nil,stats,'unsupported protection domain'
+	        end
+	        if g.transition>0 then allowance_units=allowance_units+82+6.0*g.radius/g.transition end
+	        if g.transition==0 then
+	            -- Numeric qualification precedes allocation. Retain the literal
+	            -- scalar sqrt/tangency predicate, including its cutoff adjustment.
+	            local cutoff=math.floor(g.radius*g.radius)
+	            local resolved=false
+	            for attempt=1,4 do
+	                if cutoff>0 and math.sqrt(cutoff)>g.radius then cutoff=cutoff-1
+	                elseif math.sqrt(cutoff+1)<=g.radius then cutoff=cutoff+1
+	                else resolved=true;break end
+	            end
+	            if not resolved or cutoff<0 or cutoff>=8388608 then
+	                return nil,stats,'hard guard threshold domain'
+	            end
+	            hard_cutoffs[index]=cutoff
+	        end
+	    end
+	    local derived_numerator=math.ceil(allowance_units/256.0)
+	    if derived_numerator>16 then return nil,stats,'research error budget exceeds supported range' end
+	    if epsilon_numerator and epsilon_numerator<derived_numerator then
+	        return nil,stats,'manual error budget below derived allowance'
+	    end
+	    epsilon_numerator=epsilon_numerator or derived_numerator
+	    stats.experimental_epsilon_numerator=epsilon_numerator
+	    stats.derived_numerator=derived_numerator
+	    stats.domain_qualified = true
+	    local owned, lookup = {}, {}
+	    local function own(grid)
+	        if not require_value(grid~=nil and grid~=false,'native outer allocation failed') then return nil end
+	        if grid and not lookup[grid] then lookup[grid]=true;owned[#owned+1]=grid end
+	        return grid
+	    end
+	    local function clone(grid) if not grid then return nil end;return own(grid:clone()) end
+	    local function new() return own(api.NewComputeGrid(w,h,'f',32)) end
+	    local function ratio(value)
+	        if not require_value(finite(value),'nonfinite native coefficient') then return nil end
+	        local q=1073741824
+	        while math.abs(value)*q>16777215 do q=q/2 end
+	        return math.floor(value*q+0.5),q
+	    end
+	    local function mul(grid,value)
+	        local n,q=ratio(value)
+	        if not n then return false end
+	        api.GridMulDivAdd(grid,n,q,0)
+	        return true
+	    end
+	    local function add(grid,value)
+	        local n,q=ratio(value)
+	        if not n then return false end
+	        -- Powers-of-two scaling is exact; API arguments remain integral.
+	        api.GridMulDivAdd(grid,q,1,n)
+	        api.GridMulDivAdd(grid,1,q,0)
+	        return true
+	    end
+	    local function finite_positive(grid)
+	        return require_value(api.GridCount(grid,0,2147483647)==w*h,'nonfinite/out-of-range native arithmetic')
+	    end
+	    local function reciprocal(grid)
+	        local original=clone(grid)
+	        if not original then return false end
+	        api.GridPow(grid,-1,1)
+	        if not finite_positive(grid) then return false end
+	        api.GridMulDivAdd(original,grid,1,-1);api.GridAbs(original)
+	        api.GridMulDivAdd(original,16777216,1,0)
+	        api.GridClamp(original,0,16)
+	        if not require_value(api.GridCount(original,4,32)==0,'native outer reciprocal residual') then return false end
+	        stats.reciprocal_checks=(stats.reciprocal_checks or 0)+1
+	        return true
+	    end
+	    local function field(axis,center)
+	        local grid=new()
+	        if not grid then return nil end
+	        local extent=axis=='x' and w or h
+	        for i=0,extent-1 do
+	            if axis=='x' then grid:set(i,0,i*step) else grid:set(0,i,i*step) end
+	        end
+	        local filled,across=1,axis=='x' and h or w
+	        while filled<across do
+	            local count=math.min(filled,across-filled)
+	            local box=axis=='x' and api.box(0,0,w,count) or api.box(0,0,count,h)
+	            local point=axis=='x' and api.point(0,filled) or api.point(filled,0)
+	            grid:copyrect(grid,box,point)
+	            filled=filled+count
+	        end
+	        api.GridMulDivAdd(grid,1,1,(axis=='x' and row.x0 or row.y0)-center)
+	        return grid
+	    end
+	    local function distance(cx,cy,need_root)
+	        local x,y=field('x',cx),field('y',cy)
+	        if not x or not y then return nil end
+	        local square,y2=clone(x),clone(y)
+	        if not square or not y2 then return nil end
+	        api.GridMulDivAdd(square,x,1,0);api.GridMulDivAdd(y2,y,1,0)
+	        api.GridAdd(square,y2)
+	        -- Squares/sum are exact within the qualified integer domain.
+	        if need_root==false then return nil,x,y,square end
+	        local squared=clone(square)
+	        if not squared then return nil end
+	        api.GridClamp(squared,1,2147483647)
+	        local radius=clone(squared)
+	        if not radius then return nil end
+	        api.GridPow(radius,1,2)
+	        if not finite_positive(radius) then return nil end
+	        local residual=clone(radius)
+	        if not residual then return nil end
+	        api.GridMulDivAdd(residual,radius,1,0)
+	        api.GridAddMulDiv(residual,squared,-1);api.GridAbs(residual)
+	        api.GridAddMulDiv(residual,squared,-2,16777216)
+	        api.GridMulDivAdd(residual,1073741824,1,0)
+	        api.GridClamp(residual,0,16)
+	        if not require_value(api.GridCount(residual,1,32)==0,'native outer root residual') then return nil end
+	        stats.root_checks=(stats.root_checks or 0)+1
+	        return radius,x,y,square
+	    end
+	    local function smooth(t)
+	        local polynomial=clone(t)
+	        if not polynomial then return nil end
+	        api.GridMulDivAdd(polynomial,6,1,-15)
+	        api.GridMulDivAdd(polynomial,t,1,10)
+	        local cube=clone(t)
+	        if not cube then return nil end
+	        api.GridMulDivAdd(cube,t,1,0);api.GridMulDivAdd(cube,t,1,0)
+	        api.GridMulDivAdd(polynomial,cube,1,0)
+	        return polynomial
+	    end
+	    local result
+	    local ok,why=pcall(function()
+	        local radius,x,y=distance(p.cx,p.cy)
+	        if not radius then return end
+	        local inverse=clone(radius)
+	        if not inverse then return end
+	        api.GridClamp(inverse,1,2147483647)
+	        if not reciprocal(inverse) then return end
+	        api.GridMulDivAdd(x,inverse,1,0);api.GridMulDivAdd(y,inverse,1,0)
+	        if not mul(x,p.relief_x) or not mul(y,p.relief_y) then return end
+	        api.GridAdd(x,y)
+	        local along=x
+	        local width=clone(along)
+	        if not width then return end
+	        api.GridMulDivAdd(width,along,1,0);api.GridMulDivAdd(width,24,100,0)
+	        if not add(width,1+row.irregularity*harmonic-.12) then return end
+	        local linear=clone(along)
+	        if not linear then return end
+	        api.GridMulDivAdd(linear,-6,100,0);api.GridAdd(width,linear)
+	        -- Clamp endpoints are integer-only: use the exactly scaled U24 interval.
+	        api.GridMulDivAdd(width,16777216,1,0)
+	        api.GridClamp(width,8388608,22649242)
+	        api.GridMulDivAdd(width,1,16777216,0)
+	        if not mul(width,row.base_transition) or not reciprocal(width) then return end
+	        if not add(radius,-p.core_cells) then return end
+	        api.GridMulDivAdd(radius,width,1,0)
+	        api.GridClamp(radius,0,1)
+	        local weight=smooth(radius)
+	        if not weight then return end
+	        api.GridMulDivAdd(weight,-1,1,1);api.GridClamp(weight,0,1)
+	        for index,g in ipairs(row.guards) do
+	            local d,_,_,square=distance(g.cx,g.cy,g.transition>0)
+	            if not square or (g.transition>0 and not d) then return end
+	            local protection
+	            if g.transition==0 then
+	                local cutoff=hard_cutoffs[index]
+	                protection=new()
+	                if not protection then return end
+	                api.GridMulDivAdd(square,2,1,0)
+	                -- Inputs are even exact integers; threshold is odd and <2^24.
+	                api.GridMask(square,protection,2*cutoff+1,2147483647)
+	                stats.hard_guards=(stats.hard_guards or 0)+1
+	            else
+	                if not add(d,-g.radius) then return end
+	                -- Reciprocal coefficient is rounded on the CPU for this prototype;
+	                -- its exact production error treatment remains an open proof obligation.
+	                if not mul(d,1.0/g.transition) then return end
+	                api.GridClamp(d,0,1)
+	                protection=smooth(d)
+	                if not protection then return end
+	                api.GridClamp(protection,0,1)
+	            end
+	            api.GridMulDivAdd(weight,protection,1,0)
+	        end
+	        api.GridClamp(weight,0,1)
+	        local lower,upper=clone(weight),clone(weight)
+	        if not lower or not upper then return end
+	        if not add(lower,-epsilon_numerator/65536.0) or not add(upper,epsilon_numerator/65536.0) then return end
+	        api.GridClamp(lower,0,1);api.GridClamp(upper,0,1)
+	        api.GridMulDivAdd(lower,4096,1,0);api.GridRound(lower)
+	        api.GridMulDivAdd(upper,4096,1,0);api.GridRound(upper)
+	        local uncertain=clone(upper)
+	        if not uncertain then return end
+	        api.GridAddMulDiv(uncertain,lower,-1)
+	        api.GridMulDivAdd(uncertain,2,1,0) -- positive >=2; enumeration bound1 has no equality ambiguity
+	        local expected=api.GridCount(uncertain,1,2147483647)
+	        api.GridMulDivAdd(weight,4096,1,0);api.GridRound(weight)
+	        local seen={}
+	        api.GridForeach(uncertain,function(value,cx,cy)
+	            if failure then return end
+	            if not require_value(integer(cx) and integer(cy) and cx>=0 and cy>=0 and cx<w and cy<h,
+	                'native outer correction coordinate escaped patch') then return end
+	            local key=cy*w+cx
+	            if not require_value(not seen[key],'duplicate native outer correction') then return end
+	            seen[key]=true
+	            local exact=scalar(cx,cy)
+	            if not require_value(integer(exact) and exact>=0 and exact<=4096,'invalid scalar outer correction') then return end
+	            if weight:get(cx,cy)~=exact then stats.changed_by_correction=stats.changed_by_correction+1 end
+	            weight:set(cx,cy,exact);stats.corrected=stats.corrected+1
+	        end,1,2147483647)
+	        if failure then return end
+	        if not require_value(type(expected)=='number' and expected==stats.corrected,'native outer correction census') then return end
+	        result=weight
+	        stats.allocations=#owned
+	    end)
+	    if failure then ok=false;why=failure end
+	    local cleanup_error
+	    for i=#owned,1,-1 do
+	        if not ok or owned[i]~=result then
+	            local freed,err=pcall(owned[i].free,owned[i])
+	            if not freed then cleanup_error=tostring(err) end
+	        end
+	    end
+	    if cleanup_error then
+	        if result then pcall(result.free,result) end
+	        return nil,stats,'native outer cleanup: '..cleanup_error
+	    end
+	    if not ok then return nil,stats,tostring(why) end
+	    return result,stats
+	end
+
+	local native_mask_failure
+	local function apply_native_patch(patch)
 		local owned, owned_lookup = {}, {}
 		local function own(value)
 			if value and not owned_lookup[value] then
@@ -4884,14 +4799,29 @@ local function PrepareOuterResourceTerrain(map, options)
 			end
 			return value
 		end
-		local ok, changed, raster_cells, mask_samples, inner_restored_patch_cells = pcall(function()
+		local ok, changed, raster_cells, mask_samples = pcall(function()
 			local base_transition = math.max(cells_per_hex * 2,
-				transition_override or (patch.outer_cells - patch.core_cells))
+				patch.outer_cells - patch.core_cells)
+			-- The angular warp is applied to transition width, not total pad radius. Therefore even
+			-- the narrowest inward lobe leaves the exact circular gameplay core wholly intact.
 			local maximum_width_scale = 1.35
-			local radius = core_only and patch.core_cells
-				or patch.core_cells + base_transition * maximum_width_scale
-			local margin = core_only and 1 or 2
-			local sample_step = core_only and 1 or native_sample_step
+			local radius = patch.core_cells + base_transition * maximum_width_scale
+			local margin = 2
+			local sample_step = native_sample_step
+			local protection_transition = transition_minimum_width * cells_per_hex
+			local nearby_protected = protected_ready_sites_near(patch.cx, patch.cy, radius,
+				protection_transition)
+			local protection_blends = {}
+			for _, protected in ipairs(nearby_protected) do
+				local dx, dy = patch.cx - protected.cx, patch.cy - protected.cy
+				-- Never attenuate the new exact gameplay core. Intersecting guards were already
+				-- promoted and harmonized above; the remaining gap bounds this transition.
+				local gap = math.sqrt(dx * dx + dy * dy) - protected.radius - patch.core_cells
+				protection_blends[#protection_blends + 1] = {
+					cx = protected.cx, cy = protected.cy, radius = protected.radius,
+					transition = math.min(protection_transition, math.max(0, gap)),
+				}
+			end
 			local x0, y0, x1, y1
 			x0, y0, x1, y1, sample_step =
 				aligned_native_bounds(patch, radius, margin, sample_step)
@@ -4915,6 +4845,15 @@ local function PrepareOuterResourceTerrain(map, options)
 			local plane_seed = own(native_new_grid(2, 2, "f", 32))
 			assert(plane_seed, "native plane allocation failed")
 			local function scaled_plane(x, y)
+				-- Building feathers must interpolate toward their level target. Combining
+				-- a fitted plane at w^3 with its level correction at w gives that plane
+				-- the negative coefficient w^3-w: steep grades can excavate a moat (or
+				-- raise a rim) outside a perfectly valid core. A constant building plane
+				-- keeps every blended height between its original value and the target,
+				-- without widening cores or changing the C2/protection masks.
+				if patch.kind ~= "surface" then
+					return math.floor(patch.target * native_height_scale + 0.5)
+				end
 				local value = patch.target + patch.grade_x * (x - patch.cx)
 					+ patch.grade_y * (y - patch.cy)
 				return math.floor(value * native_height_scale + 0.5)
@@ -4926,55 +4865,145 @@ local function PrepareOuterResourceTerrain(map, options)
 			local plane = own(native_resample(plane_seed, local_width, local_height, true))
 			assert(plane, "native plane resample failed")
 
-			local mask, mask_samples = nil, 0
+			local mask, samples = nil, 0
 			local center_x = math.floor((patch.cx - x0) * height_tile + 0.5)
 			local center_y = math.floor((patch.cy - y0) * height_tile + 0.5)
 			local core_radius_world = math.floor(patch.core_cells * height_tile + 0.5)
-			if core_only then
-				mask = own(native_new_grid(local_width, local_height, "f", 32))
-				assert(mask, "native core-mask allocation failed")
-				native_circle_set(mask, native_weight_scale, center_x, center_y,
-					core_radius_world, 0, native_tile_step)
-				mask_samples = 0
-			else
+			do
 				local coarse_width = math.floor((local_width - 1) / sample_step) + 1
 				local coarse_height = math.floor((local_height - 1) / sample_step) + 1
 				local coarse = own(native_new_grid(coarse_width, coarse_height, "f", 32))
 				assert(coarse, "native coarse-mask allocation failed")
+				-- Missing atan2 deliberately means angle0. Reuse its literal harmonic
+				-- within this patch; do not change that existing terrain fallback.
+				local function fill_scalar_coarse()
+				local cached_zero_sine, cached_zero_harmonic
 				for coarse_y = 0, coarse_height - 1 do
 					local y = y0 + coarse_y * sample_step
 					for coarse_x = 0, coarse_width - 1 do
 						local x = x0 + coarse_x * sample_step
 						local dx, dy = x - patch.cx, y - patch.cy
 						local distance = math.sqrt(dx * dx + dy * dy)
-						local angle = math.atan2 and math.atan2(dy, dx) or 0
-						local ux, uy = 1, 0
-						if distance > 0.0001 then ux, uy = dx / distance, dy / distance end
-						local along_relief = ux * patch.relief_x + uy * patch.relief_y
-						local harmonic = 0.52 * math.sin(3 * angle + patch.phase)
-							+ 0.30 * math.sin(5 * angle - patch.phase * 1.37)
-							+ 0.18 * math.sin(7 * angle + patch.phase * 0.73)
-						local width_scale = 1 + transition_irregularity * harmonic
-							+ 0.12 * (2 * along_relief * along_relief - 1)
-							- 0.06 * along_relief
-						width_scale = math.max(0.50,
-							math.min(maximum_width_scale, width_scale))
-						local outer_radius = patch.core_cells + base_transition * width_scale
 						local weight = 0
 						if distance <= patch.core_cells then
 							weight = 1
-						elseif distance < outer_radius then
-							local t = (distance - patch.core_cells)
-								/ math.max(0.0001, outer_radius - patch.core_cells)
-							t = math.max(0, math.min(1, t))
-							local smooth = t * t * t * (t * (t * 6 - 15) + 10)
-							weight = 1 - smooth
+						elseif distance < radius then
+							-- width_scale is capped at maximum_width_scale, so radius bounds
+							-- every angular lobe. Neither the exact core nor the guaranteed-zero
+							-- exterior needs trigonometry. Keep transition arithmetic unchanged.
+							local angle = math.atan2 and math.atan2(dy, dx) or 0
+							local ux, uy = 1, 0
+							if distance > 0.0001 then ux, uy = dx / distance, dy / distance end
+							local along_relief = ux * patch.relief_x + uy * patch.relief_y
+							local sine = math.sin
+							local harmonic
+							if angle == 0 and sine == cached_zero_sine then
+								harmonic = cached_zero_harmonic
+							else
+								harmonic = 0.52 * math.sin(3 * angle + patch.phase)
+									+ 0.30 * math.sin(5 * angle - patch.phase * 1.37)
+									+ 0.18 * math.sin(7 * angle + patch.phase * 0.73)
+								if angle == 0 and sine == math.sin then
+									cached_zero_sine, cached_zero_harmonic = sine, harmonic
+								end
+							end
+							local width_scale = 1 + transition_irregularity * harmonic
+								+ 0.12 * (2 * along_relief * along_relief - 1)
+								- 0.06 * along_relief
+							width_scale = math.max(0.50,
+								math.min(maximum_width_scale, width_scale))
+							local outer_radius = patch.core_cells + base_transition * width_scale
+							if distance < outer_radius then
+								local t = (distance - patch.core_cells)
+									/ math.max(0.0001, outer_radius - patch.core_cells)
+								t = math.max(0, math.min(1, t))
+								local smooth = t * t * t * (t * (t * 6 - 15) + 10)
+								weight = 1 - smooth
+							end
+						end
+						for _, protected in ipairs(protection_blends) do
+							-- Zero times any finite protection weight remains zero. Stop only
+							-- at exact zero; do not quantize or prune a small nonzero feather.
+							if weight == 0 then break end
+							local px, py = x - protected.cx, y - protected.cy
+							weight = weight * ProtectedTerrainBlendWeight(math.sqrt(px * px + py * py),
+								protected.radius, protected.transition)
 						end
 						coarse:set(coarse_x, coarse_y,
 							math.floor(weight * native_weight_scale + 0.5))
 					end
 				end
-				mask_samples = coarse_width * coarse_height
+				end
+                local cached_zero_sine, cached_zero_harmonic
+                local function scalar_native_weight(cx, cy)
+                    local x, y = x0 + cx * sample_step, y0 + cy * sample_step
+local dx, dy = x - patch.cx, y - patch.cy
+						local distance = math.sqrt(dx * dx + dy * dy)
+						local weight = 0
+						if distance <= patch.core_cells then
+							weight = 1
+						elseif distance < radius then
+							-- width_scale is capped at maximum_width_scale, so radius bounds
+							-- every angular lobe. Neither the exact core nor the guaranteed-zero
+							-- exterior needs trigonometry. Keep transition arithmetic unchanged.
+							local angle = math.atan2 and math.atan2(dy, dx) or 0
+							local ux, uy = 1, 0
+							if distance > 0.0001 then ux, uy = dx / distance, dy / distance end
+							local along_relief = ux * patch.relief_x + uy * patch.relief_y
+							local sine = math.sin
+							local harmonic
+							if angle == 0 and sine == cached_zero_sine then
+								harmonic = cached_zero_harmonic
+							else
+								harmonic = 0.52 * math.sin(3 * angle + patch.phase)
+									+ 0.30 * math.sin(5 * angle - patch.phase * 1.37)
+									+ 0.18 * math.sin(7 * angle + patch.phase * 0.73)
+								if angle == 0 and sine == math.sin then
+									cached_zero_sine, cached_zero_harmonic = sine, harmonic
+								end
+							end
+							local width_scale = 1 + transition_irregularity * harmonic
+								+ 0.12 * (2 * along_relief * along_relief - 1)
+								- 0.06 * along_relief
+							width_scale = math.max(0.50,
+								math.min(maximum_width_scale, width_scale))
+							local outer_radius = patch.core_cells + base_transition * width_scale
+							if distance < outer_radius then
+								local t = (distance - patch.core_cells)
+									/ math.max(0.0001, outer_radius - patch.core_cells)
+								t = math.max(0, math.min(1, t))
+								local smooth = t * t * t * (t * (t * 6 - 15) + 10)
+								weight = 1 - smooth
+							end
+						end
+						for _, protected in ipairs(protection_blends) do
+							-- Zero times any finite protection weight remains zero. Stop only
+							-- at exact zero; do not quantize or prune a small nonzero feather.
+							if weight == 0 then break end
+							local px, py = x - protected.cx, y - protected.cy
+							weight = weight * ProtectedTerrainBlendWeight(math.sqrt(px * px + py * py),
+								protected.radius, protected.transition)
+						end
+						return math.floor(weight * native_weight_scale + 0.5)
+                end
+                local native_coarse, mask_stats, mask_error = NativeOuterMask(mask_api, {
+                    patch = patch, guards = protection_blends, radius = radius,
+                    base_transition = base_transition, irregularity = transition_irregularity,
+                    x0 = x0, y0 = y0, width = coarse_width, height = coarse_height,
+                    sample_step = sample_step, atan2_present = math.atan2 ~= nil,
+                }, scalar_native_weight)
+                if native_coarse then
+                    coarse = own(native_coarse)
+                elseif mask_stats.domain_qualified then
+                    -- Never install a partial working grid after a native failure.
+                    native_mask_failure = tostring(mask_error or "native outer mask returned no result")
+                    return nil, nil, nil
+                else
+                    -- Numeric nonqualification selects the original scalar mask,
+                    -- matching the accepted apron mask's domain dispatch contract.
+                    fill_scalar_coarse()
+                end
+				samples = coarse_width * coarse_height
 				mask = own(native_resample(coarse, local_width, local_height, true))
 				assert(mask, "native mask resample failed")
 				native_clamp(mask, 0, native_weight_scale)
@@ -4988,7 +5017,8 @@ local function PrepareOuterResourceTerrain(map, options)
 					core_radius_world, 0, native_tile_step)
 			end
 
-			local nearby_protected = protected_ready_sites_near(patch.cx, patch.cy, radius)
+			-- The coarse field now meets every protected footprint smoothly. Enforce exact zero
+			-- inside it after resampling, so no interpolation leakage can invalidate a ready site.
 			for _, protected in ipairs(nearby_protected) do
 				native_circle_set(mask, 0,
 					math.floor((protected.cx - x0) * height_tile + 0.5),
@@ -4996,11 +5026,11 @@ local function PrepareOuterResourceTerrain(map, options)
 					math.floor(protected.radius * height_tile + 0.5),
 					0, native_tile_step)
 			end
+			-- Blend the broad landform toward the pad elevation but return native small-scale relief
+			-- much faster than the low-frequency grade (detail retention 1 - w^3), as before.
 			local weight_cube = own(mask:clone())
-			if not core_only then
-				native_mul_div_add(weight_cube, mask, native_weight_scale, 0)
-				native_mul_div_add(weight_cube, mask, native_weight_scale, 0)
-			end
+			native_mul_div_add(weight_cube, mask, native_weight_scale, 0)
+			native_mul_div_add(weight_cube, mask, native_weight_scale, 0)
 			local inverse_cube = own(weight_cube:clone())
 			native_mul_div_add(inverse_cube, -1, 1, native_weight_scale)
 
@@ -5009,27 +5039,9 @@ local function PrepareOuterResourceTerrain(map, options)
 			local plane_term = own(plane:clone())
 			native_mul_div_add(plane_term, weight_cube, native_weight_scale, 0)
 			native_add(result, plane_term)
-			if patch.kind ~= "surface" then
-				local target_delta = own(plane:clone())
-				native_mul_div_add(target_delta, -1, 1,
-					math.floor(patch.target * native_height_scale + 0.5))
-				native_mul_div_add(target_delta, mask, native_weight_scale, 0)
-				native_add(result, target_delta)
-			end
 
-			-- The physical inner 16x16-sector rectangle is a hard no-write zone. Restore it from the
-			-- patch snapshot after native interpolation, keeping any transition entirely on the ring side.
-			local restore_x0, restore_y0 = math.max(x0, inner_x0), math.max(y0, inner_y0)
-			local restore_x1, restore_y1 = math.min(x1, inner_x1), math.min(y1, inner_y1)
-			local restored_patch_cells = 0
-			if restore_x0 <= restore_x1 and restore_y0 <= restore_y1 then
-				local restore_box = box_fn(restore_x0 - x0, restore_y0 - y0,
-					restore_x1 - x0 + 1, restore_y1 - y0 + 1)
-				result:copyrect(height_grid, restore_box,
-					point_fn(restore_x0 - x0, restore_y0 - y0))
-				restored_patch_cells = (restore_x1 - restore_x0 + 1)
-					* (restore_y1 - restore_y0 + 1)
-			end
+			-- No inner-rectangle restore here: the pixel loop this replaces wrote every cell a patch
+			-- reached, and a core that straddles the ring boundary must stay flat to be buildable.
 
 			-- Native integer division truncates. Add half a fixed-point height unit first to retain the
 			-- legacy math.floor(value + 0.5) contract, then clamp to the U16 terrain range.
@@ -5043,170 +5055,54 @@ local function PrepareOuterResourceTerrain(map, options)
 			local packed_result = own(native_repack(result, native_is_compute(grid)))
 			assert(packed_result, "native result conversion failed")
 			grid:copyrect(packed_result, local_box, point_fn(x0, y0))
-			return changed_cells, local_width * local_height, mask_samples, restored_patch_cells
+			dirty_height_regions[#dirty_height_regions + 1] = {
+				source = "patch", kind = patch.kind, q = patch.q, r = patch.r,
+				x0 = x0, y0 = y0, x1 = x1 + 1, y1 = y1 + 1,
+			}
+			return changed_cells, local_width * local_height, samples
 		end)
 		for index = #owned, 1, -1 do
 			local value = owned[index]
 			if value and type(value.free) == "function" then pcall(value.free, value) end
 		end
 		if not ok then error(changed, 0) end
-		return changed, raster_cells, mask_samples, inner_restored_patch_cells
+		return changed, raster_cells, mask_samples
 	end
 
 	local function apply_native_raster()
 		patch_sort()
 		for _, patch in ipairs(patches) do
 			shaped_patches = shaped_patches + 1
-			local changed, raster_cells, mask_samples, restored_patch_cells = apply_native_patch(patch, false)
+			local changed, raster_cells, mask_samples = apply_native_patch(patch)
+			if native_mask_failure then return end
 			modified_cells = modified_cells + changed
 			native_raster_cells = native_raster_cells + raster_cells
 			native_mask_samples = native_mask_samples + mask_samples
-			native_inner_restored_patch_cells = native_inner_restored_patch_cells + restored_patch_cells
+			completed_patch_cores[#completed_patch_cores + 1] = {
+				cx = patch.cx, cy = patch.cy, radius = patch.core_cells,
+			}
 		end
-		-- Keep the broad first feather for visual continuity, then settle each at-risk connected
-		-- component once with its pre-adaptive transition. This reproduces the contracted geometry of
-		-- the successful repair while retaining identical targets, guards, order, and ring clipping.
-		if native_precondition_enabled then
-			for pass = 1, native_precondition_extra_passes do
-				for _, patch in ipairs(patches) do
-					if patch.precondition_selected then
-						local changed, raster_cells, mask_samples, restored_patch_cells =
-							apply_native_patch(patch, false, patch.base_transition_cells)
-						modified_cells = modified_cells + changed
-						native_raster_cells = native_raster_cells + raster_cells
-						native_mask_samples = native_mask_samples + mask_samples
-						native_inner_restored_patch_cells = native_inner_restored_patch_cells
-							+ restored_patch_cells
-						native_precondition_patches = native_precondition_patches + 1
-						native_precondition_cells = native_precondition_cells + raster_cells
-						if pass == 1 then
-							native_precondition_sites = native_precondition_sites + 1
-							local site = patch.resource_site or patch.rocket_site or patch.passage_site
-							if site then
-								native_precondition_site_records[#native_precondition_site_records + 1] = site
-							end
-						end
-					end
-				end
-			end
+		-- Inspect the completed raster, not the earlier stretch input. Keep this in the existing
+		-- transactional grid before its single installation and the subsequent gameplay rebuild.
+		local repaired, report = RepairRaisedTerminalHeightStrips(grid)
+		if repaired or not map.SuperBigMapTerminalHeightStripReport then
+			map.SuperBigMapTerminalHeightStripReport = report
 		end
-		for patch_index, patch in ipairs(patches) do
-			if patch_index == #patches and native_precondition_patches == 0 then break end
-			local changed, raster_cells, _, restored_patch_cells = apply_native_patch(patch, true)
-			modified_cells = modified_cells + changed
-			native_raster_cells = native_raster_cells + raster_cells
-			native_inner_restored_patch_cells = native_inner_restored_patch_cells + restored_patch_cells
+		modified_cells = modified_cells + report.modified
+		for _, region in ipairs(report.dirty_regions or {}) do
+			dirty_height_regions[#dirty_height_regions + 1] = region
 		end
+		TerrainCreaseAudit(repaired and "TERMINAL_STRIP_REPAIRED" or "TERMINAL_STRIP_SKIPPED", report, map)
 	end
+
 	local pause = Global("PauseInfiniteLoopDetection")
 	local resume = Global("ResumeInfiniteLoopDetection")
 	if type(pause) == "function" then pcall(pause, "SBMOuterResourceTerrain") end
-	local function apply_legacy_raster()
-		patch_sort()
-		for _, patch in ipairs(patches) do
-			shaped_patches = shaped_patches + 1
-			local base_transition = math.max(cells_per_hex * 2,
-				patch.outer_cells - patch.core_cells)
-			-- The angular warp is applied to transition width, not total pad radius.  Therefore even the
-			-- narrowest inward lobe leaves the exact circular gameplay core wholly intact.
-			local maximum_width_scale = 1.35
-			local radius = patch.core_cells + base_transition * maximum_width_scale
-			local nearby_protected = protected_ready_sites_near(patch.cx, patch.cy, radius)
-			local x0 = math.max(0, math.floor(patch.cx - radius - 2))
-			local y0 = math.max(0, math.floor(patch.cy - radius - 2))
-			local x1 = math.min(width - 1, math.ceil(patch.cx + radius + 2))
-			local y1 = math.min(height - 1, math.ceil(patch.cy + radius + 2))
-			for y = y0, y1 do
-				for x = x0, x1 do
-					local dx, dy = x - patch.cx, y - patch.cy
-					local distance = math.sqrt(dx * dx + dy * dy)
-					local angle = math.atan2 and math.atan2(dy, dx) or 0
-					local ux, uy = 1, 0
-					if distance > 0.0001 then ux, uy = dx / distance, dy / distance end
-					local along_relief = ux * patch.relief_x + uy * patch.relief_y
-					local harmonic = 0.52 * math.sin(3 * angle + patch.phase)
-						+ 0.30 * math.sin(5 * angle - patch.phase * 1.37)
-						+ 0.18 * math.sin(7 * angle + patch.phase * 0.73)
-					local width_scale = 1 + transition_irregularity * harmonic
-						+ 0.12 * (2 * along_relief * along_relief - 1)
-						- 0.06 * along_relief
-					width_scale = math.max(0.50, math.min(maximum_width_scale, width_scale))
-					local outer_radius = patch.core_cells + base_transition * width_scale
-					if distance < outer_radius
-						and not is_protected_ready_cell(x, y, nearby_protected) then
-						local weight
-						-- The guaranteed flat core is an exact circle and never participates in the
-						-- boundary warp, so live extractor/rocket edge hexes cannot straddle the blend.
-						if distance <= patch.core_cells then
-							weight = 1
-						else
-							local t = (distance - patch.core_cells)
-								/ math.max(0.0001, outer_radius - patch.core_cells)
-							t = math.max(0, math.min(1, t))
-							local smooth = t * t * t * (t * (t * 6 - 15) + 10)
-							weight = 1 - smooth
-						end
-						local old = grid:get(x, y)
-						if type(old) == "number" then
-							-- Blend the broad landform toward the pad elevation but return native
-							-- small-scale relief much faster than the low-frequency grade. This retains
-							-- the surrounding terrain's visual texture instead of exposing a smooth halo.
-							local local_plane = patch.target
-								+ patch.grade_x * dx + patch.grade_y * dy
-							local detail = old - local_plane
-							local detail_retention = 1 - weight * weight * weight
-							local shape_target = patch.kind == "surface"
-								and local_plane or patch.target
-							local value = math.floor(local_plane
-								+ (shape_target - local_plane) * weight
-								+ detail * detail_retention + 0.5)
-							value = math.max(0, math.min(65535, value))
-							if value ~= old then
-								grid:set(x, y, value)
-								modified_cells = modified_cells + 1
-							end
-						end
-					end
-				end
-			end
-		end
-		-- A second pass makes building footprints exact planes after nearby feather blends. Surface
-		-- collection cores instead retain their capped fitted grade, eliminating a level circular scar.
-		-- Ready-before resource guards remain untouched; rocket/resource core clearance prevents a
-		-- landing footprint from depending on any guarded cell.
-		for patch_index, patch in ipairs(patches) do
-			-- The terminal patch's first pass already leaves its complete core at the exact
-			-- guarded target, and no later feather can disturb it before this pass.
-			if patch_index == #patches then break end
-			local radius = patch.core_cells
-			local nearby_protected = protected_ready_sites_near(patch.cx, patch.cy, radius)
-			local x0 = math.max(0, math.floor(patch.cx - radius - 1))
-			local y0 = math.max(0, math.floor(patch.cy - radius - 1))
-			local x1 = math.min(width - 1, math.ceil(patch.cx + radius + 1))
-			local y1 = math.min(height - 1, math.ceil(patch.cy + radius + 1))
-			for y = y0, y1 do
-				for x = x0, x1 do
-					local dx, dy = x - patch.cx, y - patch.cy
-					if dx * dx + dy * dy <= radius * radius
-						and not is_protected_ready_cell(x, y, nearby_protected) then
-						local core_target = patch.kind == "surface"
-							and math.floor(patch.target + patch.grade_x * dx
-								+ patch.grade_y * dy + 0.5)
-							or patch.target
-						core_target = math.max(0, math.min(65535, core_target))
-						local old = grid:get(x, y)
-						if type(old) == "number" and old ~= core_target then
-							grid:set(x, y, core_target)
-							modified_cells = modified_cells + 1
-						end
-					end
-				end
-			end
-		end
-	end
-	local raster_started_ms = now_ms()
 	local ok_apply, apply_error
-	if native_available then
+	if #native_missing > 0 then
+		ok_apply, apply_error = false,
+			"native grid primitives unavailable: " .. table.concat(native_missing, ", ")
+	else
 		local clone_ok, clone_error = true, nil
 		if grid == raw then
 			clone_ok, clone_error = pcall(function()
@@ -5215,170 +5111,27 @@ local function PrepareOuterResourceTerrain(map, options)
 				grid = working
 			end)
 		end
-		local native_ok, native_error = false, clone_error
-		if clone_ok then native_ok, native_error = pcall(apply_native_raster) end
-		if native_ok then
-			native_raster_used = true
-			ok_apply = true
+		if clone_ok then
+			ok_apply, apply_error = pcall(apply_native_raster)
 		else
-			native_raster_fallback = true
-			native_raster_error = tostring(native_error)
-			modified_cells, shaped_patches = 0, 0
-			native_raster_cells, native_mask_samples, native_inner_restored_patch_cells = 0, 0, 0
-			native_precondition_sites, native_precondition_patches, native_precondition_cells = 0, 0, 0
-			if passage_only then
-				-- The dedicated passage transaction has no literal fallback after planning. A failed
-				-- native journal has touched only the detached working grid; publish nothing and let
-				-- the lazy state machine block rather than installing a partially certified surface.
-				ok_apply, apply_error = false, native_raster_error
-			else
-				local reset_ok, reset_error = pcall(function()
-					local failed_grid = grid
-					grid = raw
-					if failed_grid ~= raw and type(failed_grid.free) == "function" then
-						pcall(failed_grid.free, failed_grid)
-					end
-					local rebuilt = grid_to_compute(raw)
-					assert(rebuilt and type(rebuilt.size) == "function"
-						and type(rebuilt.get) == "function" and type(rebuilt.set) == "function",
-						"native fallback grid unavailable")
-					grid = rebuilt
-				end)
-				if reset_ok then
-					ok_apply, apply_error = pcall(apply_legacy_raster)
-				else
-					ok_apply, apply_error = false, reset_error
-				end
-			end
-		end
-	else
-		if native_requested then native_raster_error = "native grid APIs unavailable" end
-		if passage_only then
-			native_raster_fallback = true
-			ok_apply, apply_error = false, native_raster_error ~= ""
-				and native_raster_error or "native grid APIs unavailable"
-		else
-			ok_apply, apply_error = pcall(apply_legacy_raster)
+			ok_apply, apply_error = false, clone_error
 		end
 	end
-	local raster_finished_ms = now_ms()
 	if type(resume) == "function" then pcall(resume, "SBMOuterResourceTerrain") end
+	if native_mask_failure then ok_apply, apply_error = false, native_mask_failure end
+	if not ok_apply then
+		OptimizationFailure("outer resource terrain native raster", tostring(apply_error), map)
+	end
 	local set_ok, set_error = false, "no terrain changes"
-	if passage_plan and passage_plan.transaction then passage_plan.transaction.verify = function()
-		local owned, owned_lookup = {}, {}
-		local function own(value, protected_a, protected_b)
-			if value and value ~= protected_a and value ~= protected_b and not owned_lookup[value] then
-				owned_lookup[value] = true
-				owned[#owned + 1] = value
-			end
-			return value
-		end
-		local ok, same, mismatches = pcall(function()
-			local live_raw = terrain_api.GetHeightGrid(map)
-			assert(live_raw, "restored live height grid unavailable")
-			local live_compute = grid_to_compute(live_raw)
-			local expected_compute = grid_to_compute(passage_plan.transaction.original)
-			assert(live_compute and expected_compute, "rollback comparison conversion failed")
-			own(live_compute, live_raw, passage_plan.transaction.original)
-			own(expected_compute, live_raw, passage_plan.transaction.original)
-			local live_f = native_repack(live_compute, "f", 32, true)
-			local expected_f = native_repack(expected_compute, "f", 32, true)
-			assert(live_f and expected_f, "rollback comparison repack failed")
-			own(live_f, live_raw, passage_plan.transaction.original)
-			own(expected_f, live_raw, passage_plan.transaction.original)
-			local difference = live_f:clone()
-			assert(difference and difference ~= live_f, "rollback difference clone failed")
-			own(difference, live_raw, passage_plan.transaction.original)
-			native_add_mul_div(difference, expected_f, -1)
-			native_abs(difference)
-			local count = native_count(difference, 0, 2147483647)
-			assert(type(count) == "number", "rollback difference count failed")
-			return count == 0, count
-		end)
-		local cleanup_errors = {}
-		for index = #owned, 1, -1 do
-			local value = owned[index]
-			if value and type(value.free) == "function" then
-				local free_ok, free_error = pcall(value.free, value)
-				if not free_ok then cleanup_errors[#cleanup_errors + 1] = tostring(free_error) end
-			end
-		end
-		if #cleanup_errors > 0 then
-			return false, -1, "rollback comparison cleanup failed: "
-				.. table.concat(cleanup_errors, " | ")
-		end
-		if not ok then return false, -1, tostring(same) end
-		return same == true, mismatches, same == true and "" or "restored height mismatch"
-	end end
-	local install_started_ms = now_ms()
 	if ok_apply and modified_cells > 0 then
 		set_ok, set_error = pcall(terrain_api.SetHeightGrid, map, grid)
-		-- SetHeightGrid reports engine failures through its first normal return value as well as
-		-- through Lua errors. Only nil/false is the proven success ABI; a truthy returned error must
-		-- enter the same rollback path as a throw, including when the setter already mutated live data.
-		if set_ok and set_error then set_ok = false end
-		if not set_ok and passage_plan and passage_plan.transaction
-			and passage_plan.transaction.original then
-			passage_plan.transaction.rollback_attempted = true
-			local payload
-			local clone_ok, clone_or_error = pcall(function()
-				assert(type(passage_plan.transaction.original.clone) == "function",
-					"rollback clone unavailable")
-				local value = passage_plan.transaction.original:clone()
-				assert(value and value ~= passage_plan.transaction.original,
-					"rollback clone aliases immutable preimage")
-				return value
-			end)
-			if clone_ok then
-				payload = clone_or_error
-				local restore_ok, restore_error = pcall(terrain_api.SetHeightGrid, map, payload)
-				if restore_ok and restore_error then restore_ok = false end
-				passage_plan.transaction.rollback_completed = restore_ok == true
-				if payload and type(payload.free) == "function" then pcall(payload.free, payload) end
-				if restore_ok then
-					local verified, mismatches, verify_error = passage_plan.transaction.verify()
-					passage_plan.transaction.rollback_verified = verified == true
-					passage_plan.transaction.rollback_mismatches = mismatches
-					passage_plan.transaction.rollback_error = verify_error or ""
-				else
-					passage_plan.transaction.rollback_error = tostring(restore_error)
-				end
-			else
-				passage_plan.transaction.rollback_error = tostring(clone_or_error)
-			end
-			if not passage_plan.transaction.rollback_completed
-				or not passage_plan.transaction.rollback_verified then
-				set_error = tostring(set_error) .. " | rollback failed: "
-					.. passage_plan.transaction.rollback_error
-			end
-		end
 	elseif ok_apply then
 		set_ok = true
 	end
-	local install_finished_ms = now_ms()
-	if native_raster_used and set_ok then
-		for _, site in ipairs(native_precondition_site_records) do
-			site.patch_precondition_selected = true
-			site.patch_precondition_passes = native_precondition_extra_passes
-		end
-	end
 	if grid and grid ~= raw and type(grid.free) == "function" then pcall(grid.free, grid) end
-	if passage_plan and passage_plan.transaction and passage_plan.transaction.original
-		and type(passage_plan.transaction.original.free) == "function" then
-		pcall(passage_plan.transaction.original.free, passage_plan.transaction.original)
-	end
 
-	if passage_only then
-		map.SuperBigMapOuterPassagePads = set_ok and passage_sites or nil
-	else
-		map.SuperBigMapOuterResourceTerrainSites = resource_sites
-		map.SuperBigMapOuterResourceRocketPads = rocket_sites
-	end
-	if passage_only and passage_plan then
-		passage_plan.all_changed_cells_outer = set_ok == true
-			and native_raster_used == true and native_raster_fallback ~= true
-			and passage_plan.inner_no_write == true
-	end
+	map.SuperBigMapOuterResourceTerrainSites = resource_sites
+	map.SuperBigMapOuterResourceRocketPads = rocket_sites
 	local report = {
 		reason = not ok_apply and "height-grid shaping failed"
 			or not set_ok and "height-grid installation failed"
@@ -5389,136 +5142,21 @@ local function PrepareOuterResourceTerrain(map, options)
 		resource_sites_modified = 0, rocket_pads = #rocket_sites,
 		forced_resource_repairs = forced_resource_repairs,
 		rocket_pads_modified = 0, rocket_shape_hexes = #rocket_offsets,
+		rocket_sampling = rocket_sampling,
 		rocket_shape_radius = rocket_hex_radius,
 		patches = shaped_patches, modified_cells = modified_cells,
 		ring_sectors = ring_sectors,
 		resource_clusters = #rocket_sites,
-		native_raster_requested = native_requested,
-		native_raster_used = native_raster_used,
-		native_raster_fallback = native_raster_fallback,
 		native_raster_cells = native_raster_cells,
 		native_mask_samples = native_mask_samples,
-		native_inner_restored_patch_cells = native_inner_restored_patch_cells,
-		native_precondition_enabled = native_precondition_enabled,
-		native_precondition_sites = native_precondition_sites,
-		native_precondition_patches = native_precondition_patches,
-		native_precondition_cells = native_precondition_cells,
 		native_sample_step = native_sample_step,
-		rocket_candidates_scored = rocket_candidates_scored,
-		rocket_height_cache_hits = rocket_height_cache_hits,
-		rocket_height_cache_misses = rocket_height_cache_misses,
-		rocket_relief_deferral_requested = rocket_relief_deferral_requested,
-		rocket_relief_deferral_used = rocket_relief_deferral_used,
-		rocket_relief_viable_candidates = rocket_relief_viable_candidates,
-		rocket_relief_selected_groups = rocket_relief_selected_groups,
-		rocket_relief_eager_equivalent_reads = rocket_relief_viable_candidates
-			* #relief_directions,
-		rocket_relief_deferred_reads = rocket_relief_deferred_reads,
-		rocket_relief_saved_reads = rocket_relief_deferral_used
-			and rocket_relief_viable_candidates * #relief_directions
-				- rocket_relief_deferred_reads or 0,
-		rocket_relief_center_mismatches = rocket_relief_center_mismatches,
-		rocket_bounded_planner_requested = rocket_bounded.requested,
-		rocket_bounded_planner_used = rocket_bounded.used,
-		rocket_bounded_planner_fallback = rocket_bounded.fallback,
-		rocket_bounded_planner_error = rocket_bounded.error,
-		rocket_bounded_private_seed = rocket_bounded.private_seed,
-		rocket_bounded_private_rng_draws = rocket_bounded.private_rng_draws,
-		rocket_bounded_scored_budget_per_group = rocket_bounded.scored_budget_per_group,
-		rocket_bounded_preferred_scored_budget_per_group =
-			rocket_bounded.preferred_scored_budget_per_group,
-		rocket_bounded_groups_attempted = rocket_bounded.groups_attempted,
-		rocket_bounded_groups_completed = rocket_bounded.groups_completed,
-		rocket_bounded_full_budget_groups = rocket_bounded.full_budget_groups,
-		rocket_bounded_candidates_scored = rocket_bounded.candidates_scored,
-		rocket_bounded_offsets_attempted = rocket_bounded.offsets_attempted,
-		rocket_bounded_preferred_attempted = rocket_bounded.preferred_attempted,
-		rocket_bounded_remaining_attempted = rocket_bounded.remaining_attempted,
-		rocket_bounded_viable_candidates = rocket_bounded.viable_candidates,
-		rocket_bounded_ready_candidates = rocket_bounded.ready_candidates,
-		rocket_bounded_private_ready_choices = rocket_bounded.private_ready_choices,
-		rocket_bounded_selected_max_height_range = rocket_bounded.selected_max_height_range,
-		rocket_bounded_offset_universe = rocket_bounded.offset_universe,
-		rocket_bounded_preferred_offsets = rocket_bounded.preferred_offsets,
-		rocket_bounded_private_mask_cells = rocket_bounded.private_mask_cells,
-		rocket_bounded_committed_mask_cells = rocket_clearance_mask_cells,
-		rocket_bounded_precommit_published_pads = rocket_bounded.precommit_published_pads,
-		rocket_bounded_precommit_committed_mask_cells =
-			rocket_bounded.precommit_committed_mask_cells,
-		rocket_bounded_committed_mask_matches_private =
-			rocket_bounded.committed_mask_matches_private,
-		rocket_bounded_plan_digest = rocket_bounded.plan_digest,
-		rocket_bounded_group_trace = rocket_bounded.group_trace,
-		resource_clearance_mask_cells = resource_clearance_mask_cells,
-		resource_clearance_queries = resource_clearance_queries,
-		resource_clearance_rejections = resource_clearance_rejections,
-		rocket_clearance_mask_cells = rocket_clearance_mask_cells,
-		rocket_clearance_queries = rocket_clearance_queries,
-		rocket_clearance_rejections = rocket_clearance_rejections,
-		planning_ms = raster_started_ms - prepare_started_ms,
-		raster_ms = raster_finished_ms - raster_started_ms,
-		install_ms = install_finished_ms - install_started_ms,
-		prepare_total_ms = install_finished_ms - prepare_started_ms,
-		native_raster_error = native_raster_error,
+		dirty_region_certificate_version = 1,
+		dirty_height_regions = dirty_height_regions,
+		dirty_region_count = #dirty_height_regions,
+		height_grid_width = width, height_grid_height = height,
+		height_tile_size = height_tile, map_width = map_w, map_height = map_h,
 		error = not ok_apply and tostring(apply_error)
 			or not set_ok and tostring(set_error) or "",
-		passage_only = passage_only,
-		passage_pads_requested = passage_plan and passage_plan.requested == true or false,
-		passage_pads_used = passage_plan and passage_plan.used == true or false,
-		passage_pads = passage_plan and passage_plan.selected or 0,
-		passage_pad_error = passage_plan and passage_plan.error or "",
-		passage_pad_attempt_cap_per_site = passage_plan and passage_plan.attempt_cap_per_site or 0,
-		passage_pad_viable_target_per_site = passage_plan
-			and passage_plan.viable_target_per_site or 0,
-		passage_pad_direct_outer_sampling = passage_plan
-			and passage_plan.direct_outer_sampling == true or false,
-		passage_pad_plan_ms = passage_plan and passage_plan.plan_ms or 0,
-		passage_pad_attempts = passage_plan and passage_plan.attempts or 0,
-		passage_pad_viable = passage_plan and passage_plan.viable or 0,
-		passage_pad_shape_checks = passage_plan and passage_plan.shape_checks or 0,
-		passage_pad_resource_rejections = passage_plan and passage_plan.resource_rejections or 0,
-		passage_pad_rocket_rejections = passage_plan and passage_plan.rocket_rejections or 0,
-		passage_pad_patch_rejections = passage_plan and passage_plan.patch_rejections or 0,
-		passage_pad_object_rejections = passage_plan and passage_plan.object_rejections or 0,
-		passage_pad_ring_rejections = passage_plan and passage_plan.ring_rejections or 0,
-		passage_pad_spacing_rejections = passage_plan and passage_plan.spacing_rejections or 0,
-		passage_pad_deposit_filter_checks = passage_plan and passage_plan.deposit_filter_checks or 0,
-		passage_pad_deposit_filter_rejections = passage_plan
-			and passage_plan.deposit_filter_rejections or 0,
-		passage_pad_concrete_markers = passage_plan and passage_plan.concrete_markers or 0,
-		passage_pad_geyser_markers = passage_plan and passage_plan.geyser_markers or 0,
-		passage_pad_private_seed = passage_plan and passage_plan.private_seed or 0,
-		passage_pad_private_final_state = passage_plan and passage_plan.private_final_state or 0,
-		passage_pad_private_draws = passage_plan and passage_plan.private_draws or 0,
-		passage_pad_replay_attempts = passage_plan and passage_plan.replay_attempts or 0,
-		passage_pad_replay_viable = passage_plan and passage_plan.replay_viable or 0,
-		passage_pad_replay_exact = passage_plan and passage_plan.replay_exact == true or false,
-		passage_pad_shape_hexes = passage_plan and passage_plan.shape_hexes or 0,
-		passage_pad_shape_radius = passage_plan and passage_plan.shape_radius or 0,
-		passage_pad_level_core_hexes = passage_plan and passage_plan.level_core_hexes or 0,
-		passage_pad_outer_feather_hexes = passage_plan and passage_plan.outer_feather_hexes or 0,
-		passage_pad_conservative_visit_radius_world = passage_plan
-			and passage_plan.conservative_visit_radius_world or 0,
-		passage_pad_plan_digest = passage_plan and passage_plan.plan_digest or 0,
-		passage_pad_finalization_dirty_digest = passage_plan
-			and passage_plan.finalization_dirty_digest or 0,
-		passage_pad_finalization_dirty_regions = passage_plan
-			and passage_plan.finalization_dirty_regions or 0,
-		passage_pad_finalization_dirty_provenance_exact = passage_plan
-			and passage_plan.finalization_dirty_provenance_exact == true or false,
-		passage_pad_inner_no_write = passage_plan and passage_plan.inner_no_write == true or false,
-		passage_pad_all_changed_cells_outer = passage_plan
-			and passage_plan.all_changed_cells_outer == true or false,
-		passage_install_rollback_attempted = passage_plan and passage_plan.transaction
-			and passage_plan.transaction.rollback_attempted == true or false,
-		passage_install_rollback_completed = passage_plan and passage_plan.transaction
-			and passage_plan.transaction.rollback_completed == true or false,
-		passage_install_rollback_verified = passage_plan and passage_plan.transaction
-			and passage_plan.transaction.rollback_verified == true or false,
-		passage_install_rollback_mismatches = passage_plan and passage_plan.transaction
-			and passage_plan.transaction.rollback_mismatches or -1,
-		passage_install_rollback_error = passage_plan and passage_plan.transaction
-			and passage_plan.transaction.rollback_error or "",
 	}
 	for _, site in ipairs(resource_sites) do
 		if site.modified then report.resource_sites_modified = report.resource_sites_modified + 1 end
@@ -5526,30 +5164,12 @@ local function PrepareOuterResourceTerrain(map, options)
 	for _, site in ipairs(rocket_sites) do
 		if site.modified then report.rocket_pads_modified = report.rocket_pads_modified + 1 end
 	end
-	if passage_only then
-		map.SuperBigMapOuterPassageTerrainReport = report
-	else
-		map.SuperBigMapOuterResourceTerrainReport = report
-	end
-	LoadingStep(passage_only and "outer passage terrain reservation"
-		or "outer resource access and cluster landing terrain", report, map)
-	local print_fn = Global("print")
+	map.SuperBigMapOuterResourceTerrainReport = report
+	LoadingStep("outer resource access and cluster landing terrain", report, map)
+	local print_fn = cfg_bool("DEBUG_LOGGING_ENABLED", false)
+		and cfg_bool("DEBUG_LOADING_TIMINGS", false) and Global("print") or nil
 	if type(print_fn) == "function" then
-		print_fn(passage_only and ("[Super Big Map][OuterPassageTerrain] pads="
-			.. tostring(report.passage_pads)
-			.. " plan_ms=" .. tostring(report.passage_pad_plan_ms)
-			.. " attempts=" .. tostring(report.passage_pad_attempts)
-			.. " viable=" .. tostring(report.passage_pad_viable)
-			.. " replay_exact=" .. tostring(report.passage_pad_replay_exact)
-			.. " shape_hexes=" .. tostring(report.passage_pad_shape_hexes)
-			.. " patches=" .. tostring(report.patches)
-			.. " modified_cells=" .. tostring(report.modified_cells)
-			.. " native_raster=" .. tostring(report.native_raster_used)
-			.. " native_fallback=" .. tostring(report.native_raster_fallback)
-			.. " raster_ms=" .. tostring(report.raster_ms)
-			.. " install_ms=" .. tostring(report.install_ms)
-			.. " error=" .. tostring(report.error))
-			or ("[Super Big Map][OuterResourceTerrain] resources=" .. tostring(report.resources)
+		print_fn("[Super Big Map][OuterResourceTerrain] resources=" .. tostring(report.resources)
 			.. " surface=" .. tostring(report.surface_resources)
 			.. " extractor=" .. tostring(report.extractor_resources)
 			.. " resource_modified=" .. tostring(report.resource_sites_modified)
@@ -5558,50 +5178,155 @@ local function PrepareOuterResourceTerrain(map, options)
 			.. " rocket_shape_radius=" .. tostring(report.rocket_shape_radius)
 			.. " patches=" .. tostring(report.patches)
 			.. " modified_cells=" .. tostring(report.modified_cells)
-			.. " native_raster=" .. tostring(report.native_raster_used)
-			.. " native_fallback=" .. tostring(report.native_raster_fallback)
 			.. " native_cells=" .. tostring(report.native_raster_cells)
 			.. " native_samples=" .. tostring(report.native_mask_samples)
-			.. " planning_ms=" .. tostring(report.planning_ms)
-			.. " raster_ms=" .. tostring(report.raster_ms)
-			.. " install_ms=" .. tostring(report.install_ms)
-			.. " rocket_candidates=" .. tostring(report.rocket_candidates_scored)
-			.. " rocket_height_hits=" .. tostring(report.rocket_height_cache_hits)
-			.. " rocket_height_misses=" .. tostring(report.rocket_height_cache_misses)
-			.. " rocket_relief_requested="
-				.. tostring(report.rocket_relief_deferral_requested)
-			.. " rocket_relief_used=" .. tostring(report.rocket_relief_deferral_used)
-			.. " rocket_relief_viable_candidates="
-				.. tostring(report.rocket_relief_viable_candidates)
-			.. " rocket_relief_selected_groups="
-				.. tostring(report.rocket_relief_selected_groups)
-			.. " rocket_relief_eager_equivalent_reads="
-				.. tostring(report.rocket_relief_eager_equivalent_reads)
-			.. " rocket_relief_deferred_reads="
-				.. tostring(report.rocket_relief_deferred_reads)
-			.. " rocket_relief_saved_reads=" .. tostring(report.rocket_relief_saved_reads)
-			.. " rocket_relief_center_mismatches="
-				.. tostring(report.rocket_relief_center_mismatches)
-			.. " resource_clearance_cells=" .. tostring(report.resource_clearance_mask_cells)
-			.. " resource_clearance_rejections=" .. tostring(report.resource_clearance_rejections)
-			.. " rocket_clearance_cells=" .. tostring(report.rocket_clearance_mask_cells)
-			.. " rocket_clearance_rejections=" .. tostring(report.rocket_clearance_rejections)
-			.. " native_inner_patch_restore=" .. tostring(report.native_inner_restored_patch_cells)
-			.. " native_precondition_sites=" .. tostring(report.native_precondition_sites)
-			.. " native_precondition_patches=" .. tostring(report.native_precondition_patches)
-			.. " native_precondition_cells=" .. tostring(report.native_precondition_cells)
-			.. " native_error=" .. tostring(report.native_raster_error)
-			.. " error=" .. tostring(report.error)))
+			.. " error=" .. tostring(report.error))
 	end
 	return set_ok and modified_cells > 0, report
 end
 
-local function PrepareOuterPassageTerrain(map)
-	if not cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false)
-		or not cfg_bool("LAZY_UNDERGROUND_OUTER_PASSAGE_PADS", true) then
-		return false, { reason = "disabled", passage_pads = 0, passage_only = true }
+-- Rebuild only the passability regions whose height cells were actually written by
+-- PrepareOuterResourceTerrain. The certificate uses half-open height-grid boxes from the
+-- production raster and terminal-strip writers; every box is expanded by the stock two-pass-tile
+-- dependency before it reaches the engine. Buildability remains a single full-map rebuild because
+-- the public API exposes no region form. There is deliberately no whole-map passability fallback.
+local function RebuildOuterResourceTerrainRegions(map, preparation, stage)
+	local unit = "outer resource terrain dirty-region rebuild"
+	local function fail(reason)
+		OptimizationFailure(unit, reason, map)
+		error(unit .. ": " .. tostring(reason), 0)
 	end
-	return PrepareOuterResourceTerrain(map, { passage_only = true })
+	if not map or type(preparation) ~= "table" then
+		return fail("dirty-region certificate is missing")
+	end
+	if preparation.dirty_region_certificate_version ~= 1
+		or type(preparation.dirty_height_regions) ~= "table" then
+		return fail("dirty-region certificate version or region list is invalid")
+	end
+	local regions = preparation.dirty_height_regions
+	if #regions < 1 or tonumber(preparation.dirty_region_count) ~= #regions then
+		return fail("dirty-region certificate count is invalid")
+	end
+	local grid_w, grid_h = tonumber(preparation.height_grid_width),
+		tonumber(preparation.height_grid_height)
+	local height_tile = tonumber(preparation.height_tile_size)
+	local map_w, map_h = TerrainSize(map)
+	if grid_w ~= math.floor(grid_w or -1) or grid_h ~= math.floor(grid_h or -1)
+		or grid_w < 1 or grid_h < 1 or type(height_tile) ~= "number" or height_tile <= 0
+		or map_w <= 0 or map_h <= 0
+		or tonumber(preparation.map_width) ~= map_w
+		or tonumber(preparation.map_height) ~= map_h then
+		return fail("dirty-region certificate geometry is invalid")
+	end
+	local terrain_api = Global("terrain")
+	local rebuild_buildable = Global("RebuildBuildableGrid")
+	local box_fn = Global("box")
+	local const_tbl = Global("const")
+	local pass_tile = type(const_tbl) == "table" and tonumber(const_tbl.PassTileSize) or nil
+	if not (type(terrain_api) == "table"
+		and type(terrain_api.InvalidateHeight) == "function"
+		and type(terrain_api.InvalidateType) == "function"
+		and type(terrain_api.RebuildPassability) == "function"
+		and type(rebuild_buildable) == "function" and type(box_fn) == "function"
+		and type(pass_tile) == "number" and pass_tile > 0) then
+		return fail("dirty-region rebuild APIs are unavailable")
+	end
+	local dependency_margin = math.floor(pass_tile * 2)
+	local pass_regions = {}
+	for index, region in ipairs(regions) do
+		local x0, y0, x1, y1 = tonumber(region.x0), tonumber(region.y0),
+			tonumber(region.x1), tonumber(region.y1)
+		if x0 ~= math.floor(x0 or -1) or y0 ~= math.floor(y0 or -1)
+			or x1 ~= math.floor(x1 or -1) or y1 ~= math.floor(y1 or -1)
+			or x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0
+			or x1 > grid_w or y1 > grid_h
+			or (region.source ~= "patch" and region.source ~= "terminal") then
+			return fail("dirty-region certificate box " .. tostring(index) .. " is invalid")
+		end
+		local world_x0 = math.max(0, math.floor(x0 * height_tile) - dependency_margin)
+		local world_y0 = math.max(0, math.floor(y0 * height_tile) - dependency_margin)
+		local world_x1 = math.min(map_w, math.ceil(x1 * height_tile) + dependency_margin)
+		local world_y1 = math.min(map_h, math.ceil(y1 * height_tile) + dependency_margin)
+		if world_x1 <= world_x0 or world_y1 <= world_y0 then
+			return fail("dirty-region certificate box " .. tostring(index) .. " clamps empty")
+		end
+		pass_regions[index] = { x0=world_x0, y0=world_y0, x1=world_x1, y1=world_y1 }
+	end
+	-- The complete terrain transaction has already finished. Overlapping
+	-- resource/pad certificates often rebuild the same cells several times.
+	-- Coalesce only when the bounding box is the EXACT union. Overscanning the
+	-- corners of a non-rectangular union can change native passability cells,
+	-- even when the total scanned area decreases. Keep those calls separate.
+	local source_regions = #pass_regions
+	local merged = true
+	while merged do
+		merged = false
+		for i=1,#pass_regions do
+			local a=pass_regions[i]
+			for j=i+1,#pass_regions do
+				local b=pass_regions[j]
+				if a.x0<=b.x1 and b.x0<=a.x1 and a.y0<=b.y1 and b.y0<=a.y1 then
+					local x0,y0=math.min(a.x0,b.x0),math.min(a.y0,b.y0)
+					local x1,y1=math.max(a.x1,b.x1),math.max(a.y1,b.y1)
+					local separate=(a.x1-a.x0)*(a.y1-a.y0)+(b.x1-b.x0)*(b.y1-b.y0)
+					local overlap=math.max(0,math.min(a.x1,b.x1)-math.max(a.x0,b.x0))
+						*math.max(0,math.min(a.y1,b.y1)-math.max(a.y0,b.y0))
+					if (x1-x0)*(y1-y0)==separate-overlap then
+						pass_regions[i]={x0=x0,y0=y0,x1=x1,y1=y1}
+						table.remove(pass_regions,j);merged=true;break
+					end
+				end
+			end
+			if merged then break end
+		end
+	end
+	for i,region in ipairs(pass_regions) do
+		pass_regions[i]=box_fn(region.x0,region.y0,region.x1,region.y1)
+	end
+
+	stage = tostring(stage or "outer resource terrain")
+	local report = {
+		stage = stage, regions = #pass_regions, source_regions = source_regions,
+		dependency_margin = dependency_margin,
+		passability_ms = 0, buildable_ms = 0, total_ms = 0, error = "",
+	}
+	local total_started = GetPreciseTicks()
+	local pass_started = GetPreciseTicks()
+	local pass_token = LoadingBegin(
+		"surface outer resource dirty-region RebuildPassability (" .. stage .. ")", map,
+		{ regions = #pass_regions, dependency_margin = dependency_margin })
+	local pass_ok, pass_error = pcall(function()
+		for _, region in ipairs(pass_regions) do
+			terrain_api.InvalidateHeight(map, region)
+			terrain_api.InvalidateType(map, region)
+			terrain_api.RebuildPassability(map, region)
+		end
+	end)
+	report.passability_ms = GetPreciseTicks() - pass_started
+	LoadingEnd(pass_token, { error = pass_ok and "" or tostring(pass_error),
+		regions = #pass_regions }, pass_ok)
+	if not pass_ok then
+		report.error = "dirty-region passability rebuild failed: " .. tostring(pass_error)
+		map.SuperBigMapOuterResourceDirtyRebuildReport = report
+		return fail(report.error)
+	end
+	local buildable_started = GetPreciseTicks()
+	local buildable_token = LoadingBegin(
+		"surface outer resource RebuildBuildableGrid (" .. stage .. ")", map)
+	local buildable_ok, buildable_error = pcall(rebuild_buildable, map)
+	report.buildable_ms = GetPreciseTicks() - buildable_started
+	report.total_ms = GetPreciseTicks() - total_started
+	LoadingEnd(buildable_token, { error = buildable_ok and "" or tostring(buildable_error) },
+		buildable_ok)
+	if not buildable_ok then
+		report.error = "outer resource buildable-grid rebuild failed: "
+			.. tostring(buildable_error)
+		map.SuperBigMapOuterResourceDirtyRebuildReport = report
+		return fail(report.error)
+	end
+	map.SuperBigMapOuterResourceDirtyRebuildReport = report
+	map.SuperBigMapRevalidationRebuiltGrids = true
+	return true, report
 end
 
 -- Run only after the engine has rebuilt passability and the buildable grid from the edited height
@@ -5616,7 +5341,6 @@ local function AuditOuterResourceTerrain(map)
 	rocket_sites = type(rocket_sites) == "table" and rocket_sites or {}
 	local terrain_api = Global("terrain")
 	local point_fn = Global("point")
-	local box_fn = Global("box")
 	local hex_to_world = Global("HexToWorld")
 	local buildable = map and map.buildable
 	local get_z = buildable and buildable.GetZ
@@ -5664,40 +5388,12 @@ local function AuditOuterResourceTerrain(map)
 		return offsets
 	end
 	local const_tbl = Global("const")
-	local hex_size = type(const_tbl) == "table" and tonumber(const_tbl.HexSize) or 1000
-	hex_size = type(hex_size) == "number" and hex_size > 0 and hex_size or 1000
-	local passability_clear_half = math.max(1, math.floor(hex_size * 1.05))
+	-- This audit is read-only. It once tried to "repair" a failed footprint with
+	-- terrain.SetPassability(map, box, value), a signature the engine rejects ("Grid expected"):
+	-- it never cleared anything and only logged a mod error, which surfaced as the game's "mod
+	-- problem detected" popup when a player's building blocked a footprint and the surface map
+	-- was re-entered (owner report 2026-09-26). A failed footprint is reported as a failure.
 	local passability_clears = 0
-	local function set_exact_offsets_passable(q, r, offsets)
-		if type(terrain_api.SetPassability) ~= "function"
-			or type(box_fn) ~= "function" then return false end
-		local areas = {}
-		local passable_values = { true, 1, false, 0 }
-		for _, offset in ipairs(offsets) do
-			local ok_xy, x, y = pcall(hex_to_world, q + offset[1], r + offset[2])
-			if ok_xy and type(x) == "number" and type(y) == "number" then
-				local ok_box, area = pcall(box_fn,
-					point_fn(x - passability_clear_half, y - passability_clear_half),
-					point_fn(x + passability_clear_half, y + passability_clear_half))
-				if ok_box and area then areas[#areas + 1] = area end
-			end
-		end
-		if #areas ~= #offsets then return false end
-		-- Set every overlapping footprint box with one consistent API value before observing the
-		-- result.  Selecting a value independently per hex allowed a later overlapping box to undo
-		-- an earlier one on some edge-facing extractor shapes.
-		for _, value in ipairs(passable_values) do
-			for _, area in ipairs(areas) do
-				pcall(terrain_api.SetPassability, map, area, value)
-			end
-			local ready = ready_offsets(q, r, offsets, false)
-			if ready then
-				passability_clears = passability_clears + #areas
-				return true
-			end
-		end
-		return false
-	end
 	local surface_offsets = { { 0, 0 } }
 	local extractor_radius = math.max(2,
 		math.floor(cfg_number("OUTER_RESOURCE_EXTRACTOR_CORE_RADIUS_HEXES", 3) + 0.5))
@@ -5732,14 +5428,6 @@ local function AuditOuterResourceTerrain(map)
 				and site.extractor_offsets or extractor_offsets) or surface_offsets
 		local ready, failure_reason = ready_offsets(
 			site.q, site.r, offsets, site.kind == "extractor")
-		-- Expanded maps intentionally have no artificial out-of-bounds passability border. If a
-		-- height-prepared resource footprint is buildable but retained a stale border bit, clear only
-		-- its exact live hexes and immediately rerun the full passability/buildability contract.
-		if not ready and failure_reason == "passability"
-			and set_exact_offsets_passable(site.q, site.r, offsets) then
-			ready, failure_reason = ready_offsets(
-				site.q, site.r, offsets, site.kind == "extractor")
-		end
 		site.verified = ready
 		site.failure_reason = ready and nil or failure_reason
 		if ready then
@@ -5758,16 +5446,7 @@ local function AuditOuterResourceTerrain(map)
 				.. ":" .. tostring(failure_reason)
 				.. ":ready_before=" .. tostring(site.ready_before == true)
 				.. ":modified=" .. tostring(site.modified == true)
-				.. ":core=" .. tostring(site.required_core_radius or site.core_radius or "?")
-				.. ":level_core=" .. tostring(site.level_core_radius or "?")
-				.. ":patch_delta=" .. tostring(site.patch_maximum_core_delta or "?")
-				.. ":patch_core_cells=" .. tostring(site.patch_core_cells or "?")
-				.. ":patch_transition_cells=" .. tostring(site.patch_transition_cells or "?")
-				.. ":patch_base_transition_cells=" .. tostring(
-					site.patch_base_transition_cells or "?")
-				.. ":patch_component=" .. tostring(site.patch_component or "?")
-				.. ":patch_target=" .. tostring(site.patch_target or "?")
-				.. ":patch_precondition_passes=" .. tostring(site.patch_precondition_passes or 0))
+				.. ":core=" .. tostring(site.required_core_radius or site.core_radius or "?"))
 		end
 		-- Height edits do not change XY.  Re-snap both the marker and any revealed deposit so their
 		-- visuals and interaction point agree with the rebuilt terrain.
@@ -5790,16 +5469,7 @@ local function AuditOuterResourceTerrain(map)
 			rocket_failure_breakdown[failure_reason] =
 				(rocket_failure_breakdown[failure_reason] or 0) + 1
 			first_rocket_failure = first_rocket_failure or (tostring(site.q) .. ":"
-				.. tostring(site.r) .. ":" .. tostring(failure_reason)
-				.. ":patch_delta=" .. tostring(site.patch_maximum_core_delta or "?")
-				.. ":patch_core_cells=" .. tostring(site.patch_core_cells or "?")
-				.. ":patch_transition_cells=" .. tostring(site.patch_transition_cells or "?")
-				.. ":patch_base_transition_cells=" .. tostring(
-					site.patch_base_transition_cells or "?")
-				.. ":patch_component=" .. tostring(site.patch_component or "?")
-				.. ":inner_clearance=" .. tostring(site.inner_clearance or "?")
-				.. ":patch_target=" .. tostring(site.patch_target or "?")
-				.. ":patch_precondition_passes=" .. tostring(site.patch_precondition_passes or 0))
+				.. tostring(site.r) .. ":" .. tostring(failure_reason))
 		elseif site.modified == true and site.mountain == true then
 			-- Publish the same pad object used by anomaly planning so the combined resource/anomaly/effect
 			-- member count remains one shared source of truth through all three placement passes.
@@ -5808,9 +5478,9 @@ local function AuditOuterResourceTerrain(map)
 	end
 	map.SuperBigMapVerifiedMountainRocketPads = verified_mountain_pads
 	local cluster_minimum = math.max(0,
-		math.floor(cfg_number("OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT", 6)))
+		math.floor(cfg_number("OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT", 8)))
 	local cluster_maximum = math.max(cluster_minimum,
-		math.floor(cfg_number("OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT", 10)))
+		math.floor(cfg_number("OUTER_RESOURCE_CLUSTER_MAXIMUM_COUNT", 12)))
 	local cluster_shortfall = math.max(0, cluster_minimum - #rocket_sites)
 	local cluster_excess = math.max(0, #rocket_sites - cluster_maximum)
 	local cluster_resource_minimum = math.max(1,
@@ -5828,6 +5498,8 @@ local function AuditOuterResourceTerrain(map)
 	local cluster_extractor_shortfall, cluster_extractor_excess = 0, 0
 	local cluster_weighted_composition_failures = 0
 	local cluster_anchor_failures, cluster_premium_excess = 0, 0
+	local cluster_settled = 0
+	local first_cluster_failure = nil
 	for _, site in ipairs(rocket_sites) do
 		local resources = math.max(0, math.floor(tonumber(site.members) or 0))
 		minimum_cluster_resources = minimum_cluster_resources == nil
@@ -5845,15 +5517,32 @@ local function AuditOuterResourceTerrain(map)
 			+ math.max(0, cluster_extractor_minimum - count)
 		cluster_extractor_excess = cluster_extractor_excess
 			+ math.max(0, count - cluster_extractor_maximum)
+		-- Oasis clusters (owner ruling 2026-09-26): a surface badge that has run out is replaced by
+		-- a distinct extractor badge, so extractors may exceed their target up to the cap above.
 		if resources ~= math.max(0, math.floor(tonumber(site.resource_target) or -1))
-			or count ~= math.max(0, math.floor(tonumber(site.extractor_target) or -1)) then
+			or count < math.max(0, math.floor(tonumber(site.extractor_target) or -1)) then
 			cluster_weighted_composition_failures = cluster_weighted_composition_failures + 1
 		end
 		if math.max(0, math.floor(tonumber(site.anchor_members) or 0)) ~= 1 then
 			cluster_anchor_failures = cluster_anchor_failures + 1
 		end
+		local premium_limit = math.max(1, math.floor(tonumber(site.premium_limit) or 1))
 		cluster_premium_excess = cluster_premium_excess
-			+ math.max(0, math.floor(tonumber(site.premium_members) or 0) - 1)
+			+ math.max(0, math.floor(tonumber(site.premium_members) or 0) - premium_limit)
+		if site.settled == true then cluster_settled = cluster_settled + 1 end
+		if not first_cluster_failure and (resources < cluster_resource_minimum
+			or resources > cluster_resource_maximum
+			or count < cluster_extractor_minimum or count > cluster_extractor_maximum
+			or resources ~= math.max(0, math.floor(tonumber(site.resource_target) or -1))
+			or count < math.max(0, math.floor(tonumber(site.extractor_target) or -1))
+			or math.max(0, math.floor(tonumber(site.anchor_members) or 0)) ~= 1
+			or math.max(0, math.floor(tonumber(site.premium_members) or 0)) > premium_limit) then
+			first_cluster_failure = string.format(
+				"plan=%s members=%s target=%s extractors=%s target=%s anchors=%s premiums=%s",
+				tostring(site.cluster_plan), tostring(resources), tostring(site.resource_target),
+				tostring(count), tostring(site.extractor_target),
+				tostring(site.anchor_members), tostring(site.premium_members))
+		end
 	end
 	local report = {
 		resources = #resource_sites, surface_passable = surface_passable,
@@ -5883,6 +5572,8 @@ local function AuditOuterResourceTerrain(map)
 		cluster_weighted_composition_failures = cluster_weighted_composition_failures,
 		cluster_anchor_failures = cluster_anchor_failures,
 		cluster_premium_excess = cluster_premium_excess,
+		cluster_settled = cluster_settled,
+		first_cluster_failure = first_cluster_failure or "",
 		reason = resource_failures == 0 and rocket_failures == 0
 			and cluster_shortfall == 0 and cluster_excess == 0
 			and cluster_resource_shortfall == 0 and cluster_resource_excess == 0
@@ -5893,7 +5584,8 @@ local function AuditOuterResourceTerrain(map)
 	}
 	map.SuperBigMapOuterResourceTerrainAudit = report
 	LoadingStep("outer resource terrain final audit", report, map)
-	local print_fn = Global("print")
+	local print_fn = cfg_bool("DEBUG_LOGGING_ENABLED", false)
+		and cfg_bool("DEBUG_LOADING_TIMINGS", false) and Global("print") or nil
 	if type(print_fn) == "function" then
 		print_fn("[Super Big Map][OuterResourceTerrainAudit] resources=" .. tostring(report.resources)
 			.. " surface_passable=" .. tostring(report.surface_passable)
@@ -5915,6 +5607,7 @@ local function AuditOuterResourceTerrain(map)
 			.. " weighted_failures=" .. tostring(report.cluster_weighted_composition_failures)
 			.. " anchor_failures=" .. tostring(report.cluster_anchor_failures)
 			.. " premium_excess=" .. tostring(report.cluster_premium_excess)
+			.. " settled_clusters=" .. tostring(report.cluster_settled)
 			.. " first_resource_failure=" .. tostring(report.first_resource_failure)
 			.. " first_rocket_failure=" .. tostring(report.first_rocket_failure)
 			.. " verified_mountain_effect_candidates="
@@ -5928,13 +5621,19 @@ local function AuditOuterResourceTerrain(map)
 		and cluster_anchor_failures == 0 and cluster_premium_excess == 0, report
 end
 
+-- TEST-ONLY SEAM (config StretchHeightGridDumpPath, empty = off). Writes a destination height
+-- grid to "<prefix>-<environment>-<stage>.raw" so the offline gate can score the PURE transform
+-- between its own input ("pre", straight out of GridResample) and its output ("post", right after
+-- the Z transform) -- the engine's resample arithmetic is not reproducible offline, and by the end
+-- of generation later terrain edits (flatten pads, the landing pit) have overwritten transformed
+-- ground. Diagnostic only: a failure is logged and generation continues unaffected.
 local function ZDumpHeightGrid(map, stage, grid)
 	local prefix = cfg_str("STRETCH_HEIGHT_GRID_DUMP_PATH", nil)
 	if not prefix or not grid then return end
 	local save = Global("GridSaveRaw")
 	if type(save) ~= "function" then return end
 	local environment = (type(map.mapdata) == "table"
-		and map.mapdata.Environment == "Underground") and "underground" or "surface"
+		and Engine.MapDataEnvironment(map.mapdata) == "Underground") and "underground" or "surface"
 	local path = prefix .. "-" .. environment .. "-" .. stage .. ".raw"
 	local ok, err = pcall(save, path, grid)
 	LoadingStep("terrain height grid test dump", {
@@ -5951,7 +5650,6 @@ end
 -- owns MapGrid resampling and the authoritative gameplay-grid invalidation.
 local function StretchSourceToFull(map, source_map, terrain_only)
 	if not map then return false, 0 end
-	TraceBefore("StretchSourceToFull complete grid suite", map)
 	local terrain_api = Global("terrain")
 	local GridToCompute = Global("GridToCompute")
 	local GridResample = Global("GridResample")
@@ -5962,8 +5660,6 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 	if type(terrain_api) ~= "table" or type(GridToCompute) ~= "function" or type(GridResample) ~= "function"
 		or type(IsComputeGrid) ~= "function" or type(NewComputeGrid) ~= "function"
 		or type(box_fn) ~= "function" or type(point_fn) ~= "function" then
-		TraceError("StretchSourceToFull complete grid suite", map,
-			"required terrain/grid APIs unavailable")
 		return false, 0
 	end
 	local sw_tiles = map.SuperBigMapSourceWidthTiles or map.SuperBigMapGeneratorWidthTiles
@@ -5977,13 +5673,9 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 	end
 	if type(sw_tiles) ~= "number" or type(sh_tiles) ~= "number" or sw_tiles <= 0 or sh_tiles <= 0
 		or type(full_tw) ~= "number" or type(full_th) ~= "number" or full_tw <= 0 or full_th <= 0 then
-		TraceError("StretchSourceToFull complete grid suite", map,
-			"source/destination geometry unavailable")
 		return false, 0
 	end
 	if full_tw <= sw_tiles and full_th <= sh_tiles then
-		TraceError("StretchSourceToFull complete grid suite", map,
-			"destination is not larger than source")
 		return false, 0
 	end
 	-- Force FLOAT division: this engine's Lua does INTEGER division on int/int (6144/8192 -> 0),
@@ -6091,7 +5783,6 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 		local native_sub, source_compute, full_compute, stretched
 		local extraction_path = source_is_captured and "captured_generator_grid"
 			or direct_source and "direct_source_ref" or "unknown"
-		TraceBefore("terrain clutter extraction and compute copy", map)
 		local ok_all, result = pcall(function()
 			if direct_source or source_is_captured then
 				source_compute = GridToCompute(source_ref)
@@ -6127,22 +5818,16 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 				extraction_path = "full_compute_then_corner"
 			end
 
-			TraceAfter("terrain clutter extraction and compute copy", map)
-			TraceBefore("terrain clutter resample", map)
 			stretched = GridResample(source_compute, destination_w, destination_h, true)
 			if not stretched then error("clutter resample failed") end
-			TraceAfter("terrain clutter resample", map)
-			TraceBefore("terrain clutter destination write", map)
 			local set_ok, set_result = pcall(terrain_api.SetClutterGrid, map, stretched)
 			if not set_ok or set_result ~= true then
 				error("terrain.SetClutterGrid failed: " .. tostring(set_result))
 			end
-			TraceAfter("terrain clutter destination write", map)
 			local msg = Global("Msg")
 			if type(msg) == "function" then pcall(msg, "OnMapGridChanged", map, "clutter", false) end
 			return true
 		end)
-		TraceBefore("terrain clutter temporary free", map)
 		if native_sub then free_grid(native_sub) end
 		if stretched and stretched ~= source_compute then free_grid(stretched) end
 		if source_compute and source_compute ~= source_ref and source_compute ~= full_compute
@@ -6156,7 +5841,6 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			end
 			free_grid(captured_grid)
 		end
-		TraceAfter("terrain clutter temporary free", map)
 		local success = ok_all and result == true
 		if success then map.SuperBigMapClutterGridStretched = true end
 		LoadingEnd(token, {
@@ -6178,14 +5862,7 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			LoadingEnd(grid_token, { error = "terrain getter/setter unavailable" }, false)
 			return false
 		end
-		TraceBefore("terrain " .. tostring(label) .. " grid source read", map)
 		local ok_g, raw = pcall(get_fn, terrain_source)
-		if ok_g and raw then
-			TraceAfter("terrain " .. tostring(label) .. " grid source read", map)
-		else
-			TraceError("terrain " .. tostring(label) .. " grid source read", map,
-				"terrain getter failed")
-		end
 		if not ok_g or not raw then
 			LoadingEnd(grid_token, { error = "terrain getter failed" }, false)
 			return false
@@ -6193,12 +5870,6 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 		local measured_fw, measured_fh
 		local extraction_path = "unknown"
 		local internal_step_repair
-		local precise_ticks = Global("GetPreciseTicks")
-		local function now_ms()
-			if type(precise_ticks) ~= "function" then return 0 end
-			local ok, value = pcall(precise_ticks)
-			return ok and type(value) == "number" and value or 0
-		end
 		local function merge_step_report(report)
 			if not report then return end
 			if internal_step_repair then
@@ -6206,145 +5877,12 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 					reason = tostring(internal_step_repair.reason) .. "; " .. tostring(report.reason),
 					rows = (internal_step_repair.rows or 0) + (report.rows or 0),
 					modified = (internal_step_repair.modified or 0) + (report.modified or 0),
-					rolling_refine = internal_step_repair.rolling_refine ~= false
-						and report.rolling_refine ~= false,
-					refine_calls = (internal_step_repair.refine_calls or 0)
-						+ (report.refine_calls or 0),
-					refine_grid_reads = (internal_step_repair.refine_grid_reads or 0)
-						+ (report.refine_grid_reads or 0),
-					legacy_refine_grid_reads =
-						(internal_step_repair.legacy_refine_grid_reads or 0)
-						+ (report.legacy_refine_grid_reads or 0),
-					native_discovery_index_requested =
-						report.native_discovery_index_requested,
-					native_discovery_index_used = report.native_discovery_index_used,
-					native_discovery_index_fallback = report.native_discovery_index_fallback,
-					native_discovery_index_error = report.native_discovery_index_error,
-					native_discovery_index_bands = report.native_discovery_index_bands,
-					native_discovery_index_cells = report.native_discovery_index_cells,
-					native_discovery_index_enumerated = report.native_discovery_index_enumerated,
-					native_discovery_index_survivors = report.native_discovery_index_survivors,
-					native_discovery_index_exact_positions =
-						report.native_discovery_index_exact_positions,
-					native_discovery_index_sampled_rows =
-						report.native_discovery_index_sampled_rows,
-					native_discovery_index_compaction_copies =
-						report.native_discovery_index_compaction_copies,
-					native_discovery_index_mode = report.native_discovery_index_mode,
-					native_discovery_index_ms = report.native_discovery_index_ms,
-					source_native_discovery_index_requested =
-						internal_step_repair.source_native_discovery_index_requested,
-					source_native_discovery_index_used =
-						internal_step_repair.source_native_discovery_index_used,
-					source_native_discovery_index_fallback =
-						internal_step_repair.source_native_discovery_index_fallback,
-					source_native_discovery_index_error =
-						internal_step_repair.source_native_discovery_index_error,
-					source_native_discovery_index_bands =
-						internal_step_repair.source_native_discovery_index_bands,
-					source_native_discovery_index_cells =
-						internal_step_repair.source_native_discovery_index_cells,
-					source_native_discovery_index_enumerated =
-						internal_step_repair.source_native_discovery_index_enumerated,
-					source_native_discovery_index_survivors =
-						internal_step_repair.source_native_discovery_index_survivors,
-					source_native_discovery_index_exact_positions =
-						internal_step_repair.source_native_discovery_index_exact_positions,
-					source_native_discovery_index_sampled_rows =
-						internal_step_repair.source_native_discovery_index_sampled_rows,
-					source_native_discovery_index_compaction_copies =
-						internal_step_repair.source_native_discovery_index_compaction_copies,
-					source_native_discovery_index_ms =
-						internal_step_repair.source_native_discovery_index_ms,
-					source_height_step_total_ms = internal_step_repair.source_height_step_total_ms,
-					source_height_step_collect_ms =
-						internal_step_repair.source_height_step_collect_ms,
-					source_height_step_qualify_ms =
-						internal_step_repair.source_height_step_qualify_ms,
-					source_height_step_point_expand_ms =
-						internal_step_repair.source_height_step_point_expand_ms,
-					source_height_step_apply_ms =
-						internal_step_repair.source_height_step_apply_ms,
-					source_scan_ms = internal_step_repair.source_scan_ms
-						or report.source_scan_ms,
-					source_detected = internal_step_repair.source_detected
-						or report.source_detected,
-					source_repairs = internal_step_repair.source_repairs
-						or report.source_repairs,
-					source_detection_rows = internal_step_repair.source_detection_rows
-						or report.source_detection_rows,
-					source_scan_grid_reads = internal_step_repair.source_scan_grid_reads
-						or report.source_scan_grid_reads,
-					source_legacy_scan_grid_reads =
-						internal_step_repair.source_legacy_scan_grid_reads
-						or report.source_legacy_scan_grid_reads,
-					source_refine_calls = internal_step_repair.source_refine_calls
-						or report.source_refine_calls,
-					source_refine_grid_reads = internal_step_repair.source_refine_grid_reads
-						or report.source_refine_grid_reads,
-					source_legacy_refine_grid_reads =
-						internal_step_repair.source_legacy_refine_grid_reads
-						or report.source_legacy_refine_grid_reads,
-					destination_scan_ms = internal_step_repair.destination_scan_ms
-						or report.destination_scan_ms,
-					destination_detected = internal_step_repair.destination_detected
-						or report.destination_detected,
-					destination_repairs = internal_step_repair.destination_repairs
-						or report.destination_repairs,
-					destination_modified = internal_step_repair.destination_modified
-						or report.destination_modified,
-					destination_rows = internal_step_repair.destination_rows
-						or report.destination_rows,
-					destination_candidates = internal_step_repair.destination_candidates
-						or report.destination_candidates,
-					destination_scan_grid_reads = report.destination_scan_grid_reads,
-					destination_legacy_scan_grid_reads =
-						report.destination_legacy_scan_grid_reads,
-					destination_native_discovery_index_requested =
-						report.destination_native_discovery_index_requested,
-					destination_native_discovery_index_used =
-						report.destination_native_discovery_index_used,
-					destination_native_discovery_index_fallback =
-						report.destination_native_discovery_index_fallback,
-					destination_native_discovery_index_error =
-						report.destination_native_discovery_index_error,
-					destination_native_discovery_index_bands =
-						report.destination_native_discovery_index_bands,
-					destination_native_discovery_index_cells =
-						report.destination_native_discovery_index_cells,
-					destination_native_discovery_index_enumerated =
-						report.destination_native_discovery_index_enumerated,
-					destination_native_discovery_index_survivors =
-						report.destination_native_discovery_index_survivors,
-					destination_native_discovery_index_exact_positions =
-						report.destination_native_discovery_index_exact_positions,
-					destination_native_discovery_index_ms =
-						report.destination_native_discovery_index_ms,
-					destination_height_step_total_ms = report.destination_height_step_total_ms,
-					destination_height_step_collect_ms = report.destination_height_step_collect_ms,
-					destination_height_step_qualify_ms = report.destination_height_step_qualify_ms,
-					destination_height_step_point_expand_ms =
-						report.destination_height_step_point_expand_ms,
-					destination_height_step_apply_ms = report.destination_height_step_apply_ms,
-					destination_min_offset = internal_step_repair.destination_min_offset
-						or report.destination_min_offset,
-					destination_max_offset = internal_step_repair.destination_max_offset
-						or report.destination_max_offset,
-					destination_refine_calls = internal_step_repair.destination_refine_calls
-						or report.destination_refine_calls,
-					destination_refine_grid_reads =
-						internal_step_repair.destination_refine_grid_reads
-						or report.destination_refine_grid_reads,
-					destination_legacy_refine_grid_reads =
-						internal_step_repair.destination_legacy_refine_grid_reads
-						or report.destination_legacy_refine_grid_reads,
 				}
 			else
 				internal_step_repair = report
 			end
 		end
 		local ok_all, res = pcall(function()
-			TraceBefore("terrain " .. tostring(label) .. " grid source extraction", map)
 			local full_c
 			local ok_size, fw, fh = pcall(function() return raw:size() end)
 			if not ok_size or type(fw) ~= "number" or type(fh) ~= "number" then
@@ -6406,8 +5944,40 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 				free_grid(native_sub)
 				native_sub = nil
 			end
-			TraceAfter("terrain " .. tostring(label) .. " grid source extraction", map)
-			local environment = type(map.mapdata) == "table" and map.mapdata.Environment or nil
+			local environment = type(map.mapdata) == "table" and Engine.MapDataEnvironment(map.mapdata) or nil
+			-- Owner ruling 2026-09-25: vanilla's own rock compositions stay as vanilla authored them.
+			-- Keep the untouched native heights (before any repair) so surface seating can compare
+			-- each rock with its recorded vanilla pose; seating releases it. A missing or mismatched
+			-- reference fails the stretch rather than silently seating against the wrong ground.
+			if scale_values and environment ~= "Underground" then
+				-- The fourth argument forces a new grid: without it GridRepack returns src_sub itself
+				-- when it is already U16, and the stretch frees src_sub below.
+				local repack = Global("GridRepack")
+				local reference = type(repack) == "function" and repack(src_sub, "U", 16, true) or nil
+				if not reference then error("native height reference unavailable") end
+				if rawequal(reference, src_sub) then error("native height reference is not a copy") end
+				local const_tbl = Global("const")
+				local tile = const_tbl.HeightTileSize
+				local height_scale = const_tbl.TerrainHeightScale or 1
+				local samples = {}
+				for _, cell in ipairs({ { 0, 0 }, { scw // 2, sch // 2 }, { scw - 1, sch - 1 }, { scw // 3, (2 * sch) // 3 } }) do
+					local expected = terrain_api.GetHeight(terrain_source, point_fn(cell[1] * tile, cell[2] * tile))
+					local value = reference:get(cell[1], cell[2])
+					if math.abs(value * height_scale - expected) > 1 then
+						free_grid(reference)
+						error("native height reference does not match the source terrain")
+					end
+					samples[#samples + 1] = { cell[1], cell[2], value }
+				end
+				local references = SuperBigMap.NativeHeightReferences
+				if not references then
+					references = setmetatable({}, { __mode = "k" })
+					SuperBigMap.NativeHeightReferences = references
+				end
+				if references[map] then free_grid(references[map].grid) end
+				references[map] = { grid = reference, w = scw, h = sch, tile = tile, height_scale = height_scale,
+					samples = samples }
+			end
 			-- Detect and repair coherent perimeter defects while the grid is still at vanilla
 			-- resolution.  The engine's interpolation then carries the C2 surface into the expanded
 			-- destination without fitting the already-repaired track a second time.
@@ -6415,23 +5985,15 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			if scale_values then ZDumpHeightGrid(map, "source-pre", src_sub) end
 			if scale_values and environment ~= "Underground"
 				and cfg_bool("STRETCH_REPAIR_INTERNAL_HEIGHT_STEP", true) then
-				TraceBefore("terrain height source crease detection and repair", map)
-				local source_started_ms = now_ms()
-				local detected, report, tracks = RepairInternalHeightStep(src_sub, true)
-				report.source_scan_ms = math.max(0, now_ms() - source_started_ms)
-				report.source_detected = report.detected
-				report.source_repairs = report.repairs
-				report.source_detection_rows = report.rows
-				report.source_scan_grid_reads = report.scan_grid_reads
-				report.source_legacy_scan_grid_reads = report.legacy_scan_grid_reads
-				report.source_refine_calls = report.refine_calls
-				report.source_refine_grid_reads = report.refine_grid_reads
-				report.source_legacy_refine_grid_reads = report.legacy_refine_grid_reads
-				report.source_height_step_total_ms = report.height_step_total_ms
-				report.source_height_step_collect_ms = report.height_step_collect_ms
-				report.source_height_step_qualify_ms = report.height_step_qualify_ms
-				report.source_height_step_point_expand_ms = report.height_step_point_expand_ms
-				report.source_height_step_apply_ms = report.height_step_apply_ms
+				local repair_token = LoadingBegin("height source crease discovery and repair", map)
+				local detected, report, tracks, stats = RepairInternalHeightStep(src_sub, true)
+				map.SuperBigMapCreaseSamplingStats = { source = stats }
+				if report and report.error then
+					OptimizationFailure("native crease discovery", report.error, map)
+					free_grid(src_sub)
+					if full_c ~= raw and full_c ~= src_sub then free_grid(full_c) end
+					return false
+				end
 				internal_step_repair = report
 				TerrainCreaseAudit(detected and "SOURCE_DETECTED" or "SOURCE_SKIPPED", report, map)
 				if detected and tracks then
@@ -6440,14 +6002,40 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 						or "SOURCE_REPAIR_SKIPPED", source_report, map)
 					merge_step_report(source_report)
 				end
-				TraceAfter("terrain height source crease detection and repair", map,
-					internal_step_repair)
+				if cfg_bool("STRETCH_REPAIR_NEAR_EDGE_SEAMS", true) then
+					local seam_api = {}
+					for _, key in ipairs({ "IsComputeGrid", "GridRepack", "GridMulDivAdd", "GridAdd",
+						"GridAbs", "GridMask", "GridCount", "GridForeach", "NewComputeGrid", "box",
+						"point", "GridMinMax" }) do
+						seam_api[key] = Global(key)
+					end
+					local ticks = Global("GetPreciseTicks") or function() return 0 end
+					local seam_started = ticks()
+					local bent, seam_report = RepairNearEdgeSourceSeams(seam_api, src_sub)
+					map.SuperBigMapCreaseSamplingStats.near_edge = {
+						candidates = seam_report.candidates, pieces = seam_report.pieces,
+						qualified = seam_report.qualified, rows = seam_report.rows,
+						modified = seam_report.modified, lines = seam_report.lines,
+						ends = seam_report.ends, end_lines = seam_report.end_lines,
+						ms = ticks() - seam_started,
+					}
+					if seam_report.error then
+						OptimizationFailure("near-edge seam discovery", seam_report.error, map)
+						free_grid(src_sub)
+						if full_c ~= raw and full_c ~= src_sub then free_grid(full_c) end
+						return false
+					end
+					TerrainCreaseAudit(bent and "NEAR_EDGE_REPAIRED" or "NEAR_EDGE_SKIPPED",
+						seam_report, map)
+					if bent then merge_step_report(seam_report) end
+				end
+				LoadingEnd(repair_token)
 			end
 			if scale_values then ZDumpHeightGrid(map, "source-post", src_sub) end
 			local fmt, bits = IsComputeGrid(src_sub)
-			TraceBefore("terrain " .. tostring(label) .. " grid resample", map)
+			local resample_token = LoadingBegin("terrain native resample: " .. tostring(label), map)
 			local stretched = GridResample(src_sub, fw, fh, interpolate == true)
-			TraceAfter("terrain " .. tostring(label) .. " grid resample", map)
+			LoadingEnd(resample_token)
 			NotifyDeterminismCaptureForTest("pre_z_transform", map, {
 				grid = stretched,
 				grid_kind = scale_values and "surface_height" or "surface_terrain",
@@ -6458,50 +6046,25 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			-- seamless exactly as before.  It runs only after the source repair has been resampled.
 			if scale_values and environment ~= "Underground"
 				and cfg_bool("STRETCH_REPAIR_INTERNAL_HEIGHT_STEP", true) then
-				TraceBefore("terrain height destination crease repair", map)
-				local destination_started_ms = now_ms()
-				local repaired, report = RepairInternalHeightStep(stretched, false)
-				report.destination_scan_ms = math.max(0, now_ms() - destination_started_ms)
-				report.destination_detected = report.detected
-				report.destination_repairs = report.repairs
-				report.destination_modified = report.modified
-				report.destination_rows = report.rows
-				report.destination_candidates = report.candidates
-				report.destination_scan_grid_reads = report.scan_grid_reads
-				report.destination_legacy_scan_grid_reads = report.legacy_scan_grid_reads
-				report.destination_native_discovery_index_requested =
-					report.native_discovery_index_requested
-				report.destination_native_discovery_index_used = report.native_discovery_index_used
-				report.destination_native_discovery_index_fallback =
-					report.native_discovery_index_fallback
-				report.destination_native_discovery_index_error =
-					report.native_discovery_index_error
-				report.destination_native_discovery_index_bands =
-					report.native_discovery_index_bands
-				report.destination_native_discovery_index_cells =
-					report.native_discovery_index_cells
-				report.destination_native_discovery_index_enumerated =
-					report.native_discovery_index_enumerated
-				report.destination_native_discovery_index_survivors =
-					report.native_discovery_index_survivors
-				report.destination_native_discovery_index_exact_positions =
-					report.native_discovery_index_exact_positions
-				report.destination_native_discovery_index_ms = report.native_discovery_index_ms
-				report.destination_height_step_total_ms = report.height_step_total_ms
-				report.destination_height_step_collect_ms = report.height_step_collect_ms
-				report.destination_height_step_qualify_ms = report.height_step_qualify_ms
-				report.destination_height_step_point_expand_ms = report.height_step_point_expand_ms
-				report.destination_height_step_apply_ms = report.height_step_apply_ms
-				report.destination_min_offset = report.min_offset
-				report.destination_max_offset = report.max_offset
-				report.destination_refine_calls = report.refine_calls
-				report.destination_refine_grid_reads = report.refine_grid_reads
-				report.destination_legacy_refine_grid_reads = report.legacy_refine_grid_reads
+				local repair_token = LoadingBegin("height destination crease discovery and repair", map)
+				local repaired, report, _, stats = RepairInternalHeightStep(stretched, false)
+				map.SuperBigMapCreaseSamplingStats = map.SuperBigMapCreaseSamplingStats or {}
+				map.SuperBigMapCreaseSamplingStats.destination = stats
+				if report and report.error then
+					if report.error_stage == "native crease translation" then
+						OptimizationFailure("native crease translation", report.error, map)
+					else
+						OptimizationFailure("native crease discovery", report.error, map)
+					end
+					free_grid(src_sub)
+					if stretched ~= src_sub then free_grid(stretched) end
+					if full_c ~= raw and full_c ~= src_sub then free_grid(full_c) end
+					return false
+				end
 				TerrainCreaseAudit(repaired and "DESTINATION_REPAIRED"
 					or "DESTINATION_SKIPPED", report, map)
 				merge_step_report(report)
-				map.SuperBigMapHeightStepRepairReport = internal_step_repair
-				TraceAfter("terrain height destination crease repair", map, report)
+				LoadingEnd(repair_token)
 			end
 			if scale_values then ZDumpHeightGrid(map, "finish-post", stretched) end
 			-- FULL 3D STRETCH (config STRETCH_SCALE_HEIGHTS): scale the HEIGHT VALUES by the same
@@ -6524,7 +6087,7 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			-- Underground terrain keeps the full similarity transform because buried wonders and
 			-- their sculpted openings require its Z ratio to remain identical to X/Y.
 			if scale_values and cfg_bool("STRETCH_SCALE_HEIGHTS", true) then
-				TraceBefore("terrain height similarity transform", map)
+				local height_transform_token=LoadingBegin("height value transform and bounds",map)
 				local grid_muldivadd = Global("GridMulDivAdd")
 				local grid_minmax = Global("GridMinMax")
 				if type(grid_muldivadd) == "function" then
@@ -6541,14 +6104,18 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 						cap = math.floor(const_tbl.MaxTerrainHeight / const_tbl.TerrainHeightScale)
 					end
 					local environment = type(map.mapdata) == "table"
-						and map.mapdata.Environment or nil
+						and Engine.MapDataEnvironment(map.mapdata) or nil
 					local uniform_underground = environment == "Underground"
 					local zmul, zdiv, zadd = full_tw, sw_tiles, 0
 					local normalized = false
 					local projected_max
 					if type(min0) == "number" and type(max0) == "number" and max0 > min0 and cap then
 						local shift = cfg_bool("STRETCH_SHIFT_HEIGHTS_DOWN", true)
-						local span_at_full_scale = (max0 - min0) * zmul / zdiv + Z_FLOOR_WU
+						-- Underground stretching is anchored to its original floor. The surface's
+						-- low-datum normalization buys headroom for tall mountains; applying it
+						-- underground needlessly lowered every cave and its decoration by 90 m.
+						local floor_z = uniform_underground and min0 or Z_FLOOR_WU
+						local span_at_full_scale = (max0 - min0) * zmul / zdiv + floor_z
 						projected_max = math.floor(span_at_full_scale)
 						if not uniform_underground and shift
 							and cfg_bool("STRETCH_ADAPTIVE_Z_SCALE", true)
@@ -6560,7 +6127,7 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 							error("uniform underground height stretch exceeds the terrain height budget")
 						end
 						if shift then
-							zadd = Z_FLOOR_WU - math.floor((min0 * zmul + 0.0) / zdiv)
+							zadd = floor_z - math.floor((min0 * zmul + 0.0) / zdiv)
 						end
 					end
 					pcall(grid_muldivadd, stretched, zmul, zdiv, zadd)
@@ -6601,7 +6168,7 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 						final_max = tostring(max1),
 					}, map)
 				end
-				TraceAfter("terrain height similarity transform", map)
+				LoadingEnd(height_transform_token)
 			end
 			NotifyDeterminismCaptureForTest("post_z_transform", map, {
 				grid = stretched,
@@ -6612,77 +6179,33 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			-- explicit, localized post-transform terrain operation and therefore run only after the
 			-- pure-transform capture/dump, but before this grid is committed and rebuilt for gameplay.
 			if scale_values and environment ~= "Underground" then
-				TraceBefore("terrain height apron native-raster shaping", map)
-				CreateNaturalMountainBaseBuildableAprons(map, stretched)
-				TraceAfter("terrain height apron native-raster shaping", map,
-					map.SuperBigMapNaturalMountainBaseApronReport)
+				local apron_token=LoadingBegin("height mountain apron generation",map)
+				local _, apron_report = CreateNaturalMountainBaseBuildableAprons(map, stretched)
+				LoadingEnd(apron_token)
+				if apron_report and apron_report.error and apron_report.error ~= "" then
+					-- The private result must never be published after a failed native operation.
+					free_grid(src_sub)
+					if stretched ~= src_sub then free_grid(stretched) end
+					if full_c ~= raw and full_c ~= src_sub then free_grid(full_c) end
+					return false
+				end
 			end
-			TraceBefore("terrain " .. tostring(label) .. " grid destination write", map)
+			local setter_token=LoadingBegin("terrain destination setter: "..tostring(label),map)
 			local ok_set = pcall(set_fn, map, stretched)
 			if type(invalidate_fn) == "function" then pcall(invalidate_fn, map) end
-			if ok_set then
-				TraceAfter("terrain " .. tostring(label) .. " grid destination write", map)
-			else
-				TraceError("terrain " .. tostring(label) .. " grid destination write", map,
-					"terrain setter failed")
-			end
-			TraceBefore("terrain " .. tostring(label) .. " grid temporary free", map)
+			LoadingEnd(setter_token)
 			free_grid(src_sub)
 			if stretched ~= src_sub then free_grid(stretched) end
 			if full_c ~= raw and full_c ~= src_sub then free_grid(full_c) end
-			TraceAfter("terrain " .. tostring(label) .. " grid temporary free", map)
 			return ok_set == true
 		end)
 		local success = ok_all and res == true
-		if not success then
-			TraceError("terrain " .. tostring(label) .. " grid stretch", map, res)
-		end
 		LoadingEnd(grid_token, {
 			full_cells = tostring(measured_fw) .. "x" .. tostring(measured_fh),
 			extraction_path = extraction_path,
 			internal_step_repair = internal_step_repair and internal_step_repair.reason or "not requested",
 			internal_step_rows = internal_step_repair and internal_step_repair.rows or 0,
 			internal_step_modified = internal_step_repair and internal_step_repair.modified or 0,
-			internal_step_refine_calls = internal_step_repair
-				and internal_step_repair.refine_calls or 0,
-			internal_step_refine_grid_reads = internal_step_repair
-				and internal_step_repair.refine_grid_reads or 0,
-			internal_step_legacy_refine_grid_reads = internal_step_repair
-				and internal_step_repair.legacy_refine_grid_reads or 0,
-			source_native_discovery_requested = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_requested or false,
-			source_native_discovery_used = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_used or false,
-			source_native_discovery_fallback = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_fallback or false,
-			source_native_discovery_error = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_error or "",
-			source_native_discovery_bands = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_bands or 0,
-			source_native_discovery_cells = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_cells or 0,
-			source_native_discovery_enumerated = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_enumerated or 0,
-			source_native_discovery_survivors = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_survivors or 0,
-			source_native_discovery_sampled_rows = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_sampled_rows or 0,
-			source_native_discovery_compaction_copies = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_compaction_copies or 0,
-			source_native_discovery_exact_positions = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_exact_positions or 0,
-			source_native_discovery_ms = internal_step_repair
-				and internal_step_repair.source_native_discovery_index_ms or 0,
-			source_height_step_total_ms = internal_step_repair
-				and internal_step_repair.source_height_step_total_ms or 0,
-			source_height_step_collect_ms = internal_step_repair
-				and internal_step_repair.source_height_step_collect_ms or 0,
-			source_height_step_qualify_ms = internal_step_repair
-				and internal_step_repair.source_height_step_qualify_ms or 0,
-			source_height_step_point_expand_ms = internal_step_repair
-				and internal_step_repair.source_height_step_point_expand_ms or 0,
-			source_height_step_apply_ms = internal_step_repair
-				and internal_step_repair.source_height_step_apply_ms or 0,
 			error = ok_all and "" or tostring(res),
 		}, success)
 		return success
@@ -6702,17 +6225,60 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 		-- Height VALUES just transformed (h*zmul/zdiv + zadd, stamped by stretch_one) -> the
 		-- declared buildable/playable height ranges must follow the SAME affine transform
 		-- before any buildable rebuild.
-		TraceBefore("terrain height-range scaling", map)
 		ScaleHeightRanges(map,
 			map.SuperBigMapZScaleMul or full_tw,
 			map.SuperBigMapZScaleDiv or sw_tiles,
 			map.SuperBigMapZScaleAdd or 0,
 			map.SuperBigMapZMeasuredMaxHeight)
-		TraceAfter("terrain height-range scaling", map)
 	end
 	if not terrain_already_stretched and stretch_one("type", terrain_api.GetTypeGrid,
 		terrain_api.SetTypeGrid, terrain_api.InvalidateType, false) then
 		done = done + 1
+	end
+	-- Optional colour/biome grids must never make a partial height/type stretch
+	-- look successful. Keep this gate before consuming a deferred forced mask.
+	if done ~= 2 then
+		error("terrain stretch did not complete both height and type grids")
+		return false, done
+	end
+	-- 1.1 introduced a separate forced-impassability raster. It is not rebuilt
+	-- from height/type and must follow the SAME XY transform as cave terrain and
+	-- entrances. Leaving the source-sized mask in place seals the moved entrances.
+	local forced_source = (source_map or map).SuperBigMapForcedImpassSource
+	if (source_map or map).SuperBigMapForcedImpassDeferred == true and type(forced_source) ~= "string" then
+		error("deferred forced impassability source is missing")
+		return false, done
+	end
+	if type(forced_source) == "string" then
+		local source, stretched
+		local forced_token = LoadingBegin("terrain forced impassability stretch", map)
+		local forced_ok, forced_result, forced_error = pcall(function()
+			local read_error
+			source, read_error = Global("GridReadStr")(forced_source)
+			if not source then return false, "forced impassability decode: " .. tostring(read_error) end
+			local w, h = source:size()
+			local fw, fh = w * full_tw / sw_tiles, h * full_th / sh_tiles
+			if fw % 1 ~= 0 or fh % 1 ~= 0 then return false, "non-integral forced impassability size" end
+			stretched = GridResample(source, fw, fh, false)
+			if not stretched then return false, "forced impassability resample failed" end
+			-- SetForcedImpassFromMask only ADDS set bits; zeros do not clear the
+			-- previous source mask. Replace the generation-owned terrain mask as a
+			-- whole before applying its transformed version. Object obstacles and
+			-- terrain slope passability are rebuilt separately and remain intact.
+			local tile = (Global("const") or {}).HeightTileSize or 100
+			terrain_api.SetForcedImpassableBox(map, box_fn(0, 0, full_tw * tile, full_th * tile), false)
+			local err = terrain_api.SetForcedImpassFromMask(map, stretched)
+			if err then return false, "forced impassability write: " .. tostring(err) end
+			return true
+		end)
+		if stretched and stretched ~= source then free_grid(stretched) end
+		free_grid(source)
+		forced_error = not forced_ok and forced_result or forced_error
+		forced_ok = forced_ok and forced_result == true
+		LoadingEnd(forced_token, {error=forced_ok and "" or tostring(forced_error)}, forced_ok)
+		if not forced_ok then error(forced_error); return false, done end
+		(source_map or map).SuperBigMapForcedImpassSource = false
+		(source_map or map).SuperBigMapForcedImpassDeferred = false
 	end
 	local clutter_ok, clutter_changed = stretch_clutter()
 	if terrain_only == true then
@@ -6722,9 +6288,6 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			source_tiles = tostring(sw_tiles) .. "x" .. tostring(sh_tiles),
 			destination_tiles = tostring(full_tw) .. "x" .. tostring(full_th),
 		}, map)
-		TraceAfter("StretchSourceToFull complete grid suite", map, {
-			completed_grids = done, terrain_only = "true",
-		})
 		return done > 0, done
 	end
 	if clutter_ok ~= true then
@@ -6752,8 +6315,12 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 			for _, mg in ipairs(map_grids) do
 				local grid_token = LoadingBegin("terrain map grid stretch: " .. mg.name, map,
 					{ interpolate = tostring(mg.interp == true) })
-				local grid_ok = ResampleMapGrid(map, mg.name, src_box, full_box, mg.interp)
+				local grid_ok, grid_error = ResampleMapGrid(map, mg.name, src_box, full_box, mg.interp)
 				LoadingEnd(grid_token, nil, grid_ok)
+				if grid_error then
+					error(grid_error)
+					return false, done
+				end
 				if grid_ok then done = done + 1 end
 			end
 		end
@@ -6761,33 +6328,24 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 	local mapdata = map and map.mapdata
 	local defer_intermediate_rebuild = cfg_bool("OPTIMIZE_STRETCH_DEFERRED_REBUILDS", true)
 		and cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true)
-		and type(mapdata) == "table" and mapdata.Environment == "Underground"
+		and type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata) == "Underground"
 		and map.SuperBigMapUndergroundStretchPending == true
 		and map.SuperBigMapStretchPipelinePending == true
 	local invalidate_token = LoadingBegin("invalidate expanded terrain", map)
-	TraceBefore("terrain expanded-grid revalidation", map)
 	local invalidate_ok = ReinvalidateExpandedTerrain(map, defer_intermediate_rebuild)
-	if invalidate_ok == true then
-		TraceAfter("terrain expanded-grid revalidation", map)
-	else
-		TraceError("terrain expanded-grid revalidation", map,
-			"expanded terrain revalidation failed")
-	end
 	map.SuperBigMapDeferredIntermediateTerrainRebuild = defer_intermediate_rebuild or nil
 	LoadingEnd(invalidate_token, {
 		deferred_gameplay_rebuild = tostring(defer_intermediate_rebuild == true),
 	}, invalidate_ok == true)
 	if invalidate_ok ~= true then
 		error("expanded terrain revalidation failed")
+		return false, done
 	end
 	LoadingStep("terrain stretch grid suite complete", {
 		completed_grids = done,
 		source_tiles = tostring(sw_tiles) .. "x" .. tostring(sh_tiles),
 		destination_tiles = tostring(full_tw) .. "x" .. tostring(full_th),
 	}, map)
-	TraceAfter("StretchSourceToFull complete grid suite", map, {
-		completed_grids = done, terrain_only = "false",
-	})
 	return done > 0, done
 end
 
@@ -7289,6 +6847,13 @@ local function AnnotateDecorRelief(map, terrain_source_map)
 	local relief_terrain_available = type(terrain_api) == "table"
 		and type(terrain_api.GetHeight) == "function"
 	local relief_terrain_map = terrain_source_map or map
+	local grounding = SuperBigMap.RockGrounding
+	if grounding and grounding.BeginCapture(map, relief_terrain_map)==false then grounding=nil end
+	local validation = SuperBigMap.DecorationValidation
+	-- Avoid dispatching a disabled diagnostic for every source decoration. The
+	-- separate grounding/correction services still run in the release build.
+	if not cfg_bool("DECORATION_VALIDATION_ENABLED", true) then validation = nil end
+	if validation then validation.Run("BeginCapture", map, relief_terrain_map) end
 	if type(box_fn) ~= "function" then return 0 end
 	local const_tbl = Global("const")
 	local hts = (type(const_tbl) == "table" and type(const_tbl.HeightTileSize) == "number") and const_tbl.HeightTileSize or 1
@@ -7314,10 +6879,22 @@ local function AnnotateDecorRelief(map, terrain_source_map)
 	local cave_capture = {
 		list = {},
 	}
+	local diagnostics = SuperBigMap.Diagnostics
+	local compat = diagnostics and diagnostics.CompatibilityEnabled
+		and diagnostics.CompatibilityEnabled() and diagnostics.Compatibility or nil
+	local function capture_trace(stage, obj, index)
+		if compat then compat("decor capture " .. stage, {
+			index = index, class = obj and obj.class,
+			source_slot = relief_terrain_map.slot,
+		}, map) end
+	end
+	if compat then capture_trace("begin", nil, 0) end
 	local capture_traversal_ok, capture_traversal_err = pcall(
 		map.MapForEach, map, src_box, "CObject", function(obj)
 		if not obj then return end
 		objects[#objects + 1] = obj
+		local trace_object = compat and (#objects <= 16 or #objects % 512 == 0)
+		if trace_object then capture_trace("object begin", obj, #objects) end
 		-- Persist the immutable vanilla transform before any parent, attachment, transfer, or
 		-- destination operation can change it. Attached children follow their parent during the
 		-- parent's move; deriving their transform later from that already-moved position applies the
@@ -7355,10 +6932,22 @@ local function AnnotateDecorRelief(map, terrain_source_map)
 		end
 		obj.SuperBigMapNativeSourceClass = obj.SuperBigMapNativeSourceClass
 			or tostring(obj.class or "?")
+		if trace_object then capture_trace("classification begin", obj, #objects) end
 		local skip_object = ShouldSkipObject(obj)
 		local important_object = IsImportantSectorObject(obj)
+		if validation then validation.Run("Capture", map, obj, skip_object, important_object) end
+		if trace_object then capture_trace("classification end", obj, #objects) end
 		if cache_eligible_objects and not skip_object and not important_object then
 			eligible_objects[#eligible_objects + 1] = obj
+		end
+		if grounding and not skip_object and not important_object then
+			if trace_object then capture_trace("grounding begin", obj, #objects) end
+			-- Both shared exclusion predicates just returned false; only
+			-- a private-list append intervened. Do not carry this fact past a yield.
+			local ground_ok, ground_err = pcall(grounding.Capture, map, obj,
+				ShouldSkipObject, IsImportantSectorObject)
+			if not ground_ok then grounding.Failure(map, ground_err) end
+			if trace_object then capture_trace("grounding end", obj, #objects) end
 		end
 		if IsCaveInObject(obj) then
 			local pos = ObjectPosition(obj)
@@ -7374,6 +6963,17 @@ local function AnnotateDecorRelief(map, terrain_source_map)
 					source_shape_hexes = CaveInShapePointCount(obj),
 					source = ObjectTransformSourceSnapshot(obj, pos),
 				}
+				-- The source may be a temporary native map; sampling the expanded
+				-- backing here (or resampling the destination anchor later) changes
+				-- the rubble's authored vertical placement near a height-grid edge.
+				if record.class == "CaveInRubble" then
+					if record.source.explicit_z then
+						record.source.visual_z = record.source.raw_z
+					elseif relief_terrain_available then
+						record.source.visual_z = terrain_api.GetHeight(relief_terrain_map, pos)
+					end
+					obj.SuperBigMapNativeRubbleZ = record.source.visual_z
+				end
 				cave_capture.list[#cave_capture.list + 1] = record
 			end
 		end
@@ -7429,8 +7029,16 @@ local function AnnotateDecorRelief(map, terrain_source_map)
 		annotated = annotated + 1
 	end)
 	cave_capture.capture_ok = capture_traversal_ok == true
+	if compat then compat("decor capture traversal end", {
+		objects = #objects, ok = capture_traversal_ok,
+		error = capture_traversal_ok and "" or tostring(capture_traversal_err),
+	}, map) end
 	cave_capture.capture_error = capture_traversal_ok ~= true
 		and tostring(capture_traversal_err) or nil
+	if validation then
+		if not capture_traversal_ok then validation.Failure(map, "source traversal", capture_traversal_err) end
+		validation.Run("FinishCapture", map)
+	end
 	-- Native generation places a few objects (prefab markers) just BEYOND the source rect, so the
 	-- src_box traversal above never sees them and they keep no source stamp. The surface survives
 	-- that because TransferGeneratedObjects stamps through an unbounded MapGet before transfer -- it
@@ -7568,11 +7176,16 @@ local function AnnotateDecorRelief(map, terrain_source_map)
 		end
 	end
 	LoadingStep("decoration relief capture complete", decor_relief_stats_by_map[map], map)
+	local grounding_stats = map.SuperBigMapRockGroundingStats
+	if grounding_stats and grounding_stats.failures > 0 then
+		OptimizationFailure("native rock contact capture", grounding_stats.first_error, map)
+	end
 	return annotated
 end
 
 local function ClearDecorRelief(map)
 	if map then
+		if SuperBigMap.RockGrounding then SuperBigMap.RockGrounding.Clear(map) end
 		decor_relief_by_map[map] = nil
 		decor_objects_by_map[map] = nil
 		decor_eligible_objects_by_map[map] = nil
@@ -7580,6 +7193,17 @@ local function ClearDecorRelief(map)
 		decor_position_audit_by_map[map] = nil
 		cave_in_transform_capture_by_map[map] = nil
 	end
+end
+
+local function CaveInExpandedHeight(map, source)
+	local z, mul, div, add = source.visual_z, map.SuperBigMapZScaleMul,
+		map.SuperBigMapZScaleDiv, map.SuperBigMapZScaleAdd
+	if type(z) ~= "number" or type(mul) ~= "number" or type(div) ~= "number"
+		or div <= 0 or type(add) ~= "number" then return nil end
+	if z ~= z or mul ~= mul or div ~= div or add ~= add
+		or math.abs(z) == math.huge or math.abs(mul) == math.huge
+		or math.abs(div) == math.huge or math.abs(add) == math.huge then return nil end
+	return math.floor(z * (mul + 0.0) / div + add + 0.5)
 end
 
 local function CaveInTerrainGluedPoint(x, y, raw_z, explicit_z)
@@ -7594,6 +7218,113 @@ local function CaveInTerrainGluedPoint(x, y, raw_z, explicit_z)
 		if ok and invalid_pos then pos = invalid_pos end
 	end
 	return pos
+end
+
+local cave_in_clip_plane
+local cave_in_clip_owners = setmetatable({}, { __mode = "k" })
+local cave_in_clip_threads = setmetatable({}, { __mode = "k" })
+local function CaveInGroundClipPlane()
+	if cave_in_clip_plane ~= nil then return cave_in_clip_plane or nil end
+	local mesh_data = Global("GetStateLODMeshData")
+	local mesh_properties = Global("GetRenderMeshProperties")
+	local state_idx = Global("GetStateIdx")
+	local lod_count = Global("GetStateLODCount")
+	local resources = Global("ResourceManager")
+	local encode, point_fn, unit = Global("EncodePlane"), Global("point"), Global("guim")
+	if type(mesh_data) ~= "function" or type(mesh_properties) ~= "function"
+		or type(state_idx) ~= "function" or type(lod_count) ~= "function"
+		or not resources or type(encode) ~= "function" or type(point_fn) ~= "function"
+		or type(unit) ~= "number" then return nil end
+	local entity = "CaveIn_Buildings"
+	local idle = state_idx("idle")
+	if lod_count(entity, idle) ~= 1 then return nil end
+	local parts = mesh_data(entity, idle, 0)
+	if type(parts) ~= "table" or #parts ~= 2
+		or parts[1].mesh ~= "Meshes/CaveIn_Buildings_mesh.sub_0.hgrm"
+		or parts[2].mesh ~= "Meshes/CaveIn_Buildings_mesh.sub_1.hgrm" then return nil end
+	local stray = mesh_properties(resources.GetResourceID(parts[1].mesh))
+	local ground = mesh_properties(resources.GetResourceID(parts[2].mesh))
+	-- 1.1.0.403908 ships an unskinned 144-vertex fragment at Z493..499m.
+	-- Unlike the main skinned rubble it never descends with the falling/idle rig.
+	-- Match that defect, not merely a mesh index; leave changed/fixed assets alone.
+	if not stray or not ground or stray.MaxBonesPerVertex ~= 0
+		or stray.NumVertices ~= 144 or stray.NumIndices ~= 516
+		or not stray.Box or stray.Box:min():z() < 490 or stray.Box:max():z() > 500
+		or (ground.MaxBonesPerVertex or 0) < 1 then return nil end
+	local falling = mesh_data(entity, state_idx("falling"), 0)
+	if type(falling) ~= "table" or #falling ~= 2 then return nil end
+	for i = 1, 2 do
+		if falling[i].mesh ~= parts[i].mesh or falling[i].material ~= parts[i].material then return nil end
+	end
+	-- Keep the ORIGINAL two-part descriptor and skinning offsets. Removing the
+	-- unskinned slot caused intermittent giant triangles in the skinned slot.
+	-- Local clipping removes only the proven airborne fragment in the settled pose.
+	cave_in_clip_plane = encode(point_fn(0, 0, -4096), point_fn(0, 0, 490 * unit), true)
+	return cave_in_clip_plane
+end
+
+local InitializeCaveInRendering
+local function CaveInStillFalling(obj)
+	local state_idx = Global("GetStateIdx")
+	if obj:GetState() ~= state_idx("falling") then return false end
+	-- Phase uses the unmodified asset duration (unlike object:GetAnimDuration).
+	-- Native non-looping animations stop on duration-1, not on duration.
+	local duration = Global("GetAnimDuration")(obj:GetEntity(), obj:GetState())
+	return duration > 0 and obj:GetAnimPhase(1) < duration - 1
+end
+
+InitializeCaveInRendering = function(obj)
+	if not obj or obj.class ~= "CaveInRubble" or obj:GetEntity() ~= "CaveIn_Buildings" then return false end
+	local map = obj:GetMap()
+	if not map or not map.mapdata or Engine.MapDataEnvironment(map.mapdata) ~= "Underground" then return false end
+	local mul, div = tonumber(obj.SuperBigMapCaveInShapeScaleXMul), tonumber(obj.SuperBigMapCaveInShapeScaleXDiv)
+	if map.SuperBigMapUndergroundPrepared ~= true and not (mul and div and div > 0 and mul > div) then return false end
+	local set_lods, native_lods = Global("SetRenderingMeshLods"), Global("GetStateMeshLodsData")
+	if type(set_lods) ~= "function" or type(native_lods) ~= "function"
+		or type(Global("GetAnimDuration")) ~= "function"
+		or type(obj.GetClipPlane) ~= "function" or type(obj.SetClipPlane) ~= "function" then return false end
+	local plane = CaveInGroundClipPlane()
+	if not plane then return false end
+	local previous = obj:GetClipPlane()
+	-- Do not replace a clip installed by another mod/system.
+	if previous ~= 0 and previous ~= plane and previous ~= cave_in_clip_owners[obj] then return false end
+	local lods = native_lods(obj:GetEntity(), obj:GetState())
+	if not lods then return false end
+	-- Per-object rendering only: retain the original entity, animation, collision,
+	-- footprint, clearing work and transforms. No shared asset/resource is edited.
+	set_lods(obj, lods)
+	if CaveInStillFalling(obj) then
+		if previous == plane then obj:SetClipPlane(0) end
+		cave_in_clip_owners[obj] = nil
+		if not cave_in_clip_threads[obj] and type(obj.CreateGameTimeThread) == "function" then
+			cave_in_clip_threads[obj] = obj:CreateGameTimeThread(function()
+				local valid, sleep = Global("IsValid"), Global("Sleep")
+				while valid(obj) and CaveInStillFalling(obj) do
+					-- Respect pause and animation speed; never alter the damage thread.
+					sleep(math.max(1, math.min(500, obj:TimeToAnimEnd())))
+				end
+				cave_in_clip_threads[obj] = nil
+				if valid(obj) then InitializeCaveInRendering(obj) end
+			end)
+		end
+		return true
+	end
+	obj:SetClipPlane(plane)
+	cave_in_clip_owners[obj] = plane
+	local validation=SuperBigMap.DecorationValidation
+	if previous~=plane and validation then validation.Schedule(map,"cave-in settled") end
+	return true
+end
+
+local function InitializeUndergroundRubbleRendering(map)
+	if not map or map ~= Global("CurrentMap") or not map.mapdata
+		or Engine.MapDataEnvironment(map.mapdata) ~= "Underground"
+		or map.SuperBigMapUndergroundPrepared ~= true then return 0 end
+	local count = 0
+	map:MapForEach("map", "CaveInRubble", function(obj)
+		if InitializeCaveInRendering(obj) then count = count + 1 end
+	end)
+	return count
 end
 
 -- CaveInRubble and TunnelBlockerRubble are Buildings and are intentionally excluded from the
@@ -7680,7 +7411,17 @@ local function ScaleCapturedCaveInsToFull(map, scale_x, scale_y, full_tw, full_t
 
 				local target_x = math.floor(source_x * scale_x + 0.5)
 				local target_y = math.floor(source_y * scale_y + 0.5)
-				local target = CaveInTerrainGluedPoint(target_x, target_y)
+				local target_z
+				if record.class == "CaveInRubble" then
+					target_z = CaveInExpandedHeight(map, source)
+					if target_z == nil then
+						error("native cave-in height transform unavailable")
+						-- Debug builds may suppress error(); still abort the protected
+						-- transaction so its grid/pose rollback cannot be skipped.
+						local unavailable;unavailable()
+					end
+				end
+				local target = CaveInTerrainGluedPoint(target_x, target_y, target_z, target_z ~= nil)
 				if not target or type(obj.SetPos) ~= "function" then error("SetPos unavailable") end
 				obj:SetPos(target)
 				if type(old_scale) == "number" and old_scale > 0 then
@@ -7689,6 +7430,7 @@ local function ScaleCapturedCaveInsToFull(map, scale_x, scale_y, full_tw, full_t
 						math.min(MAX_SCALE, math.floor(old_scale * scale_x + 0.5)))
 					obj:SetScale(target_scale)
 				end
+				InitializeCaveInRendering(obj)
 				record.expanded_shape_hexes = CaveInShapePointCount(obj)
 				if type(record.expanded_shape_hexes) ~= "number"
 					or record.expanded_shape_hexes <= 0 then error("expanded shape unavailable") end
@@ -7805,12 +7547,42 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 	local unresolved_z = 0
 	local setpos_failures = 0
 	local topup_clones = 0
-	-- DECOR TOP-UP (config STRETCH_DECOR_TOPUP): the stretch spreads the ORIGINAL decoration count
-	-- over area_factor (~1.78x) more area, thinning density. Give each moved decoration an
-	-- (area_factor - 1) chance to spawn ONE jittered clone nearby (within ~0.75 sector), restoring
-	-- per-area density while keeping the generator's local clustering character.
-	local rand_fn = Global("AsyncRand")
-	local topup_on = cfg_bool("STRETCH_DECOR_TOPUP", true) and type(rand_fn) == "function"
+	-- DECOR TOP-UP (config STRETCH_DECOR_TOPUP, OFF by default): the stretch spreads the ORIGINAL
+	-- decoration count over area_factor (~1.78x) more area, thinning density. Give each moved
+	-- decoration an (area_factor - 1) chance to spawn ONE jittered clone nearby (within ~0.75
+	-- sector), restoring per-area density while keeping the generator's local clustering character.
+	-- RULE seed-parity: the clone is a MOD-ADDED placement, so its randomness must come from a
+	-- private stream derived from the map's own generator seed -- never from the engine's shared
+	-- AsyncRand sequence, which is reseeded per session (so the same seed placed different decor
+	-- every run) and which would also consume draws at points vanilla never draws at. Lehmer
+	-- stream with the constants sbm_deposits uses, tagged so this phase cannot share a sequence
+	-- with another phase. No seed means no stream and the top-up stays off rather than falling
+	-- back to the engine RNG.
+	local topup_seed = tonumber(map.SuperBigMapPlacementSeed)
+	if not topup_seed then
+		local generator = type(map.RandomMapGenObject) == "table" and map.RandomMapGenObject or nil
+		if not generator then
+			local get_generator = Global("GetRandomMapGenerator")
+			if type(get_generator) == "function" then generator = SafeCall(get_generator, map) end
+		end
+		topup_seed = tonumber(type(generator) == "table" and generator.Seed or nil)
+	end
+	local topup_state
+	if topup_seed then
+		local seed_tag = "SuperBigMapStretchDecorTopUp"
+		topup_state = math.abs(math.floor(topup_seed)) % 2147483647
+		for tag_index = 1, #seed_tag do
+			topup_state = (topup_state * 31 + string.byte(seed_tag, tag_index)) % 2147483647
+		end
+		if topup_state == 0 then topup_state = 1 end
+	end
+	local function rand_fn(limit)
+		limit = math.floor(tonumber(limit) or 0)
+		if limit <= 0 or topup_state == nil then return 0 end
+		topup_state = (topup_state * 48271) % 2147483647
+		return topup_state % limit
+	end
+	local topup_on = cfg_bool("STRETCH_DECOR_TOPUP", true) and topup_state ~= nil
 		and type(CloneObjectAtOffset) == "function"
 	local area_factor_permille = math.floor(scale_x * scale_y * 1000 + 0.5) -- e.g. 1778
 	local topup_permille = math.max(0, area_factor_permille - 1000)         -- e.g. 778
@@ -7972,7 +7744,15 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 						SafeCall(obj.SetScale, obj, ns)
 					end
 				end
-				-- Density top-up: chance to add one jittered clone of this decoration nearby.
+				-- Recover decorative rock support before the existing authoritative passability rebuild.
+				local grounding = SuperBigMap.RockGrounding
+				if grounding then
+					local ground_ok, lowered, ground_err = pcall(grounding.Apply, map, obj, z_scale, scale_x)
+					if not ground_ok or lowered == nil then
+						grounding.Failure(map, ground_ok and ground_err or lowered)
+					end
+				end
+				-- Optional legacy clones use their own terrain snap, not the original's correction.
 				if topup_on and rand_fn(1000) < topup_permille then
 					local jx = rand_fn(2 * TOPUP_JITTER + 1) - TOPUP_JITTER
 					local jy = rand_fn(2 * TOPUP_JITTER + 1) - TOPUP_JITTER
@@ -8013,6 +7793,13 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 		pcall(map.ResumePassEdits, map, "SuperBigMapStretchDecor")
 	end
 	local capture = decor_relief_stats_by_map[map] or {}
+	local grounding_stats = map.SuperBigMapRockGroundingStats
+	if grounding_stats then
+		LoadingStep("native rock support grounding complete", grounding_stats, map)
+		if grounding_stats.failures > 0 then
+			OptimizationFailure("native rock support grounding", grounding_stats.first_error, map)
+		end
+	end
 	if audit_on then
 		UndergroundDecorationAudit("PLACEMENT_SUMMARY", {
 			captured_candidates = capture.audit_candidates or 0,
@@ -8077,7 +7864,7 @@ local function ScaleMarkersToFull(map, _, pass_edits_already_suspended)
 	local source_origin_x = tonumber(map.SuperBigMapSourceX) or 0
 	local source_origin_y = tonumber(map.SuperBigMapSourceY) or 0
 	local mapdata = map.mapdata
-	local surface_map = type(mapdata) ~= "table" or mapdata.Environment ~= "Underground"
+	local surface_map = type(mapdata) ~= "table" or Engine.MapDataEnvironment(mapdata) ~= "Underground"
 	local hex_size = type(const_tbl) == "table" and tonumber(const_tbl.HexSize) or 1000
 	hex_size = type(hex_size) == "number" and hex_size > 0 and hex_size or 1000
 	local extractor_safe_margin = 10 * hex_size
@@ -8298,7 +8085,7 @@ end
 
 local function BeginDeferredElevatorMigration(map)
 	local records = {}
-	if not map or not map.mapdata or map.mapdata.Environment ~= "Underground"
+	if not map or not map.mapdata or Engine.MapDataEnvironment(map.mapdata) ~= "Underground"
 		or type(map.MapForEach) ~= "function" or type(map.MapFindNearest) ~= "function" then
 		return records
 	end
@@ -8529,7 +8316,7 @@ end
 local function IsUndergroundExitMarker(marker, sign)
 	if not marker or not IsKindOfSafe(marker, "SurfaceTunnelMarker") then return false end
 	local map = EntranceBadgeMap(marker, sign)
-	return map and map.mapdata and map.mapdata.Environment == "Underground"
+	return map and map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 end
 
 local function EntranceBadgeTerrainZ(marker, sign, x, y)
@@ -8637,34 +8424,6 @@ local function PatchEntranceBadgePosition()
 							CaptureEntranceBadgePosition(marker, sign,
 								"first post-expansion PlaceSign:" .. class_name)
 						end
-				end
-			end
-			-- The entrance sign is created after every EnsureEntranceVisualsReady pass has run
-			-- (measured: those passes report zero markers and zero signs, while two of each
-			-- exist by T1), so nothing ever applied the overview badge scale to it and it kept
-			-- the default 100 while the overview wants const.SignsOverviewCameraScaleUp - 550.
-			-- At 1/5.5 size the badge is invisible when zoomed out over a 20x20 grid. Apply the
-			-- scale/opacity for the live camera state at creation; the existing passes keep it
-			-- correct across later overview transitions.
-			if sign then
-				local is_overview = Engine.Global("IsOverviewMode")
-				local overview = type(is_overview) == "function"
-					and SafeCall(is_overview) == true
-				local const_tbl = Engine.Global("const")
-				local scale = type(const_tbl) == "table"
-					and (overview and const_tbl.SignsOverviewCameraScaleUp
-						or const_tbl.SignsOverviewCameraScaleDown) or nil
-				local opacity = type(const_tbl) == "table"
-					and (overview and const_tbl.SignsOverviewCameraOpacityUp
-						or const_tbl.SignsOverviewCameraOpacityDown) or nil
-				if type(scale) == "number" and type(sign.SetScale) == "function" then
-					SafeCall(sign.SetScale, sign, scale)
-				end
-				if type(opacity) == "number" and type(sign.SetOpacity) == "function" then
-					SafeCall(sign.SetOpacity, sign, opacity)
-				end
-				if type(sign.SetNoDepthTest) == "function" then
-					SafeCall(sign.SetNoDepthTest, sign, overview)
 				end
 			end
 			return result
@@ -8789,7 +8548,7 @@ local function MoveEntranceVisualsToScale(map)
 		if IsKindOfSafe(obj, "SurfaceUndergroundTunnelMarker") then return end
 		-- A naturally revealed underground SurfaceTunnelMarker may already own its vanilla
 		-- SignUnderground visual. It is not a surface badge and must bypass this transform too.
-		if map.mapdata and map.mapdata.Environment == "Underground"
+		if map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 			and IsKindOfSafe(obj, "SurfaceUndergroundTunnelSign")
 			and IsKindOfSafe(obj.tunnel_marker, "SurfaceTunnelMarker") then
 			return
@@ -8835,7 +8594,7 @@ local function MoveEntranceVisualsToScale(map)
 		local ny = committed and committed_y or math.floor(oy * scale + 0.5)
 		local elevator_kind = is_elevator_or_site(obj)
 		if elevator_kind then
-			local underground = map.mapdata and map.mapdata.Environment == "Underground"
+			local underground = map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 			local anchor
 			if underground then
 				-- On the underground map, vanilla's passage/imprint is authoritative. The linked
@@ -9117,7 +8876,7 @@ local function MoveEntranceVisualsToScale(map)
 	pcall(map.MapForEach, map, "map", "SurfaceUndergroundTunnelSign", function(sign)
 		local marker = sign and sign.tunnel_marker
 		local passage = marker and marker.spawner
-		local is_underground_exit = map.mapdata and map.mapdata.Environment == "Underground"
+		local is_underground_exit = map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 			and IsKindOfSafe(marker, "SurfaceTunnelMarker")
 		local passage_pos = IsLiveGameObject(passage) and ObjectPosition(passage) or nil
 		local px, py = PointXY(passage_pos)
@@ -9168,6 +8927,67 @@ local function MoveEntranceVisualsToScale(map)
 	return moved
 end
 
+-- A bootstrap lock records a provisional coordinate, NOT a validated final surface pad.
+-- Check every pair before deferred work can clear/move/flatten anything. Object fields survive
+-- saves, unlike the original transient map-level completion flag, so this also covers old saves.
+local function ValidateSurfacePassageCommitment(underground_map, validate_terrain)
+	local surface = Global("MainMap")
+	if not underground_map or not surface or type(underground_map.MapForEach) ~= "function" then
+		return false, "passage maps unavailable"
+	end
+	local count, failure = 0, nil
+	local ok, err = pcall(underground_map.MapForEach, underground_map, "map", "ElevatorPassage", function(anchor)
+		if not IsLiveGameObject(anchor) then return end
+		local other = anchor.other
+		if not IsLiveGameObject(other) or other.other ~= anchor
+			or type(other.GetMap) ~= "function" then
+			failure = failure or "linked surface passage unavailable"
+			return
+		end
+		if other:GetMap() ~= surface then
+			-- Second Colony owns a separate, unexpanded surface endpoint. This
+			-- planner only commits the main surface (the alignment pass uses the
+			-- same scope); keep checking malformed links and expanded destinations.
+			local target = other:GetMap()
+			local grid = SuperBigMap.SectorGrid
+			if target and target.mapdata and Engine.MapDataEnvironment(target.mapdata) == "Surface"
+				and grid and type(grid.IsModMap) == "function" and not grid.IsModMap(target) then return end
+			failure = failure or "linked surface passage belongs to an unsupported map"
+			return
+		end
+		count = count + 1
+		if anchor.SuperBigMapCommittedPassageLocked ~= true
+			or other.SuperBigMapCommittedPassageLocked ~= true
+			or other.SuperBigMapPassagePadPrepared ~= true then
+			failure = failure or "final surface passage pad was not committed"
+			return
+		end
+		local x, y = PointXY(ObjectPosition(other))
+		if type(x) ~= "number" or type(y) ~= "number"
+			or x ~= other.SuperBigMapCommittedPassageX or y ~= other.SuperBigMapCommittedPassageY then
+			failure = failure or "surface passage moved from its final commitment"
+		end
+		-- Only generation's last grid boundary uses this terrain check. A later player-built
+		-- Elevator legitimately occupies this footprint, so access/load checks use its commitment.
+		if validate_terrain then
+			local templates = Global("BuildingTemplates")
+			local elevator = type(templates) == "table" and templates.Elevator
+			local flat = Global("IsTerrainFlatForPlacement")
+			local outline = Global("GetEntityOutlineShape")
+			if not elevator or type(elevator.GetBuildShape) ~= "function"
+				or type(flat) ~= "function" or type(outline) ~= "function"
+				or not flat(surface.buildable, elevator:GetBuildShape(), ObjectPosition(other), other:GetAngle())
+				or not flat(surface.buildable, outline(other.entity), ObjectPosition(other), other:GetAngle()) then
+				failure = failure or "surface Elevator footprint invalid after final grid rebuild"
+			end
+		end
+	end)
+	if not ok then return false, "passage commitment query failed: " .. tostring(err) end
+	if failure then return false, failure end
+	if count == 0 then return false, "no linked ElevatorPassage pairs found" end
+	return true, count
+end
+
 -- Passage correspondence has three phases. The lightweight underground bootstrap records the
 -- vanilla underground anchor as the authoritative source coordinate. After the surface stretch,
 -- its proportional underground destination is projected onto the surface: the exact hex is used
@@ -9177,22 +8997,14 @@ end
 -- or prepare that footprint, but it is never allowed to move the surface entrance or Elevator.
 local function AlignPassagePairsToSharedHex(underground_map, options)
 	options = type(options) == "table" and options or {}
-	local function heartbeat(phase, edge, fields)
-		local emit = options.diagnostic_heartbeat or SuperBigMap.DiagnosticPhaseHeartbeat
-		if type(emit) == "function" then emit(underground_map, phase, edge, fields) end
-	end
 	local source_bootstrap = options.source_bootstrap == true
-	local fixed_surface_capsules = source_bootstrap
-		and options.fixed_surface_capsules == true
-	local materialization_capability = options.lazy_materialization_capability
-	local materialization_context = options.lazy_materialization_context
 	local surface_map = Global("MainMap")
-	heartbeat("passage-pair-alignment", "BEFORE", {
-		source_bootstrap = source_bootstrap,
-		lazy_materialization = materialization_capability ~= nil,
-	})
 	if not underground_map or not surface_map or underground_map == surface_map then
 		return false, { error = "surface/underground maps unavailable", pairs = 0 }
+	end
+	if not source_bootstrap then
+		local ready, reason = ValidateSurfacePassageCommitment(underground_map)
+		if not ready then return false, { error = reason, pairs = 0 } end
 	end
 	local point_fn = Global("point")
 	local world_to_hex = Global("WorldToHex")
@@ -9217,6 +9029,21 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 		local ok_shape, value = pcall(get_shape, "Elevator")
 		if ok_shape and type(value) == "table" then elevator_shape = value end
 	end
+	-- The native spawn shape adds THREE clearance rings to the building. Those rings are useful
+	-- for authored underground cleanup, but are not an Elevator construction requirement. Using
+	-- them to choose the surface position can reject a perfectly buildable, closer entrance.
+	local templates = Global("BuildingTemplates")
+	local elevator = type(templates) == "table" and templates.Elevator
+	local elevator_build_shape = elevator and type(elevator.GetBuildShape) == "function"
+		and SafeCall(elevator.GetBuildShape, elevator)
+	local surface_pad_shape = elevator and type(elevator.GetFlattenShape) == "function"
+		and SafeCall(elevator.GetFlattenShape, elevator)
+	if not elevator_shape or #elevator_shape == 0 or type(validate_shape) ~= "function"
+		or type(get_outline) ~= "function" or type(is_terrain_flat) ~= "function"
+		or type(elevator_build_shape) ~= "table" or #elevator_build_shape == 0
+		or type(surface_pad_shape) ~= "table" or #surface_pad_shape == 0 then
+		return false, { error = "complete Elevator placement APIs unavailable", pairs = 0 }
+	end
 	local surface_w, surface_h = TerrainSize(surface_map)
 	local underground_w, underground_h = TerrainSize(underground_map)
 
@@ -9224,6 +9051,21 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 		if not obj or type(obj.GetMap) ~= "function" then return nil end
 		local ok, value = pcall(obj.GetMap, obj)
 		return ok and value or nil
+	end
+
+	local function compatible_occupant(obstruction, anchor, map)
+		if obstruction == anchor or (obstruction and (obstruction.passage == anchor
+			or obstruction.other == anchor or obstruction.linked_obj == anchor
+			or obstruction.SuperBigMapDeferredElevatorPassage == anchor
+			or obstruction.spawner == anchor)) then return true end
+		-- Disasters run while first underground access is deferred. Their rubble
+		-- is deliberately preserved by the stretch and native ClearObstructions
+		-- does not remove Buildings. Seating an already committed pad beneath it
+		-- must not become a new-building placement check: leave its obstruction,
+		-- shrouding and clearing requests intact for normal gameplay. Bootstrap,
+		-- surface placement, tunnel walls and every other Building remain strict.
+		return not source_bootstrap and map == underground_map
+			and IsKindOfSafe(obstruction, "CaveInRubble") and map_of(obstruction) == map
 	end
 
 	local function map_point_in_bounds(map, x, y)
@@ -9234,9 +9076,12 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 			and x >= 0 and y >= 0 and x < w and y < h
 	end
 
-	local minimum_normal_z = tonumber((SuperBigMap.Config or {}).TOPUP_MINIMUM_TERRAIN_NORMAL_Z) or 4080
-	minimum_normal_z = math.max(0, math.min(4096, minimum_normal_z))
-	local function footprint_buildable(map, q, r, angle, anchor)
+	-- No terrain-normal threshold here on purpose. TOPUP_MINIMUM_TERRAIN_NORMAL_Z governs top-up
+	-- placement; an entrance may only leave its twin's image when the Elevator footprint does not
+	-- fit (uneven or unbuildable Z, impassable, obstructed), which is what the checks below and
+	-- vanilla's own IsTerrainFlatForPlacement decide. Borrowing the top-up slope threshold pushed a
+	-- pair 8 rings off a footprint vanilla accepts (see the glue report of iter 003).
+	local function footprint_buildable(map, q, r, angle, anchor, requested_shape)
 		local buildable = map and map.buildable
 		if not buildable or type(buildable.GetZ) ~= "function" then
 			return false, "buildable grid unavailable"
@@ -9246,6 +9091,10 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 			return false, "center outside map"
 		end
 		local center = point_fn(x, y)
+		if map == surface_map and options.surface_clearance then
+			local clear, reason = options.surface_clearance(anchor, x, y)
+			if not clear then return false, reason end
+		end
 		local anchor_at_candidate = false
 		local anchor_pos = anchor and ObjectPosition(anchor)
 		if anchor_pos then
@@ -9253,7 +9102,7 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 			anchor_at_candidate = ok_anchor_hex and anchor_q == q and anchor_r == r
 		end
 		-- SurfacePassageBase:IsValidPlacement uses this exact vanilla predicate. Check it at
-		-- every candidate before considering the larger Elevator spawn footprint.
+		-- every candidate before considering the Elevator's own construction footprint.
 		if type(is_terrain_flat) == "function" and type(get_outline) == "function"
 			and anchor and anchor.entity then
 			local ok_outline, outline = pcall(get_outline, anchor.entity)
@@ -9293,15 +9142,6 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 					return false
 				end
 			end
-			if type(terrain_api) == "table" and type(terrain_api.GetTerrainNormal) == "function" then
-				local ok_normal, normal = pcall(terrain_api.GetTerrainNormal, map, hex_point)
-				local normal_z = ok_normal and normal and type(normal.z) == "function"
-					and SafeCall(normal.z, normal) or nil
-				if type(normal_z) ~= "number" or normal_z < minimum_normal_z then
-					failure_reason = "sloped footprint hex"
-					return false
-				end
-			end
 			local object_grid = map.object_hex_grid
 			if object_grid and type(object_grid.GetBuildObstructions) == "function" then
 				local ok_obstructions, obstructions = pcall(
@@ -9313,11 +9153,7 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 				if type(obstructions) == "table" then
 					for i = 1, #obstructions do
 						local obstruction = obstructions[i]
-						local follows_anchor = obstruction == anchor
-							or (obstruction and (obstruction.passage == anchor
-								or obstruction.other == anchor or obstruction.linked_obj == anchor
-								or obstruction.SuperBigMapDeferredElevatorPassage == anchor
-								or obstruction.spawner == anchor))
+						local follows_anchor = compatible_occupant(obstruction, anchor, map)
 						if not follows_anchor then
 							failure_reason = "blocked footprint hex"
 							return false
@@ -9327,14 +9163,16 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 			end
 			return true
 		end
-		if elevator_shape and type(validate_shape) == "function" then
-			local ok, valid = pcall(validate_shape, elevator_shape, center, angle or 0, valid_hex)
+		local placement_shape = requested_shape
+			or (map == surface_map and elevator_build_shape or elevator_shape)
+		if placement_shape and type(validate_shape) == "function" then
+			local ok, valid = pcall(validate_shape, placement_shape, center, angle or 0, valid_hex)
 			if not ok then return false, "Elevator shape validation failed" end
 			if valid ~= true then return false, failure_reason or "invalid Elevator footprint" end
-			return true, nil, level
+			return true
 		end
 		local valid = valid_hex(q, r)
-		return valid, valid and nil or failure_reason, valid and level or nil
+		return valid, valid and nil or failure_reason
 	end
 
 	-- Diagnostics only, never a placement input: footprint_buildable stops at the FIRST hex that
@@ -9374,13 +9212,6 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 					and SafeCall(normal.z, normal) or nil
 				if type(normal_z) == "number" then normal_text = tostring(normal_z) end
 			end
-			local terrain_z_text = "?"
-			if type(terrain_api) == "table" and type(terrain_api.GetHeight) == "function" then
-				local ok_height, terrain_z = pcall(terrain_api.GetHeight, map, hex_point)
-				if ok_height and type(terrain_z) == "number" then
-					terrain_z_text = tostring(terrain_z)
-				end
-			end
 			local blockers, first_blocker = 0, nil
 			local object_grid = map.object_hex_grid
 			if object_grid and type(object_grid.GetBuildObstructions) == "function" then
@@ -9389,11 +9220,7 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 				if ok_obstructions and type(obstructions) == "table" then
 					for oi = 1, #obstructions do
 						local obstruction = obstructions[oi]
-						local follows_anchor = obstruction == anchor
-							or (obstruction and (obstruction.passage == anchor
-								or obstruction.other == anchor or obstruction.linked_obj == anchor
-								or obstruction.SuperBigMapDeferredElevatorPassage == anchor
-								or obstruction.spawner == anchor))
+						local follows_anchor = compatible_occupant(obstruction, anchor, map)
 						if not follows_anchor then
 							blockers = blockers + 1
 							first_blocker = first_blocker or tostring(obstruction and obstruction.class)
@@ -9401,14 +9228,14 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 					end
 				end
 			end
-			parts[#parts + 1] = entry .. "=bz" .. z_text .. ",tz" .. terrain_z_text
-				.. ",pass" .. passable_text
+			parts[#parts + 1] = entry .. "=z" .. z_text .. ",pass" .. passable_text
 				.. ",nz" .. normal_text .. ",blk" .. tostring(blockers)
 				.. (first_blocker and ("(" .. first_blocker .. ")") or "")
 			return true
 		end
-		if elevator_shape and type(validate_shape) == "function" then
-			pcall(validate_shape, elevator_shape, point_fn(x, y), angle or 0, describe_hex)
+		local placement_shape = map == surface_map and elevator_build_shape or elevator_shape
+		if placement_shape and type(validate_shape) == "function" then
+			pcall(validate_shape, placement_shape, point_fn(x, y), angle or 0, describe_hex)
 		else
 			describe_hex(q, r)
 		end
@@ -9570,212 +9397,33 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 		return remove_ok and ok_set and add_ok
 	end
 
-	-- Vanilla prepares the surface passage with this exact Elevator shape after it has selected a
-	-- naturally valid footprint. Our two-phase planner can move that passage after vanilla's call,
-	-- so the preparation must follow the committed move instead of remaining at the discarded hex.
-	-- A lazy final-domain capsule may map onto wholly unbuildable underground backing; preserve the
-	-- valid generated passage's source-domain level explicitly, exactly as the stock wonder flattener
-	-- does. A failed native preparation or complete vanilla revalidation aborts the transaction.
-	local function append_preparation_debug(debug, record)
-		if type(debug) ~= "table" or type(debug.records) ~= "table" then return end
-		local maximum = tonumber(debug.maximum_records) or 24
-		if #debug.records < maximum then debug.records[#debug.records + 1] = record end
-	end
-
-	local function passage_pad_level(anchor, map)
-		local buildable = map and map.buildable
-		local pos = anchor and ObjectPosition(anchor)
-		if not buildable or type(buildable.GetZ) ~= "function" or not pos then
-			return nil, "passage source buildable level unavailable"
-		end
-		local ok_hex, q, r = pcall(world_to_hex, pos)
-		if not ok_hex or type(q) ~= "number" or type(r) ~= "number" then
-			return nil, "passage source hex unavailable"
-		end
-		local ok_z, z = pcall(buildable.GetZ, buildable, q, r)
-		if not ok_z or type(z) ~= "number" or z ~= math.floor(z)
-			or z < 0 or z == unbuildable_z or z >= 65535 then
-			return nil, "passage source buildable level invalid"
-		end
-		return z, nil, q, r
-	end
-
-	-- Lazy first access runs only after the underground terrain/buildable grids have been stretched
-	-- into their final domain.  At that point the generated underground anchor is intentionally still
-	-- parked at its native source coordinate, so reading BuildableGrid:GetZ there does *not* recover a
-	-- source-domain level (and can read the unbuildable sentinel at an unrelated final-domain cell).
-	-- Bind the explicit flatten level to the committed final capsule instead: first prove the live
-	-- process-local materialization transaction and the complete published Surface certificate, then
-	-- sample the untouched underground terrain at that exact final coordinate.  Surface validation_z
-	-- remains an integrity input only; it is a Surface elevation and must never become the underground
-	-- target elevation.
-	local function certified_lazy_underground_target_level(
-		surface_anchor, map, x, y, q, r, preparation_debug)
-		local index = tonumber(surface_anchor and surface_anchor.SuperBigMapLazyUndergroundCapsuleIndex)
-		if not index then return nil, "not a lazy underground capsule" end
-		if index ~= math.floor(index) or index < 1 or index > 2 then
-			return nil, "lazy capsule index is invalid"
-		end
-		local authorize = type(materialization_capability) == "table"
-			and materialization_capability.authorize or nil
-		local call_ok, owned, context, owner_reason =
-			false, false, nil, "capability authorizer unavailable"
-		if type(authorize) == "function" then
-			call_ok, owned, context, owner_reason =
-				pcall(authorize, materialization_capability, map)
-		end
-		local phase = type(context) == "table" and context.phase or nil
-		local context_exact = call_ok and owned == true and type(context) == "table"
-			and context == materialization_context
-			and context.schema == "SuperBigMap/v990/lazy-materialization-private-capability"
-			and context.surface == surface_map and context.underground == map
-			and context.owner_identity == true
-			and phase == "materialization-deferred-pipeline"
-		local debug = type(context) == "table" and context.debug or nil
-		append_preparation_debug(preparation_debug, {
-			pair = index, stage = "target-level-capability", valid = context_exact,
-			capability_type = type(materialization_capability),
-			authorize_type = type(authorize), call_ok = call_ok == true,
-			context_type = type(context), context_identity = context == materialization_context,
-			owner_identity = type(context) == "table" and context.owner_identity == true,
-			module_reloaded = type(context) == "table" and context.module_reloaded == true,
-			phase = tostring(phase or ""), reason = tostring(owner_reason or ""),
-			authorization_calls = type(context) == "table"
-				and context.authorization_calls or nil,
-			authorization_depth = type(context) == "table"
-				and context.authorization_depth or nil,
-			debug_identity = debug ~= nil and type(materialization_context) == "table"
-				and debug == materialization_context.debug,
-		})
-		if not context_exact then
-			return nil, "lazy target-level owner/certificate is invalid: "
-				.. tostring(owner_reason or phase or (call_ok and "context identity" or owned))
-		end
-		local descriptor = context.descriptor
-		local report = context.report
-		if type(descriptor) ~= "table" or type(report) ~= "table"
-			or type(descriptor.capsules) ~= "table" or #descriptor.capsules ~= 2
-			or tonumber(descriptor.capsule_planner_version) ~= 7
-			or (tonumber(descriptor.plan_digest) or 0) <= 0
-			or (tonumber(descriptor.validation_z_digest) or 0) <= 0
-			or tonumber(report.plan_digest) ~= tonumber(descriptor.plan_digest)
-			or tonumber(report.validation_z_digest) ~= tonumber(descriptor.validation_z_digest)
-			or tonumber(report.validation_z_certificates) ~= 2
-			or report.main_depth_zero_validation_exact ~= true
-			or report.replay_depth_zero_validation_exact ~= true
-			or report.final_grid_revalidation ~= true then
-			return nil, "lazy target-level published certificate is incomplete"
-		end
-		local modulus = 2147483647
-		local validation_digest = tonumber(descriptor.plan_digest)
-		for capsule_index, entry in ipairs(descriptor.capsules) do
-			local validation_z = type(entry) == "table" and entry.validation_z or nil
-			if type(validation_z) ~= "number" or validation_z ~= validation_z
-				or validation_z ~= math.floor(validation_z)
-				or validation_z < 0 or validation_z >= 65535 then
-				return nil, "lazy target-level Surface validation-Z is invalid"
-			end
-			validation_digest = (validation_digest * 48271
-				+ validation_z + capsule_index) % modulus
-		end
-		if validation_digest == 0 then validation_digest = 1 end
-		if validation_digest ~= descriptor.validation_z_digest then
-			return nil, "lazy target-level Surface validation-Z digest mismatch"
-		end
-		local capsule = descriptor.capsules[index]
-		local surface_pos = ObjectPosition(surface_anchor)
-		local sx, sy = PointXY(surface_pos)
-		local surface_angle = type(surface_anchor.GetAngle) == "function"
-			and SafeCall(surface_anchor.GetAngle, surface_anchor) or nil
-		if type(capsule) ~= "table" or tonumber(capsule.index) ~= index
-			or capsule.published ~= true
-			or capsule.x ~= x or capsule.y ~= y or capsule.q ~= q or capsule.r ~= r
-			or sx ~= x or sy ~= y or surface_angle ~= capsule.angle then
-			return nil, "lazy target-level capsule/coordinate identity mismatch"
-		end
-		if type(terrain_api) ~= "table" or type(terrain_api.GetHeight) ~= "function" then
-			return nil, "lazy target terrain height API unavailable"
-		end
-		local height_ok, target_z = pcall(terrain_api.GetHeight, map, point_fn(x, y))
-		if not height_ok or type(target_z) ~= "number" or target_z ~= target_z
-			or target_z ~= math.floor(target_z) or target_z < 0 or target_z >= 65535 then
-			return nil, "lazy committed target terrain level invalid"
-		end
-		local certificate_digest = (tonumber(descriptor.plan_digest)
-			+ tonumber(descriptor.validation_z_digest)) % modulus
-		local fields = { index, x, y, q, r, capsule.angle, capsule.validation_z, target_z }
-		for _, value in ipairs(fields) do
-			certificate_digest = (certificate_digest * 48271 + value) % modulus
-		end
-		if certificate_digest == 0 then certificate_digest = 1 end
-		return target_z, nil, {
-			index = index, target_z = target_z, digest = certificate_digest,
-			descriptor = descriptor, report = report, capsule = capsule,
-			plan_digest = descriptor.plan_digest,
-			validation_z_digest = descriptor.validation_z_digest,
-			surface_validation_z = capsule.validation_z,
-		}
-	end
-
-	local function prepare_passage_pad(anchor, map, x, y, target_z, pair_index, preparation_debug)
-		if not elevator_shape or type(flatten_build_shape) ~= "function" then
+	-- Reserve a naturally valid surface footprint without rewriting its terrain. Re-flattening an
+	-- already buildable site can change its surrounding buildable-zone boundaries on the final
+	-- native rebuild (notably at cliff edges). Actual Elevator construction owns its flattening.
+	-- Underground still needs the native spawn-pad preparation at its authoritative destination.
+	-- This is deliberately not a placement fallback: footprint_buildable must accept the untouched
+	-- terrain first, and a failed native preparation aborts the transaction.
+	local function prepare_passage_pad(anchor, map, x, y)
+		local pad_shape = map == surface_map and surface_pad_shape or elevator_shape
+		if not pad_shape or type(flatten_build_shape) ~= "function" then
 			return false, "vanilla passage-pad preparation unavailable"
 		end
 		if map_of(anchor) ~= map then return false, "passage anchor belongs to another map" end
-		if type(target_z) ~= "number" or target_z ~= math.floor(target_z)
-			or target_z < 0 or target_z == unbuildable_z or target_z >= 65535 then
-			return false, "passage-pad explicit buildable level invalid"
+		local ok_hex, q, r = pcall(world_to_hex, point_fn(x, y))
+		if not ok_hex then return false, "passage pad hex unavailable" end
+		local angle = type(anchor.GetAngle) == "function" and SafeCall(anchor.GetAngle, anchor) or 0
+		local valid, reason = footprint_buildable(map, q, r, angle, anchor, pad_shape)
+		if not valid then
+			return false, "refusing to flatten invalid Elevator footprint: " .. tostring(reason)
 		end
-		local before_x, before_y = PointXY(ObjectPosition(anchor))
-		if before_x ~= x or before_y ~= y then
-			return false, "passage anchor is not at explicit-level target"
+		if map == surface_map then
+			anchor.SuperBigMapPassagePadPrepared = true
+			return true
 		end
-		-- PREVENT_ELEVATOR_FLATTEN intentionally protects expanded terrain from ambient stock calls.
-		-- Grant the wrapper a process-local capability only around this committed final-pad call; the
-		-- depth is restored synchronously even when the native function raises.
-		local state = SuperBigMap.State
-		if type(state) ~= "table" then
-			return false, "passage-pad preparation owner state unavailable"
-		end
-		local previous_depth = tonumber(state.passage_pad_preparation_depth) or 0
-		local previous_target_z = state.passage_pad_preparation_target_z
-		local previous_trace = state.passage_pad_preparation_trace_current
-		local trace = {
-			anchor = anchor, map = map, target_z = target_z,
-			wrapper_entered = false, wrapper_owner_exact = false,
-			wrapper_inputs_exact = false, native_called = false, native_ok = false,
-		}
-		state.passage_pad_preparation_depth = previous_depth + 1
-		state.passage_pad_preparation_target_z = target_z
-		state.passage_pad_preparation_trace_current = trace
-		heartbeat("passage-pad-native-flatten", "BEFORE", {
-			pair = pair_index, x = x, y = y, target_z = target_z,
-		})
 		local ok_flatten, flatten_result = pcall(
-			flatten_build_shape, elevator_shape, anchor, "flatten unbuildable")
-		heartbeat("passage-pad-native-flatten", ok_flatten and "AFTER" or "ERROR", {
-			pair = pair_index, native_called = trace.native_called == true,
-			native_ok = trace.native_ok == true, error = ok_flatten and "" or flatten_result,
-		})
-		state.passage_pad_preparation_depth = previous_depth > 0 and previous_depth or nil
-		state.passage_pad_preparation_target_z = previous_target_z
-		state.passage_pad_preparation_trace_current = previous_trace
-		append_preparation_debug(preparation_debug, {
-			pair = pair_index, stage = "native-explicit-level", x = x, y = y,
-			target_z = target_z, wrapper_entered = trace.wrapper_entered == true,
-			wrapper_owner_exact = trace.wrapper_owner_exact == true,
-			wrapper_inputs_exact = trace.wrapper_inputs_exact == true,
-			native_called = trace.native_called == true, native_ok = trace.native_ok == true,
-			native_result_type = tostring(trace.native_result_type or type(flatten_result)),
-			pcall_ok = ok_flatten == true,
-		})
+			flatten_build_shape, pad_shape, anchor, "flatten unbuildable")
 		if not ok_flatten then
 			return false, "vanilla passage-pad preparation failed: " .. tostring(flatten_result)
-		end
-		if trace.wrapper_entered ~= true or trace.wrapper_owner_exact ~= true
-			or trace.wrapper_inputs_exact ~= true or trace.native_called ~= true
-			or trace.native_ok ~= true then
-			return false, "scoped explicit-level passage-pad preparation was not certified"
 		end
 		-- FlattenTerrainInBuildShape changes the ground, not the object's stored Z. Re-snap and
 		-- re-register the passage at the same committed hex so visuals, collision, and the object
@@ -9880,13 +9528,12 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 	}
 	local seen = {}
 	local linked_pairs = {}
-	local final_prepared_validations = {}
-	local lazy_target_certificates = {}
 	if type(underground_map.MapForEach) == "function" then
 		pcall(underground_map.MapForEach, underground_map, "map", "ElevatorPassage", function(anchor)
 			local surface_anchor = anchor and anchor.other
 			if IsLiveGameObject(anchor) and IsLiveGameObject(surface_anchor)
 				and surface_anchor.other == anchor and map_of(surface_anchor) == surface_map
+				and (options.only_unprepared_surface ~= true or surface_anchor.SuperBigMapPassagePadPrepared ~= true)
 				and not seen[anchor] then
 				seen[anchor], seen[surface_anchor] = true, true
 				linked_pairs[#linked_pairs + 1] = { underground = anchor, surface = surface_anchor }
@@ -9895,18 +9542,6 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 	end
 	if #linked_pairs == 0 then
 		return false, { error = "no linked ElevatorPassage pairs found", pairs = 0 }
-	end
-	-- Temporary, persisted and bounded post-access diagnostic.  It records the exact authoritative
-	-- Elevator shape cells immediately before/after the two deferred underground pad operations.
-	-- Only primitive values are retained; this does not read RNG or mutate terrain/object state.
-	local preparation_debug
-	if not source_bootstrap then
-		preparation_debug = {
-			schema = 3, bounded = true, maximum_pairs = 2, maximum_records = 24,
-			pair_count = #linked_pairs,
-			records = {},
-		}
-		underground_map.SuperBigMapUndergroundPassagePreparationDebug = preparation_debug
 	end
 	for i = 1, #linked_pairs do
 		local pair = linked_pairs[i]
@@ -10032,10 +9667,10 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 		anchor.SuperBigMapCommittedPassageSourceR = plan.source_r
 		anchor.SuperBigMapCommittedPassageSourceX = plan.source_x
 		anchor.SuperBigMapCommittedPassageSourceY = plan.source_y
-		-- The pair's single co-located hex, authoritative and immutable once the final surface
-		-- commitment has chosen it. BOTH endpoints receive it: the surface endpoint as its committed
-		-- coordinate and the underground endpoint as the destination its deferred final alignment
-		-- moves to. Before that commitment it is still the image of the vanilla underground hex.
+		-- The stretched image of the underground twin's authored hex: the pair's glue anchor, and the
+		-- destination the underground endpoint's deferred final alignment moves to. BOTH endpoints
+		-- record it, so the surface endpoint's own committed coordinate below states its ring distance
+		-- from the anchor -- zero whenever the anchor hex itself takes the Elevator footprint.
 		anchor.SuperBigMapTrueUndergroundPassageQ = plan.final_q
 		anchor.SuperBigMapTrueUndergroundPassageR = plan.final_r
 		anchor.SuperBigMapTrueUndergroundPassageX = plan.final_x
@@ -10073,7 +9708,6 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 
 	for i = 1, #linked_pairs do
 		local pair = linked_pairs[i]
-		heartbeat("passage-pair", "BEFORE", { pair = i })
 		local underground_anchor, surface_anchor = pair.underground, pair.surface
 		local underground_pos, surface_pos = ObjectPosition(underground_anchor), ObjectPosition(surface_anchor)
 		local ux, uy = PointXY(underground_pos)
@@ -10124,23 +9758,6 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 				return false, { error = "true underground source hex unavailable", pairs = stats.pairs }
 			end
 			plan = scaled_final_hex(source_q, source_r)
-			if fixed_surface_capsules and plan then
-				-- v966 has already published the final-domain Surface endpoint before T1. Preserve
-				-- that immutable private-plan coordinate while retaining the generated underground
-				-- marker as the authoritative SOURCE coordinate. Deferred final alignment below will
-				-- move only the stretched underground partner to this saved Surface hex.
-				local fixed_ok, fixed_q, fixed_r = pcall(world_to_hex, point_fn(sx, sy))
-				local world_ok, fixed_x, fixed_y = false, nil, nil
-				if fixed_ok then
-					world_ok, fixed_x, fixed_y = pcall(hex_to_world, fixed_q, fixed_r)
-				end
-				if not fixed_ok or not world_ok or fixed_x ~= sx or fixed_y ~= sy then
-					return false, { error = "fixed lazy Surface capsule is not hex-centered",
-						pairs = stats.pairs }
-				end
-				plan.final_q, plan.final_r = fixed_q, fixed_r
-				plan.final_x, plan.final_y = fixed_x, fixed_y
-			end
 		else
 			if not committed then
 				return false, { error = "final underground alignment has no committed plan", pairs = stats.pairs }
@@ -10170,159 +9787,171 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 		local surface_radius = 0
 		local search_algorithm = "exact transformed underground hex"
 		if surface_final_commit then
-			-- CO-LOCATION (task gate `entrance-colocation`): a linked pair must occupy the SAME hex on
-			-- both maps. Vanilla only aspires to that -- SpawnUndergroundPassage snaps the surface pos,
-			-- then FindPassageSpawnPos may reject candidates and after 12 attempts falls back to a random
-			-- passable position anywhere on the map -- so this pair is co-located by construction. The
-			-- natural hex is the hex-snapped stretched image of the endpoint's own VANILLA SURFACE
-			-- coordinate, and the underground endpoint follows it instead of the image of its own vanilla
-			-- hex: co-location takes precedence over exact-affine placement for these two classes.
-			local surface_source_q = tonumber(surface_anchor.SuperBigMapPassageSurfaceSourceQ)
-			local surface_source_r = tonumber(surface_anchor.SuperBigMapPassageSurfaceSourceR)
-			if type(surface_source_q) ~= "number" or type(surface_source_r) ~= "number" then
-				return false, { error = "vanilla surface passage source hex unavailable",
-					pairs = stats.pairs }
-			end
-			local natural = scaled_final_hex(surface_source_q, surface_source_r)
-			if not natural then
-				return false, { error = "vanilla surface passage transform unavailable",
-					pairs = stats.pairs }
-			end
-			-- A candidate is acceptable only when the complete Elevator footprint is valid on BOTH maps:
-			-- the surface in its final stretched form, the underground through the candidate's source
-			-- pre-image. Both use the engine's own predicates; nothing is sculpted to make a hex fit.
-			local surface_rejections, underground_rejections = {}, {}
-			local natural_hex_surface_reason, natural_hex_underground_reason
-			local underground_verdicts = {}
-			local function underground_candidate(q, r)
-				local pre_q, pre_r = source_preimage_hex(q, r)
-				if pre_q == nil then return false, "underground pre-image hex unavailable" end
-				local key = tostring(pre_q) .. ":" .. tostring(pre_r)
-				local verdict = underground_verdicts[key]
-				if verdict == nil then
-					-- Adjacent final hexes share a pre-image at this scale; validate each source hex once.
-					local valid, reason = footprint_buildable(
-						underground_map, pre_q, pre_r, underground_angle, underground_anchor)
-					verdict = { valid = valid == true, reason = reason, q = pre_q, r = pre_r }
-					underground_verdicts[key] = verdict
-				end
-				return verdict.valid, verdict.reason, verdict.q, verdict.r
-			end
-			local function shared_candidate(q, r)
+			-- GLUE RULE (task gate `entrances-glued`): the surface endpoint belongs on the STRETCHED
+			-- IMAGE OF ITS UNDERGROUND TWIN -- `plan.final_*`, computed above from the twin's own
+			-- authored `SurfacePassageMarker` hex. Vanilla's surface coordinate is never a placement
+			-- input here: FindPassageSpawnPos rejects candidates and after 12 attempts falls back to
+			-- GetRandomPassableAroundOnMap / GetRandomPassable, which can drop the surface endpoint
+			-- anywhere on the map (measured at 14N134W: 170,000 wu from its twin). When the twin's
+			-- image cannot take the complete Elevator footprint, the surface endpoint -- and only it --
+			-- walks outward hex ring by hex ring to the nearest hex that can; the underground endpoint
+			-- keeps the image of its own authored marker, which is the anchor this rule glues to.
+			local anchor_q, anchor_r = plan.final_q, plan.final_r
+			local anchor_x, anchor_y = plan.final_x, plan.final_y
+			local surface_rejections = {}
+			local anchor_surface_reason
+			-- Each candidate gets its own footprint_buildable call, so its reference Z is established
+			-- from the candidate's own first footprint hex instead of the first hex ever probed.
+			local function surface_candidate(q, r)
 				stats.checked = stats.checked + 1
-				local natural_hex = q == natural.final_q and r == natural.final_r
 				local surface_valid, surface_reason = footprint_buildable(
 					surface_map, q, r, surface_angle, surface_anchor)
 				if not surface_valid then
 					local key = "surface " .. tostring(surface_reason)
 					surface_rejections[key] = (surface_rejections[key] or 0) + 1
-					if natural_hex then natural_hex_surface_reason = tostring(surface_reason) end
-					return false
-				end
-				local underground_valid, underground_reason = underground_candidate(q, r)
-				if not underground_valid then
-					local key = "underground " .. tostring(underground_reason)
-					underground_rejections[key] = (underground_rejections[key] or 0) + 1
-					if natural_hex then natural_hex_underground_reason = tostring(underground_reason) end
+					if q == anchor_q and r == anchor_r then
+						anchor_surface_reason = tostring(surface_reason)
+					end
 					return false
 				end
 				return true
 			end
-			local natural_underground_valid, natural_underground_reason,
-				natural_preimage_q, natural_preimage_r =
-					underground_candidate(natural.final_q, natural.final_r)
-			surface_q, surface_r = natural.final_q, natural.final_r
-			surface_x, surface_y = natural.final_x, natural.final_y
-			search_algorithm = "stretched image of the vanilla surface hex, valid on both maps"
-			if not shared_candidate(surface_q, surface_r) then
-				-- Nearest-first ring search: the FIRST hex accepted on both maps is by construction the
-				-- minimum-distance relocation, and both endpoints move to it TOGETHER.
+			-- Audit only, never a placement input. The underground endpoint does not move with the
+			-- surface any more, so its validity cannot veto a surface candidate; it is recorded through
+			-- the candidate's source pre-image because the underground map still presents un-stretched
+			-- content while this commitment runs.
+			local function underground_verdict(q, r)
+				local pre_q, pre_r = source_preimage_hex(q, r)
+				if pre_q == nil then return nil, "underground pre-image hex unavailable" end
+				local valid, reason = footprint_buildable(
+					underground_map, pre_q, pre_r, underground_angle, underground_anchor)
+				return valid == true, reason, pre_q, pre_r
+			end
+			-- Audit only: where vanilla's own surface endpoint would have landed, so each run's record
+			-- still shows how far this rule moved the endpoint away from the vanilla fallback.
+			local vanilla_surface_q = tonumber(surface_anchor.SuperBigMapPassageSurfaceSourceQ)
+			local vanilla_surface_r = tonumber(surface_anchor.SuperBigMapPassageSurfaceSourceR)
+			local vanilla_image = type(vanilla_surface_q) == "number"
+				and type(vanilla_surface_r) == "number"
+				and scaled_final_hex(vanilla_surface_q, vanilla_surface_r) or nil
+			local function rejection_histogram()
+				local summary = {}
+				for reason, count in pairs(surface_rejections) do
+					summary[#summary + 1] = reason .. " x" .. tostring(count)
+				end
+				table.sort(summary)
+				return table.concat(summary, "; ")
+			end
+			local anchor_underground_valid, anchor_underground_reason,
+				anchor_preimage_q, anchor_preimage_r = underground_verdict(anchor_q, anchor_r)
+			surface_q, surface_r = anchor_q, anchor_r
+			surface_x, surface_y = anchor_x, anchor_y
+			search_algorithm = "stretched image of the underground twin hex"
+			if not surface_candidate(surface_q, surface_r) then
+				-- Nearest-first ring walk: the FIRST hex whose complete surface footprint is accepted
+				-- is by construction the minimum-distance relocation around the twin's image.
 				surface_q, surface_r, surface_radius = nearest_on_hex_rings(
-					natural.final_q, natural.final_r, shared_candidate, 1,
+					anchor_q, anchor_r, surface_candidate, 1,
 					math.max(tonumber(surface_map.hex_width) or 0,
 						tonumber(surface_map.hex_height) or 0))
 				if surface_q == nil then
-					return false, { error = "no hex valid on both maps near the stretched surface image",
+					return false, { error = "no valid surface hex near the stretched underground image",
 						pairs = stats.pairs, checked = stats.checked }
 				end
-				local ok_shared_world
-				ok_shared_world, surface_x, surface_y = pcall(hex_to_world, surface_q, surface_r)
-				if not ok_shared_world then
-					return false, { error = "co-located hex world coordinate unavailable",
+				local ok_surface_world
+				ok_surface_world, surface_x, surface_y = pcall(hex_to_world, surface_q, surface_r)
+				if not ok_surface_world then
+					return false, { error = "relocated surface hex world coordinate unavailable",
 						pairs = stats.pairs }
 				end
-				search_algorithm = "nearest hex valid on both maps to the stretched surface image"
-				local rejection_summary = {}
-				for reason, count in pairs(surface_rejections) do
-					rejection_summary[#rejection_summary + 1] = reason .. " x" .. tostring(count)
-				end
-				for reason, count in pairs(underground_rejections) do
-					rejection_summary[#rejection_summary + 1] = reason .. " x" .. tostring(count)
-				end
-				table.sort(rejection_summary)
+				search_algorithm = "nearest fitting surface hex by outward ring walk from the twin image"
 				EntranceAudit("PASSAGE_PLAN_SURFACE_EXACT_REJECTED", {
 					pair = i,
-					exact_q = natural.final_q, exact_r = natural.final_r,
-					exact_x = natural.final_x, exact_y = natural.final_y,
-					exact_reason = natural_hex_surface_reason or natural_hex_underground_reason,
-					exact_surface_reason = natural_hex_surface_reason,
-					exact_underground_reason = natural_hex_underground_reason,
+					exact_q = anchor_q, exact_r = anchor_r,
+					exact_x = anchor_x, exact_y = anchor_y,
+					exact_reason = anchor_surface_reason,
+					exact_surface_reason = anchor_surface_reason,
 					committed_q = surface_q, committed_r = surface_r,
 					committed_x = surface_x, committed_y = surface_y,
 					committed_radius = surface_radius,
-					delta_x = surface_x - natural.final_x, delta_y = surface_y - natural.final_y,
+					delta_x = surface_x - anchor_x, delta_y = surface_y - anchor_y,
 					surface_angle = surface_angle,
-					candidates_rejected = table.concat(rejection_summary, "; "),
+					candidates_rejected = rejection_histogram(),
 					exact_footprint = EntranceAuditEnabled()
-						and describe_footprint(surface_map, natural.final_q, natural.final_r,
+						and describe_footprint(surface_map, anchor_q, anchor_r,
 							surface_angle, surface_anchor) or nil,
 					committed_footprint = EntranceAuditEnabled()
 						and describe_footprint(surface_map, surface_q, surface_r,
 							surface_angle, surface_anchor) or nil,
-					exact_underground_footprint = EntranceAuditEnabled() and natural_preimage_q
-						and describe_footprint(underground_map, natural_preimage_q, natural_preimage_r,
+					exact_underground_footprint = EntranceAuditEnabled() and anchor_preimage_q
+						and describe_footprint(underground_map, anchor_preimage_q, anchor_preimage_r,
 							underground_angle, underground_anchor) or nil,
 				}, underground_map)
 			end
-			local _, committed_underground_reason, committed_preimage_q, committed_preimage_r =
-				underground_candidate(surface_q, surface_r)
-			local drift_x, drift_y = surface_x - natural.final_x, surface_y - natural.final_y
-			local drift_dq, drift_dr = surface_q - natural.final_q, surface_r - natural.final_r
-			-- Informational only, never a placement input: whether the underground map already accepts
-			-- the FINAL hex proves which form its terrain is in while this commitment runs.
-			local underground_final_hex_valid, underground_final_hex_reason = footprint_buildable(
-				underground_map, surface_q, surface_r, underground_angle, underground_anchor)
-			EntranceAudit("PASSAGE_PLAN_COLOCATED", {
+			local drift_x, drift_y = surface_x - anchor_x, surface_y - anchor_y
+			local drift_dq, drift_dr = surface_q - anchor_q, surface_r - anchor_r
+			EntranceAudit("PASSAGE_PLAN_GLUED", {
 				pair = i,
 				algorithm = search_algorithm,
 				radius = surface_radius,
-				vanilla_surface_q = surface_source_q, vanilla_surface_r = surface_source_r,
-				vanilla_surface_x = natural.source_x, vanilla_surface_y = natural.source_y,
+				vanilla_surface_q = vanilla_surface_q, vanilla_surface_r = vanilla_surface_r,
+				vanilla_surface_image_q = vanilla_image and vanilla_image.final_q,
+				vanilla_surface_image_r = vanilla_image and vanilla_image.final_r,
 				vanilla_underground_x = plan.source_x, vanilla_underground_y = plan.source_y,
-				natural_q = natural.final_q, natural_r = natural.final_r,
-				natural_x = natural.final_x, natural_y = natural.final_y,
-				natural_surface_reason = natural_hex_surface_reason,
-				natural_underground_valid = natural_underground_valid,
-				natural_underground_reason = natural_underground_reason,
-				natural_preimage_q = natural_preimage_q, natural_preimage_r = natural_preimage_r,
-				shared_q = surface_q, shared_r = surface_r,
-				shared_x = surface_x, shared_y = surface_y,
-				shared_preimage_q = committed_preimage_q, shared_preimage_r = committed_preimage_r,
-				shared_preimage_reason = committed_underground_reason,
+				twin_image_q = anchor_q, twin_image_r = anchor_r,
+				twin_image_x = anchor_x, twin_image_y = anchor_y,
+				twin_image_surface_reason = anchor_surface_reason,
+				twin_image_underground_valid = anchor_underground_valid,
+				twin_image_underground_reason = anchor_underground_reason,
+				twin_preimage_q = anchor_preimage_q, twin_preimage_r = anchor_preimage_r,
+				surface_q = surface_q, surface_r = surface_r,
+				surface_x = surface_x, surface_y = surface_y,
 				drift_x = drift_x, drift_y = drift_y,
 				drift_wu = math.floor(math.sqrt(drift_x * drift_x + drift_y * drift_y) + 0.5),
 				drift_hexes = math.max(math.abs(drift_dq), math.abs(drift_dr),
 					math.abs(drift_dq + drift_dr)),
-				image_of_vanilla_underground_q = plan.final_q,
-				image_of_vanilla_underground_r = plan.final_r,
-				underground_final_hex_valid = underground_final_hex_valid,
-				underground_final_hex_reason = underground_final_hex_reason,
 				candidates_checked = stats.checked,
 			}, underground_map)
-			-- One hex for the pair: the underground endpoint's deferred final destination becomes the
-			-- co-located hex, so both stamps below carry identical coordinates.
-			plan.final_q, plan.final_r = surface_q, surface_r
-			plan.final_x, plan.final_y = surface_x, surface_y
+			-- The glue rule allows a nonzero ring distance only with a recorded validity reason, so
+			-- the reason must survive the run whether or not the gated Elevator audit channel is on.
+			-- Keep it on the surface map beside the other generation reports; the footprint
+			-- descriptions cost at most two extra walks per pair and only when the anchor is refused.
+			local glue_report = surface_map.SuperBigMapPassageGlueReport
+			if type(glue_report) ~= "table" or i == 1 then
+				glue_report = {}
+				surface_map.SuperBigMapPassageGlueReport = glue_report
+			end
+			glue_report[#glue_report + 1] = {
+				pair = i,
+				algorithm = search_algorithm,
+				ring_distance = surface_radius,
+				glued = surface_radius == 0,
+				twin_image_q = anchor_q, twin_image_r = anchor_r,
+				twin_image_x = anchor_x, twin_image_y = anchor_y,
+				twin_preimage_q = anchor_preimage_q, twin_preimage_r = anchor_preimage_r,
+				twin_image_surface_reason = anchor_surface_reason or "accepted",
+				twin_image_underground_valid = anchor_underground_valid,
+				twin_image_underground_reason = anchor_underground_reason,
+				surface_q = surface_q, surface_r = surface_r,
+				surface_x = surface_x, surface_y = surface_y,
+				surface_angle = surface_angle,
+				vanilla_surface_q = vanilla_surface_q, vanilla_surface_r = vanilla_surface_r,
+				vanilla_surface_image_q = vanilla_image and vanilla_image.final_q,
+				vanilla_surface_image_r = vanilla_image and vanilla_image.final_r,
+				drift_wu = math.floor(math.sqrt(drift_x * drift_x + drift_y * drift_y) + 0.5),
+				candidates_checked = stats.checked,
+				candidates_rejected = rejection_histogram(),
+				twin_image_footprint = EntranceAuditEnabled() and anchor_surface_reason
+					and describe_footprint(surface_map, anchor_q, anchor_r,
+						surface_angle, surface_anchor) or nil,
+				committed_footprint = EntranceAuditEnabled() and anchor_surface_reason
+					and describe_footprint(surface_map, surface_q, surface_r,
+						surface_angle, surface_anchor) or nil,
+			}
+			-- `plan.final_*` is deliberately NOT overwritten with the surface hex: the underground
+			-- endpoint's deferred final alignment must still move it to the image of its authored
+			-- marker, so a relocated surface endpoint records a ring distance instead of dragging
+			-- its twin off that marker.
 		elseif not source_bootstrap then
 			surface_q = tonumber(surface_anchor.SuperBigMapCommittedPassageQ)
 			surface_r = tonumber(surface_anchor.SuperBigMapCommittedPassageR)
@@ -10333,11 +9962,13 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 				return false, { error = "committed surface endpoint unavailable", pairs = stats.pairs }
 			end
 			search_algorithm = "immutable surface commitment and true underground hex"
+			surface_radius = math.max(math.abs(surface_q - plan.final_q),
+				math.abs(surface_r - plan.final_r),
+				math.abs(surface_q + surface_r - plan.final_q - plan.final_r))
 		end
 
 		local expected_ux, expected_uy
 		local post_underground_q, post_underground_r
-		local underground_preparation_z, lazy_target_certificate
 		if source_bootstrap then
 			expected_ux, expected_uy = plan.source_x, plan.source_y
 			post_underground_q, post_underground_r = plan.source_q, plan.source_r
@@ -10362,47 +9993,6 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 		else
 			expected_ux, expected_uy = plan.final_x, plan.final_y
 			post_underground_q, post_underground_r = plan.final_q, plan.final_r
-			local source_level_reason, source_q, source_r
-			local lazy_capsule_index = tonumber(
-				surface_anchor.SuperBigMapLazyUndergroundCapsuleIndex)
-			if lazy_capsule_index then
-				underground_preparation_z, source_level_reason, lazy_target_certificate =
-					certified_lazy_underground_target_level(surface_anchor, underground_map,
-						expected_ux, expected_uy, post_underground_q, post_underground_r,
-						preparation_debug)
-				source_q, source_r = post_underground_q, post_underground_r
-				if lazy_target_certificate then
-					if lazy_target_certificates[lazy_target_certificate.index] then
-						return false, { error = "duplicate lazy passage target-level certificate",
-							pairs = stats.pairs, reason = lazy_target_certificate.index }
-					end
-					lazy_target_certificates[lazy_target_certificate.index] = lazy_target_certificate
-				end
-			else
-				underground_preparation_z, source_level_reason, source_q, source_r =
-					passage_pad_level(underground_anchor, underground_map)
-			end
-			append_preparation_debug(preparation_debug, {
-				pair = i, stage = lazy_capsule_index and "target-level-certified"
-					or "source-level-captured", valid = underground_preparation_z ~= nil,
-				reason = tostring(source_level_reason or ""), q = source_q, r = source_r,
-				x = ux, y = uy, target_x = expected_ux, target_y = expected_uy,
-				target_z = underground_preparation_z,
-				capsule_index = lazy_target_certificate and lazy_target_certificate.index or nil,
-				capsule_validation_z = lazy_target_certificate
-					and lazy_target_certificate.surface_validation_z or nil,
-				capsule_validation_z_digest = lazy_target_certificate
-					and lazy_target_certificate.validation_z_digest or nil,
-				target_level_digest = lazy_target_certificate and lazy_target_certificate.digest or nil,
-				footprint = source_q and describe_footprint(underground_map, source_q, source_r,
-					underground_angle, underground_anchor) or "",
-			})
-			if underground_preparation_z == nil then
-				return false, { error = lazy_capsule_index
-						and "true underground passage target level unavailable"
-						or "true underground passage source level unavailable",
-					pairs = stats.pairs, reason = source_level_reason }
-			end
 			if sx ~= surface_x or sy ~= surface_y then
 				return false, {
 					error = "visible surface entrance drifted from its immutable commitment",
@@ -10497,64 +10087,28 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 		-- Initial bootstrap runs before the surface stretch, so its provisional surface coordinate
 		-- must not sculpt terrain that is about to be replaced. A second source-view planning pass
 		-- after the final surface buildable-grid rebuild opts in here. Deferred underground final
-		-- alignment always prepares the underground endpoint; it also prepares the surface endpoint
-		-- when a final-grid incompatibility forced that endpoint to move.
+		-- alignment prepares only the underground endpoint. A provisional/unprepared surface must
+		-- never be treated as final or repaired here, after it may already be visible to the player.
 		local prepare_surface = surface_final_commit
-			or (not source_bootstrap and surface_anchor.SuperBigMapPassagePadPrepared ~= true)
 		local prepare_underground = not source_bootstrap
 			and options.prepare_underground_pad ~= false
 		if prepare_surface then
-			local surface_level, surface_level_reason = passage_pad_level(surface_anchor, surface_map)
-			if not surface_level then
-				return false, { error = "surface passage pad level unavailable", pairs = stats.pairs,
-					reason = surface_level_reason }
-			end
-			local prepared, reason = prepare_passage_pad(surface_anchor, surface_map,
-				surface_x, surface_y, surface_level, i, preparation_debug)
+			local prepared, reason = prepare_passage_pad(surface_anchor, surface_map, surface_x, surface_y)
 			if not prepared then
 				return false, { error = "surface passage pad preparation failed", pairs = stats.pairs,
 					reason = reason }
 			end
 		end
 		if prepare_underground then
-			if preparation_debug and i <= preparation_debug.maximum_pairs then
-				local valid_before, reason_before, level_before = footprint_buildable(
-					underground_map, post_underground_q, post_underground_r,
-					underground_angle, underground_anchor)
-				preparation_debug.records[#preparation_debug.records + 1] = {
-					pair = i, stage = "before", valid = valid_before == true,
-					reason = tostring(reason_before or ""), q = post_underground_q,
-					r = post_underground_r, x = expected_ux, y = expected_uy,
-					angle = underground_angle,
-					level = level_before,
-					footprint = describe_footprint(underground_map, post_underground_q,
-						post_underground_r, underground_angle, underground_anchor),
-				}
-			end
-			local prepared, reason = prepare_passage_pad(underground_anchor, underground_map,
-				expected_ux, expected_uy, underground_preparation_z, i, preparation_debug)
+			local prepared, reason = prepare_passage_pad(
+				underground_anchor, underground_map, expected_ux, expected_uy)
 			if not prepared then
 				return false, { error = "underground passage pad preparation failed", pairs = stats.pairs,
 					reason = reason }
 			end
-			if preparation_debug and i <= preparation_debug.maximum_pairs then
-				local valid_after, reason_after, level_after = footprint_buildable(
-					underground_map, post_underground_q, post_underground_r,
-					underground_angle, underground_anchor)
-				preparation_debug.records[#preparation_debug.records + 1] = {
-					pair = i, stage = "after", valid = valid_after == true,
-					reason = tostring(reason_after or ""), q = post_underground_q,
-					r = post_underground_r, x = expected_ux, y = expected_uy,
-					angle = underground_angle,
-					level = level_after, target_level_exact = level_after == underground_preparation_z,
-					footprint = describe_footprint(underground_map, post_underground_q,
-						post_underground_r, underground_angle, underground_anchor),
-				}
-			end
 		end
 		if prepare_surface or prepare_underground then
-			local prepared_underground_valid, prepared_underground_reason,
-				prepared_underground_level = footprint_buildable(
+			local prepared_underground_valid, prepared_underground_reason = footprint_buildable(
 				underground_map, post_underground_q, post_underground_r,
 				underground_angle, underground_anchor)
 			local prepared_surface_valid, prepared_surface_reason
@@ -10579,26 +10133,12 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 				underground_q = plan.final_q, underground_r = plan.final_r,
 				surface_q = surface_q, surface_r = surface_r,
 			}, underground_map)
-			if not prepared_underground_valid
-				or (prepare_underground and prepared_underground_level ~= underground_preparation_z)
-				or not prepared_surface_valid then
+			if not prepared_underground_valid or not prepared_surface_valid then
 				return false, {
 					error = "linked passage post-preparation terrain validation failed",
 					pairs = stats.pairs,
-					underground_reason = not prepared_underground_valid
-						and prepared_underground_reason
-						or (prepare_underground
-							and prepared_underground_level ~= underground_preparation_z
-							and "explicit target level mismatch" or nil),
+					underground_reason = prepared_underground_reason,
 					surface_reason = prepared_surface_reason,
-				}
-			end
-			if prepare_underground then
-				final_prepared_validations[#final_prepared_validations + 1] = {
-					pair = i, map = underground_map, q = post_underground_q,
-					r = post_underground_r, angle = underground_angle,
-					anchor = underground_anchor, target_z = underground_preparation_z,
-					lazy_target_certificate = lazy_target_certificate,
 				}
 			end
 		end
@@ -10625,84 +10165,11 @@ local function AlignPassagePairsToSharedHex(underground_map, options)
 			surface_moved_during_deferred_final = false,
 			committed_relocated = false,
 		}, underground_map)
-		heartbeat("passage-pair", "AFTER", {
-			pair = i, prepare_surface = prepare_surface,
-			prepare_underground = prepare_underground,
-		})
-	end
-	-- A later pair's obstruction cleanup/terrain feather must not invalidate a pad that passed its
-	-- immediate check. Re-run the same complete validator after every pair and dependant move.
-	for i = 1, #final_prepared_validations do
-		local item = final_prepared_validations[i]
-		local final_valid, final_reason, final_level = footprint_buildable(
-			item.map, item.q, item.r, item.angle, item.anchor)
-		append_preparation_debug(preparation_debug, {
-			pair = item.pair, stage = "transaction-final", valid = final_valid == true,
-			reason = tostring(final_reason or ""), q = item.q, r = item.r,
-			target_z = item.target_z, level = final_level,
-			target_level_exact = final_level == item.target_z,
-			footprint = describe_footprint(item.map, item.q, item.r, item.angle, item.anchor),
-		})
-		if not final_valid or final_level ~= item.target_z then
-			return false, {
-				error = "linked passage transaction-final terrain validation failed",
-				pairs = stats.pairs, pair = item.pair,
-				underground_reason = final_valid and "explicit target level mismatch" or final_reason,
-			}
-		end
-	end
-	local lazy_certificate_count = 0
-	for index = 1, 2 do
-		if lazy_target_certificates[index] then lazy_certificate_count = lazy_certificate_count + 1 end
-	end
-	if lazy_certificate_count > 0 then
-		if lazy_certificate_count ~= 2 or #final_prepared_validations ~= 2 then
-			return false, { error = "lazy passage target-level certificate count is not exact",
-				pairs = stats.pairs, certificates = lazy_certificate_count }
-		end
-		local first = lazy_target_certificates[1]
-		local descriptor, report = first.descriptor, first.report
-		local aggregate = tonumber(descriptor and descriptor.plan_digest) or 0
-		for index = 1, 2 do
-			local certificate = lazy_target_certificates[index]
-			if certificate.descriptor ~= descriptor or certificate.report ~= report
-				or certificate.capsule ~= descriptor.capsules[index]
-				or certificate.plan_digest ~= descriptor.plan_digest
-				or certificate.validation_z_digest ~= descriptor.validation_z_digest
-				or type(certificate.digest) ~= "number" or certificate.digest <= 0 then
-				return false, { error = "lazy passage target-level certificate identity drifted",
-					pairs = stats.pairs, pair = index }
-			end
-			aggregate = (aggregate * 48271 + certificate.digest + index) % 2147483647
-		end
-		if aggregate == 0 then aggregate = 1 end
-		for index = 1, 2 do
-			local certificate = lazy_target_certificates[index]
-			certificate.capsule.underground_preparation_z = certificate.target_z
-			certificate.capsule.underground_preparation_z_digest = certificate.digest
-		end
-		descriptor.materialization_passage_pad_z_certificates = 2
-		descriptor.materialization_passage_pad_z_digest = aggregate
-		report.materialization_passage_pad_z_certificates = 2
-		report.materialization_passage_pad_z_digest = aggregate
-		underground_map.SuperBigMapUndergroundPassagePadZCertificates = 2
-		underground_map.SuperBigMapUndergroundPassagePadZDigest = aggregate
-		stats.lazy_target_z_certificates = 2
-		stats.lazy_target_z_digest = aggregate
 	end
 	stats.dependant_map_scans = dependant_scan_stats.scans
 	stats.dependant_objects_scanned = dependant_scan_stats.objects
 	stats.dependant_matches = dependant_scan_stats.matches
 	stats.moved_fx_carriers = fx_carriers_moved
-	if preparation_debug then
-		preparation_debug.complete = true
-		preparation_debug.records_count = #preparation_debug.records
-		stats.preparation_debug_records = preparation_debug.records_count
-	end
-	heartbeat("passage-pair-alignment", "AFTER", {
-		pairs = stats.pairs, exact = stats.exact, fallback = stats.fallback,
-		lazy_target_z_certificates = stats.lazy_target_z_certificates,
-	})
 	return true, stats
 end
 
@@ -10809,11 +10276,14 @@ local TerrainCopy = {
 	StretchRelocateStartSector = StretchRelocateStartSector,
 	MoveEntranceVisualsToScale = MoveEntranceVisualsToScale,
 	AlignPassagePairsToSharedHex = AlignPassagePairsToSharedHex,
+	ValidateSurfacePassageCommitment = ValidateSurfacePassageCommitment,
 	PatchEntranceBadgePosition = PatchEntranceBadgePosition,
 	RestoreEntranceBadgePositionPatch = RestoreEntranceBadgePositionPatch,
 	RestoreEntranceBadgePositions = RestoreEntranceBadgePositions,
 	PatchCaveInShapePoints = PatchCaveInShapePoints,
 	RestoreCaveInShapePointsPatch = RestoreCaveInShapePointsPatch,
+	InitializeCaveInRendering = InitializeCaveInRendering,
+	InitializeUndergroundRubbleRendering = InitializeUndergroundRubbleRendering,
 	PatchUndergroundWonderShapePoints = PatchUndergroundWonderShapePoints,
 	RestoreUndergroundWonderShapePointsPatch = RestoreUndergroundWonderShapePointsPatch,
 	ScaleHexShapeForExpansion = ScaleCaveInHexShape,
@@ -10823,7 +10293,120 @@ local TerrainCopy = {
 	ClearDecorRelief = ClearDecorRelief,
 	AuditNaturalMountainBaseBuildableAprons = AuditNaturalMountainBaseBuildableAprons,
 	PrepareOuterResourceTerrain = PrepareOuterResourceTerrain,
-	PrepareOuterPassageTerrain = PrepareOuterPassageTerrain,
+	RebuildOuterResourceTerrainRegions = RebuildOuterResourceTerrainRegions,
 	AuditOuterResourceTerrain = AuditOuterResourceTerrain,
 }
 SuperBigMap.TerrainCopy = TerrainCopy
+
+-- Bootstrap anchors exist to pair the maps, but their provisional footprints
+-- are not part of the finished decoration scene. Track only actual ownership:
+-- no entity-name guesses and no exclusion of unrelated nearby rocks.
+function TerrainCopy.PendingSurfaceEntranceObjects(map)
+	local scene = { objects = {}, anchors = {} }
+	map:MapForEach("map", "ElevatorPassage", function(anchor)
+		if IsLiveGameObject(anchor) and anchor.SuperBigMapCommittedPassageLocked == true
+			and anchor.SuperBigMapPassagePadPrepared ~= true then
+			if not IsLiveGameObject(anchor.other) then error("pending entrance has no linked passage") end
+			scene.anchors[anchor] = true
+		end
+	end)
+	local function include(obj, anchor)
+		if not IsLiveGameObject(obj) or scene.objects[obj] then return end
+		scene.objects[obj] = anchor
+		if type(obj.GetAttaches) == "function" then
+			for _, child in ipairs(obj:GetAttaches() or {}) do include(child, anchor) end
+		end
+	end
+	for anchor in pairs(scene.anchors) do include(anchor, anchor) end
+	map:MapForEach("map", "CObject", function(obj)
+		if not IsLiveGameObject(obj) then return end
+		for anchor in pairs(scene.anchors) do
+			if obj.spawner == anchor or obj.passage == anchor or obj.SuperBigMapDeferredElevatorPassage == anchor
+				or (obj.tunnel_marker and obj.tunnel_marker.spawner == anchor) then
+				include(obj, anchor)
+			end
+		end
+	end)
+	return scene
+end
+
+-- Build once after seating, then test cheap local bounds at each candidate.
+-- The conservative XY envelope includes the entrance's attached artwork and
+-- actual terrain-cut faces. Cosmetic rocks may be absent from object_hex_grid;
+-- reserving their complete bounds prevents an entrance from cutting their ground.
+-- Only the entrance moves. The final unrestricted support census remains required.
+function TerrainCopy.BuildSurfaceEntranceClearance(map, scene)
+	local validator, grounding = SuperBigMap.DecorationValidation, SuperBigMap.RockGrounding
+	if not validator or not validator.Index or not grounding or not grounding.Eligible then
+		error("surface entrance decoration clearance unavailable")
+	end
+	local index = validator.Index(6400)
+	local function bounds(obj)
+		local b = obj:GetObjectBBox()
+		return { b:minx(), b:miny(), -1e12, b:maxx(), b:maxy(), 1e12 }
+	end
+	map:MapForEach("map", "CObject", function(obj)
+		if IsLiveGameObject(obj) and not scene.objects[obj] and grounding.Eligible(obj) then
+			index:Add({ bounds = bounds(obj) })
+		end
+	end)
+	local envelopes = {}
+	local hole_flag = (Global("EntitySurfaces") or {}).TerrainHole
+	local has_surfaces, for_each = Global("HasAnySurfaces"), Global("ForEachSurface")
+	for anchor in pairs(scene.anchors) do
+		local ax, ay = PointXY(ObjectPosition(anchor))
+		local envelope = { math.huge, math.huge, -1e12, -math.huge, -math.huge, 1e12 }
+		local function include(x, y)
+			envelope[1], envelope[2] = math.min(envelope[1], x-ax), math.min(envelope[2], y-ay)
+			envelope[4], envelope[5] = math.max(envelope[4], x-ax), math.max(envelope[5], y-ay)
+		end
+		for obj, owner in pairs(scene.objects) do if owner == anchor then
+			local b = bounds(obj); include(b[1], b[2]); include(b[4], b[5])
+			if not hole_flag or type(has_surfaces) ~= "function" then
+				error("surface entrance terrain-cut API unavailable")
+			end
+			if has_surfaces(obj, hole_flag, true) then
+				if type(for_each) ~= "function" then error("surface entrance cut geometry unavailable") end
+				local count = 0
+				for_each(obj, hole_flag, function(a, b, c)
+					include(a:xy()); include(b:xy()); include(c:xy())
+					count = count + 1
+				end)
+				if count == 0 then error("surface entrance cut geometry is empty") end
+			end
+		end end
+		envelopes[anchor] = envelope
+	end
+	return function(anchor, x, y)
+		local b = envelopes[anchor]
+		if not b then return false, "surface entrance has no pending footprint" end
+		local target = { b[1]+x, b[2]+y, b[3], b[4]+x, b[5]+y, b[6] }
+		if #index:Query(target, 2) > 0 then return false, "entrance overlaps settled decoration" end
+		return true
+	end
+end
+
+-- The reference must still hold the native heights it was checked against when surface seating
+-- starts; a freed or overwritten grid reads as flat ground and would accept every vanilla float.
+function TerrainCopy.VerifyNativeHeightReference(map)
+	local references = SuperBigMap.NativeHeightReferences
+	local reference = references and references[map]
+	if not reference or not reference.grid or type(reference.samples) ~= "table" or #reference.samples == 0 then
+		return false, "native height reference unavailable"
+	end
+	for _, sample in ipairs(reference.samples) do
+		local ok, value = pcall(reference.grid.get, reference.grid, sample[1], sample[2])
+		if not ok or value ~= sample[3] then return false, "native height reference changed since the stretch" end
+	end
+	return true
+end
+
+-- Surface seating has compared its rocks with vanilla once this is called; later validations
+-- read the per-rock native evidence stored on each object, never this grid.
+function TerrainCopy.ReleaseNativeHeightReference(map)
+	local references = SuperBigMap.NativeHeightReferences
+	local reference = references and references[map]
+	if not reference then return end
+	references[map] = nil
+	if reference.grid and type(reference.grid.free) == "function" then pcall(reference.grid.free, reference.grid) end
+end

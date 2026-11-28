@@ -18,10 +18,72 @@ if type(SuperBigMap) ~= "table" then
 end
 
 local Engine = {}
+-- Capture the module environment and immutable access primitives, not any
+-- engine values. Every lookup still reads the live table (including map
+-- shadows and rebound class predicates), without two sandbox fallbacks per
+-- call merely to resolve rawget and _G again.
+local type, pcall, rawget, _G = type, pcall, rawget, _G
+local math,table=math,table
+local tonumber,tostring,pairs,ipairs=tonumber,tostring,pairs,ipairs
 
--- Read a global by name without invoking metatables.
+-- The game's sandbox rawget falls through to native globals, except when this
+-- mod has published a temporary raw shadow. MainMap/MainCity shadows from the
+-- source-generation transaction can survive LoadGame, while Maps owns the NEW
+-- live objects. Never return a released map to passage/lifecycle consumers.
 function Engine.Global(name)
+	if name=="MainMap" or name=="MainCity" then
+		local map,maps=rawget(_G,"MainMap"),rawget(_G,"Maps")
+		if type(maps)=="table" then
+			if type(map)~="table" or maps[map.slot]~=map then map=maps[1] end
+			-- A still-live temporary source retains its published identity. This is
+			-- not an unconditional slot-1 override during native source generation.
+			if type(map)=="table" then
+				if name=="MainMap" then return map end
+				if map.City then return map.City end
+			end
+		end
+	end
 	return rawget(_G, name)
+end
+
+-- 1.1 stores map environments in GameStates and exposes GetEnvironment on
+-- MapDataPreset. Ask that accessor first; legacy/custom mapdata can still carry
+-- Environment. Do not write the removed property or cache mutable map metadata.
+function Engine.MapDataEnvironment(mapdata)
+	if type(mapdata) ~= "table" then return nil end
+	if type(mapdata.GetEnvironment) == "function" then
+		return mapdata:GetEnvironment()
+	end
+	return mapdata.Environment
+end
+
+-- Follow the installed game's wonder footprint API. 1.1 removed
+-- GetEnclosedShape; RandomMapGenerator_Picard now uses the outline shrunk by 2.
+-- The legacy empty-shape fallback remains at the existing consumers.
+function Engine.WonderFlattenShape(entity)
+	local enclosed = Engine.Global("GetEnclosedShape")
+	if type(enclosed) == "function" then return enclosed(entity) end
+	local outline = Engine.Global("GetEntityOutlineShape")
+	local shrink = Engine.Global("ShrinkShape")
+	if type(outline) ~= "function" or type(shrink) ~= "function" then return nil end
+	return shrink(outline(entity), 2)
+end
+
+function Engine.WonderFlattenOuter()
+	if type(Engine.Global("GetEnclosedShape")) == "function" then
+		return Engine.Global("g_NCF_FlatOuter")
+	end
+	local constants = Engine.Global("const")
+	local hex = constants and constants.HexSize
+	return type(hex) == "number" and hex + hex / 2 or nil
+end
+
+-- Landscaping ownership moved from GameVar to MapVar in 1.1. Do not finish
+-- a provisional passage on CurrentMap: its explicit owning map may be offscreen.
+function Engine.FinishLandscape(map, mark)
+	local finish = Engine.Global("LandscapeFinish")
+	if map and type(map.Landscapes) == "table" then return finish(map, mark) end
+	return finish(mark)
 end
 
 -- pcall wrapper that returns the result(s) on success, nil on failure. Returns up to
@@ -98,6 +160,82 @@ function Engine.IsKindOf(obj, class)
 	end
 	return false
 end
+
+-- Native list negatives can avoid repeated protected scalar queries. Capture
+-- identities only to qualify the known native pair; never cache class results.
+local canonical_single_kind = Engine.IsKindOf
+local canonical_safe_call = Engine.SafeCall
+local native_single_kind = Engine.Global("IsKindOf")
+local native_many_kinds = Engine.Global("IsKindOfClasses")
+-- debug is intentionally unavailable in the mod sandbox. Use the standard
+-- serialization distinction instead: Lua functions dump, native C functions
+-- do not. Verify both sides once; an unavailable/unexpected protocol disables
+-- batching rather than changing the sandbox or assuming a function is native.
+local string_api = Engine.Global("string")
+local function_dump = type(string_api) == "table" and string_api.dump
+local native_dump_error
+if type(function_dump) == "function" then
+	local lua_ok, lua_bytes = pcall(function_dump, function() return true end)
+	local native_ok, native_error = pcall(function_dump, pcall)
+	if lua_ok and type(lua_bytes) == "string" and not native_ok and type(native_error) == "string" then
+		native_dump_error = native_error
+	end
+end
+local function IsNativeClassPrimitive(fn)
+	if type(fn) ~= "function" or not native_dump_error then return false end
+	local ok, value = pcall(function_dump, fn)
+	return not ok and value == native_dump_error
+end
+local native_kind_pair = IsNativeClassPrimitive(native_single_kind)
+	and IsNativeClassPrimitive(native_many_kinds)
+local unpack_kind_list = table.unpack or unpack
+local canonical_first_kind
+
+-- A scoped negative proof for callers that otherwise ask several overlapping
+-- native class lists in succession. No object/class result is cached. Custom
+-- or rebound predicates cannot qualify, and a failed query is never a proof.
+function Engine.ExcludesKinds(obj, classes, single_kind)
+	if native_kind_pair and canonical_first_kind and Engine.FirstKindOf==canonical_first_kind
+		and type(obj)=="table" and #classes>0 and #classes<=64
+		and single_kind==canonical_single_kind and Engine.IsKindOf==canonical_single_kind
+		and Engine.SafeCall==canonical_safe_call
+		and rawget(_G,"IsKindOf")==native_single_kind
+		and rawget(_G,"IsKindOfClasses")==native_many_kinds
+		and type(unpack_kind_list)=="function" then
+		local ok,value=pcall(native_many_kinds,obj,unpack_kind_list(classes))
+		return ok and (value==false or value==nil)
+	end
+	return false
+end
+
+-- Return the first matching list entry and the scalar predicate's value.
+-- A negative native result is final only while every qualified identity is live.
+-- Positive/failed native queries, custom helpers and rebinding retain the exact
+-- original ordered scalar calls (including the last false/nil return value).
+function Engine.FirstKindOf(obj, classes, single_kind)
+	single_kind = single_kind or Engine.IsKindOf
+	if native_kind_pair and type(obj) == "table" and #classes > 0
+		and single_kind == canonical_single_kind
+		and Engine.IsKindOf == canonical_single_kind
+		and Engine.SafeCall == canonical_safe_call
+		and rawget(_G, "IsKindOf") == native_single_kind
+		and rawget(_G, "IsKindOfClasses") == native_many_kinds
+		and type(unpack_kind_list) == "function" and #classes <= 64 then
+		-- 1.1's table overload pushes each list entry inside the C function without
+		-- reserving enough Lua stack space. Its documented varargs overload lets
+		-- Lua reserve the argument stack before entering C. Keep large/custom lists
+		-- on the ordered scalar path instead of risking an unpack limit.
+		local ok, value = pcall(native_many_kinds, obj, unpack_kind_list(classes))
+		if ok and (value == false or value == nil) then return nil, false end
+	end
+	local last_value
+	for i = 1, #classes do
+		last_value = single_kind(obj, classes[i])
+		if last_value then return classes[i], last_value end
+	end
+	return nil, last_value
+end
+canonical_first_kind = Engine.FirstKindOf
 
 -- Best-effort world position of an object: GetPos, then visual-position fallbacks.
 -- Returns a point, or false when no position is resolvable.

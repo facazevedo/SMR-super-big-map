@@ -341,22 +341,23 @@ local function PatchOverviewCamera()
 	-- environment-specific vanilla calculator immediately.
 	original_calc_overview_camera_pos = current
 
+	-- Retained wrappers must keep their own predecessor across map environments.
 	local wrapper
 	wrapper = function(angle, map)
 		-- Vanilla must own every camera calculation while its temporary source map is
 		-- public. Resolving that source to MainMap here would feed expanded geometry
 		-- into a vanilla-map camera call and recreate the stale startup framing.
 		if CameraMigrationActive() or IsTemporaryVanillaSource(map) then
-			return original_calc_overview_camera_pos(angle, map)
+			return current(angle, map)
 		end
 		local resolved = ResolveLiveMap(map)
 		-- Non-mod map: hand back the engine's vanilla framing untouched (do not even
 		-- override the view angle), so overview is exactly vanilla there.
 		if not IsModMap(resolved) then
-			return original_calc_overview_camera_pos(angle, map)
+			return current(angle, map)
 		end
 		angle = OverviewAngle(angle)
-		local pos, lookat = original_calc_overview_camera_pos(angle, map)
+		local pos, lookat = current(angle, map)
 		map = resolved
 		if not pos or not lookat or not map then
 			return pos, lookat
@@ -537,7 +538,7 @@ end
 -- recreate only missing decals, then run the patched vanilla show helper.
 local function EnsureSurfaceSectorGridVisible(map, source)
 	map = ResolveLiveMap(map)
-	if not IsModMap(map) or not map.mapdata or map.mapdata.Environment ~= "Surface" then
+	if not IsModMap(map) or not map.mapdata or Engine.MapDataEnvironment(map.mapdata) ~= "Surface" then
 		return false
 	end
 	local city = map.City
@@ -700,7 +701,7 @@ function OverviewCamera.EnterAfterSurfaceUndergroundSwitch(map, source)
 	map = ResolveLiveMap(map)
 	local ready = CameraDestinationStatus(map, true)
 	if not ready then return false end
-	local environment = map and map.mapdata and map.mapdata.Environment
+	local environment = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	if environment ~= "Surface" and environment ~= "Underground" then return false end
 	if environment == "Underground"
 		and map.mapdata.IsAllowedToEnterOverview ~= true then return false end

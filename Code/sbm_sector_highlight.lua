@@ -38,95 +38,6 @@ local function SectorInteractionAudit(event, data, map)
 	end
 end
 
--- The stretched image of vanilla's initial reveal is wider than one final 20x20
--- sector.  The parity pipeline deliberately keeps those spawned objects alive, but
--- that must not make their overview badges disclose resources in final sectors that
--- are still unexplored.  Gate only resource/anomaly/effect badges here; underground
--- entrance signs are a separate class and intentionally remain visible.
-local function ApplyOverviewResourceScanGate(map, overview_active, reason)
-	map = map or Engine.Global("CurrentMap")
-	if not map or type(map.MapForEach) ~= "function" or not IsModMap(map) then
-		return false, { reason = "map unavailable or not expanded" }
-	end
-	if type(map.mapdata) == "table" and map.mapdata.Environment == "Underground" then
-		return false, { reason = "underground uses proximity reveal" }
-	end
-	if overview_active == nil then
-		local is_overview = Engine.Global("IsOverviewMode")
-		overview_active = type(is_overview) == "function"
-			and Engine.SafeCall(is_overview) == true
-	end
-
-	local city = map.City
-	local get_sector = Engine.Global("GetMapSectorXY")
-	local is_valid = Engine.Global("IsValid")
-	if not city or type(get_sector) ~= "function" then
-		return false, { reason = "sector lookup unavailable" }
-	end
-
-	local signs_visible = Engine.Global("g_SignsVisible") ~= false
-	local icons_visible = Engine.Global("g_ResourceIconsVisible") ~= false
-	local stats = { hidden = 0, shown = 0, restored = 0, unresolved = 0 }
-	local function valid(obj)
-		return obj and (type(is_valid) ~= "function" or Engine.SafeCall(is_valid, obj) == true)
-	end
-	local function set_visible(obj, visible)
-		if type(obj.SetVisible) ~= "function" then return false end
-		return pcall(obj.SetVisible, obj, visible) == true
-	end
-	local function restore_normal_visibility(obj)
-		if rawget(obj, "SuperBigMapOverviewHiddenUntilScan") ~= true then return end
-		obj.SuperBigMapOverviewHiddenUntilScan = nil
-		if type(obj.PickVisibilityState) == "function" then
-			pcall(obj.PickVisibilityState, obj)
-		else
-			set_visible(obj, obj.revealed ~= false and signs_visible and icons_visible)
-		end
-		stats.restored = stats.restored + 1
-	end
-	-- always_gate: TerrainDeposit (concrete/regolith) is not an ExplorableObject, so
-	-- vanilla never scan-gates it and it would otherwise disclose outer-ring resources
-	-- before the sector is revealed. Gate it in and out of overview; subsurface badges
-	-- keep the existing overview-only behaviour driven by their own reveal state.
-	local function gate_badge(obj, always_gate)
-		if not valid(obj) then return end
-		if overview_active ~= true and always_gate ~= true then
-			restore_normal_visibility(obj)
-			return
-		end
-		local pos = Engine.ObjectPos(obj)
-		if not pos or type(pos.xy) ~= "function" then
-			stats.unresolved = stats.unresolved + 1
-			return
-		end
-		local x, y = pos:xy()
-		local ok, sector = pcall(get_sector, city, x, y)
-		if not ok or type(sector) ~= "table" then
-			stats.unresolved = stats.unresolved + 1
-			return
-		end
-		if sector.status == "unexplored" then
-			obj.SuperBigMapOverviewHiddenUntilScan = true
-			if set_visible(obj, false) then stats.hidden = stats.hidden + 1 end
-			return
-		end
-		obj.SuperBigMapOverviewHiddenUntilScan = nil
-		if set_visible(obj, obj.revealed ~= false and signs_visible) then
-			stats.shown = stats.shown + 1
-		end
-	end
-
-	pcall(map.MapForEach, map, "map", "SubsurfaceDeposit", gate_badge)
-	pcall(map.MapForEach, map, "map", "TerrainDeposit", function(obj)
-		gate_badge(obj, true)
-	end)
-	if stats.hidden > 0 or stats.restored > 0 or stats.unresolved > 0 then
-		stats.overview = tostring(overview_active == true)
-		stats.reason = tostring(reason or "unspecified")
-		SectorInteractionAudit("OVERVIEW_RESOURCE_SCAN_GATE", stats, map)
-	end
-	return true, stats
-end
 
 local function SectorDiagnosticData(sector, data)
 	data = type(data) == "table" and data or {}
@@ -280,7 +191,6 @@ local function EnsureEntranceVisualsReady(map, overview_active, reason)
 		Engine.SafeCall(terrain_copy.RestoreEntranceBadgePositions, map,
 			"entrance visual readiness: " .. tostring(reason or "unspecified"))
 	end
-	ApplyOverviewResourceScanGate(map, overview_active, reason)
 	return stats.failed_calls == 0, stats
 end
 
@@ -308,7 +218,7 @@ local function Install()
 		local uicity = Engine.Global("UICity")
 		if not uicity then return false end
 		local ok, map = pcall(function() return uicity:GetMap() end)
-		return ok and IsModMap(map) and map.mapdata and map.mapdata.Environment == "Underground"
+		return ok and IsModMap(map) and map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 	end
 
 	-- Underground sectors remain as an INVISIBLE data grid so cursor lookup, sector names, and
@@ -385,10 +295,18 @@ local function Install()
 						end
 					end
 				end
+				-- The percentage would tell how much open cave a dark sector holds, so it waits until
+				-- about half of the sector's reachable ground has been lit (sbm_underground_survey).
+				local survey = SuperBigMap.UndergroundSurvey
+				local surveyed = not (survey and type(survey.ShowsBuildableArea) == "function")
+					or survey.ShowsBuildableArea(sector) ~= false
 				local old = self.rollover_context_cache
 				self.rollover_context_cache = {
 					RolloverTitle = T_fn{4063, "Sector <u(display_name)>", sector},
-					RolloverText = T_fn{4051, "Buildable area: <em><percent(number)></em>", number = ratio},
+					RolloverText = surveyed
+						and T_fn{4051, "Buildable area: <em><percent(number)></em>", number = ratio}
+						or untranslated(type(survey.UnknownBuildableText) == "function"
+							and survey.UnknownBuildableText() or survey.UNKNOWN_TEXT),
 					RolloverAnchor = "smart",
 				}
 				return self.rollover_context_cache, old
@@ -425,7 +343,7 @@ local function Install()
 			local underground = false
 			if (SuperBigMap.Config or {}).UNDERGROUND_EXPLORATION_UI == true then
 				underground = ok_map and IsModMap(map)
-					and map.mapdata and map.mapdata.Environment == "Underground"
+					and map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 			end
 			-- UNDERGROUND: the shipped underground UI draws no sector grid, but the decal
 			-- population must still exist one-per-sector exactly as vanilla creates it, so the
@@ -471,6 +389,25 @@ local function Install()
 			return r1, r2
 		end
 	end
+	-- Discover only start objects waiting in this sector. Keep this synchronous:
+	-- SectorScanned notifications run on game time and can be delayed while paused.
+	-- No whole-map visibility pass is needed now that discovery starts correctly.
+	if map_sector_class and type(map_sector_class.Scan) == "function" then
+		local original_sector_scan = State.original_map_sector_scan or map_sector_class.Scan
+		State.original_map_sector_scan = original_sector_scan
+		map_sector_class.Scan = function(self, ...)
+			local status_before = self.status
+			local r1, r2 = original_sector_scan(self, ...)
+			if self.status ~= status_before and self.status ~= "unexplored" then
+				local ok_map, map = pcall(function() return self:GetMap() end)
+				map = ok_map and map or Engine.Global("CurrentMap")
+				if IsModMap(map) then
+					SuperBigMap.DepositRules.RestorePendingSurfaceDiscovery(map, self)
+				end
+			end
+			return r1, r2
+		end
+	end
 	if map_sector_class and type(map_sector_class.QueueForExploration) == "function" then
 		local original_queue = State.original_sector_queue_for_exploration or map_sector_class.QueueForExploration
 		State.original_sector_queue_for_exploration = original_queue
@@ -481,7 +418,7 @@ local function Install()
 			local queue = self.city and self.city.ExplorationQueue
 			local before_count = type(queue) == "table" and #queue or nil
 			if (SuperBigMap.Config or {}).UNDERGROUND_EXPLORATION_UI == true then
-				if ok_map and IsModMap(map) and map.mapdata and map.mapdata.Environment == "Underground" then
+				if ok_map and IsModMap(map) and map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground" then
 					if debug_enabled then
 						SectorInteractionAudit("QUEUE_BLOCKED_UNDERGROUND", SectorDiagnosticData(self, {
 							queue_before = tostring(before_count),
@@ -504,47 +441,92 @@ local function Install()
 	end
 
 
-	-- Off-map cursor test (both maps): GetTerrainCursor clamps to the terrain edge. Rely only on
-	-- GameToScreen's explicit validity result. Comparing the projected terrain point to the mouse
-	-- is not valid over relief in the overview camera: test_grid showed valid sectors diverging by
-	-- 50-193 pixels, which suppressed their highlight and made them impossible to scan.
-	local function CursorOffMap()
-		local gtc, g2s = Engine.Global("GetTerrainCursor"), Engine.Global("GameToScreen")
-		local data = {
-			get_terrain_cursor = tostring(gtc),
-			game_to_screen = tostring(g2s),
-		}
-		if type(gtc) ~= "function" or type(g2s) ~= "function" then
-			data.reason = "cursor API unavailable"
+	-- Off-map cursor test (surface and underground). GetTerrainCursor clamps to the terrain edge,
+	-- and the sector lookup clamps to the edge sector, so both report a sector for a cursor in the
+	-- void beyond the map. A clamped point also projects back on screen, which made the previous
+	-- GameToScreen test always pass (owner 2026-10-03: "if the cursor is pointing outside the map,
+	-- no sector should be selected"). Cast the real mouse ray instead: off the map when it misses
+	-- the terrain or lands outside the sector grid (measured at 15S67E: every point beyond the
+	-- edge missed, and the bottom screen row hit 2-5 m outside the grid).
+	local function CursorOffMap(map, screen_pt)
+		local data = { screen_pt = tostring(screen_pt) }
+		local camera_tbl, s2g = Engine.Global("camera"), Engine.Global("ScreenToGame")
+		local terrain_tbl, is_point = Engine.Global("terrain"), Engine.Global("IsPoint")
+		if type(is_point) ~= "function" or not is_point(screen_pt) then
+			data.reason = "no mouse position (gamepad or forced selection)"
 			return false, data
 		end
-		local ok_c, cur = pcall(gtc)
-		data.terrain_cursor_ok = tostring(ok_c)
-		data.terrain_cursor = tostring(cur)
-		if not ok_c or not cur then
-			data.reason = "terrain cursor unavailable"
+		if type(camera_tbl) ~= "table" or type(camera_tbl.GetEye) ~= "function" or type(s2g) ~= "function"
+			or type(terrain_tbl) ~= "table" or type(terrain_tbl.IntersectRay) ~= "function" or not map then
+			data.reason = "ray API unavailable"
 			return false, data
 		end
-		local ok_w, world_x, world_y, world_z = pcall(function()
-			return cur:x(), cur:y(), cur:z()
+		local precision = 128
+		-- Vanilla also hovers while the overview dialog is still opening (SetFocus on open, the
+		-- interface restore after a load), before the camera has an eye; the engine logs an error
+		-- for an invalid ray even under pcall, so test only once both ends of the ray exist.
+		local ok_eye, eye = pcall(camera_tbl.GetEye)
+		local ok_far, far = pcall(s2g, screen_pt, precision)
+		local function valid(pt) return pt and (type(pt.IsValid) ~= "function" or pt:IsValid()) end
+		if not ok_eye or not ok_far or not valid(eye) or not valid(far) then
+			data.reason = "camera not ready"
+			return false, data
+		end
+		local ok, hit = pcall(function()
+			return terrain_tbl.IntersectRay(map, eye, eye + (far - eye * precision))
 		end)
-		if ok_w then
-			data.terrain_cursor_x = tostring(world_x)
-			data.terrain_cursor_y = tostring(world_y)
-			data.terrain_cursor_z = tostring(world_z)
-		end
-		local ok_s, a, b = pcall(g2s, cur)
-		data.game_to_screen_ok = tostring(ok_s)
-		data.game_to_screen_primary = tostring(a)
-		data.game_to_screen_secondary = tostring(b)
-		if not ok_s then
-			data.reason = "GameToScreen failed"
+		data.ray_ok = tostring(ok)
+		if not ok then
+			data.reason = "ray failed: " .. tostring(hit)
 			return false, data
 		end
-		local off_map = a == false
-		data.off_map = tostring(off_map)
-		data.reason = off_map and "terrain projection explicitly invalid" or "terrain projection valid"
-		return off_map, data
+		if not hit then
+			data.reason = "mouse ray misses the terrain"
+			return true, data
+		end
+		data.hit = tostring(hit)
+		local sectors = map.City and map.City.MapSectors
+		local first = sectors and sectors[1] and sectors[1][1]
+		local last_col = sectors and sectors[#sectors]
+		local last = last_col and last_col[#last_col]
+		if not (first and first.area and last and last.area) then
+			data.reason = "sector grid unavailable"
+			return false, data
+		end
+		local x, y = hit:x(), hit:y()
+		local inside = x >= first.area:minx() and y >= first.area:miny()
+			and x < last.area:maxx() and y < last.area:maxy()
+		data.reason = inside and "mouse ray hits the sector grid" or "mouse ray lands outside the sector grid"
+		return not inside, data
+	end
+
+	local function ViewedMap()
+		local uicity = Engine.Global("UICity")
+		local ok_map, viewed_map = pcall(function() return uicity and uicity:GetMap() end)
+		return ok_map and viewed_map or Engine.Global("CurrentMap")
+	end
+
+	-- Vanilla's click handler looks the sector up again from the clamped terrain cursor, so a click
+	-- beyond the edge would queue (left) or unqueue (right) the edge sector. Off the map, keep the
+	-- unit-command handling and vanilla's "no sector" exits; right-click still leaves scan mode.
+	local original_mouse_down = State.original_overview_mouse_button_down or overview_class.OnMouseButtonDown
+	State.original_overview_mouse_button_down = original_mouse_down
+	if type(original_mouse_down) == "function" then
+		overview_class.OnMouseButtonDown = function(self, pt, button, ...)
+			local map = ViewedMap()
+			if not IsModMap(map) or not (button == "L" or (button == "R" and not self.scan_mode))
+				or not CursorOffMap(map, pt) then
+				return original_mouse_down(self, pt, button, ...)
+			end
+			local unit_dialog = Engine.Global("UnitDirectionModeDialog")
+			local result = unit_dialog and type(unit_dialog.OnMouseButtonDown) == "function"
+				and unit_dialog.OnMouseButtonDown(self, pt, button, ...)
+			local queue_available = Engine.Global("IsExplorationAvailable_Queue")
+			if type(queue_available) == "function" and not queue_available(Engine.Global("UICity")) then
+				return
+			end
+			if result == "break" then return result end
+		end
 	end
 
 	overview_class.SelectSector = function(self, sector, rollover_pos, forced, ...)
@@ -552,15 +534,14 @@ local function Install()
 		-- visual handling in a vanilla game.  Delegating at the first instruction makes
 		-- the wrapper observationally equivalent to the unmodified class method.
 		local uicity = Engine.Global("UICity")
-		local ok_map, viewed_map = pcall(function() return uicity and uicity:GetMap() end)
-		viewed_map = ok_map and viewed_map or Engine.Global("CurrentMap")
+		local viewed_map = ViewedMap()
 		if not IsModMap(viewed_map) then
 			return original_select_sector(self, sector, rollover_pos, forced, ...)
 		end
 		local input_sector = sector
 		local off_map, cursor_data = false, { reason = "forced selection; cursor test skipped" }
 		if not forced then
-			off_map, cursor_data = CursorOffMap()
+			off_map, cursor_data = CursorOffMap(viewed_map, rollover_pos)
 		end
 		-- Suppress highlight + tooltip when the mouse is off the map (mouse-driven calls only;
 		-- a `forced` selection e.g. overview exit_to has no meaningful cursor).
@@ -581,6 +562,12 @@ local function Install()
 			pcall(function() self:EnsureSectorObjPresent() end)
 		end
 		local r1, r2 = original_select_sector(self, sector, rollover_pos, forced, ...)
+		if input_sector and sector == false then
+			-- Vanilla hides the highlight but remembers the last sector id, and only redraws when
+			-- the id changes: forget it so returning to that sector highlights it again.
+			self.sector_id = false
+			self.current_sector = false
+		end
 		if SectorInteractionEnabled() then
 			local signature = tostring(viewed_map) .. ":" .. tostring(input_sector and input_sector.id)
 				.. ":" .. tostring(off_map) .. ":" .. tostring(forced)
@@ -653,21 +640,6 @@ local function Install()
 				local map = Engine.Global("CurrentMap")
 				EnsureEntranceVisualsReady(map, true,
 					"OverviewModeDialog.ScaleSmallObjects(up)")
-				-- Vanilla performs ScaleSmallObjects in its own real-time thread.  Run once
-				-- after that thread has applied visibility so time=0 deposit spawns cannot
-				-- re-show an unexplored resource badge after the synchronous gate above.
-				if map and type(map.CreateRealTimeThread) == "function" then
-					pcall(map.CreateRealTimeThread, map, function()
-						local sleep = Engine.Global("Sleep")
-						local delay = math.max(1, tonumber(time) or 0) + 33
-						if type(sleep) == "function" then pcall(sleep, delay) end
-						local is_overview = Engine.Global("IsOverviewMode")
-						if type(is_overview) == "function" and Engine.SafeCall(is_overview) == true then
-							EnsureEntranceVisualsReady(map, true,
-								"OverviewModeDialog.ScaleSmallObjects(up) deferred")
-						end
-					end)
-				end
 			end
 			return r
 		end
@@ -683,7 +655,6 @@ local SectorHighlight = {}
 
 SectorHighlight.Install = Install
 SectorHighlight.EnsureEntranceVisualsReady = EnsureEntranceVisualsReady
-SectorHighlight.ApplyOverviewResourceScanGate = ApplyOverviewResourceScanGate
 
 function SectorHighlight.ApplyModBehavior()
 	Install()
@@ -694,6 +665,9 @@ function SectorHighlight.RestoreVanillaBehavior()
 	local overview_class = ClassTable("OverviewModeDialog")
 	if overview_class and State and type(State.original_overview_select_sector) == "function" then
 		overview_class.SelectSector = State.original_overview_select_sector
+	end
+	if overview_class and State and type(State.original_overview_mouse_button_down) == "function" then
+		overview_class.OnMouseButtonDown = State.original_overview_mouse_button_down
 	end
 	if overview_class and State and type(State.original_overview_generate_rollover) == "function" then
 		overview_class.GenerateSectorRolloverContext = State.original_overview_generate_rollover
@@ -713,12 +687,17 @@ function SectorHighlight.RestoreVanillaBehavior()
 	if map_sector_class and State and type(State.original_map_sector_set_scan_fx) == "function" then
 		map_sector_class.SetScanFx = State.original_map_sector_set_scan_fx
 	end
+	if map_sector_class and State and type(State.original_map_sector_scan) == "function" then
+		map_sector_class.Scan = State.original_map_sector_scan
+	end
 	if State then
 		State.original_overview_select_sector = nil
 		State.original_overview_generate_rollover = nil
+		State.original_overview_mouse_button_down = nil
 		State.original_sector_queue_for_exploration = nil
 		State.original_map_sector_update_decal = nil
 		State.original_map_sector_set_scan_fx = nil
+		State.original_map_sector_scan = nil
 		State.scale_small_objects_wrapper = nil
 		State.original_scale_small_objects = nil
 		State.overview_highlight_patch_version = nil

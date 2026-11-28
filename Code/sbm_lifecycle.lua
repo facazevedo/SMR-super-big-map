@@ -18,17 +18,6 @@ SuperBigMap.State = SuperBigMap.State or {}
 local Engine = SuperBigMap.Engine
 local Global = Engine.Global
 local SafeCall = Engine.SafeCall
-
--- v721 briefly loaded a diagnostic-only elevator wrapper that has not been in either
--- load manifest since v729. A same-process hot reload can still retain that table in
--- the shared global, so restore any old wrappers once before deleting the orphan API.
-local stale_elevator_debug = SuperBigMap.ElevatorDebug
-if type(stale_elevator_debug) == "table"
-	and type(stale_elevator_debug.RestoreVanillaBehavior) == "function" then
-	pcall(stale_elevator_debug.RestoreVanillaBehavior)
-end
-SuperBigMap.ElevatorDebug = nil
-
 local MAIN_MENU_GUARD_VERSION = 8
 local InstallRestoreInGameInterfaceGuard
 local UninstallRestoreInGameInterfaceGuard
@@ -43,6 +32,9 @@ local function LoadingLifecycle(event, map, data)
 		or map.SuperBigMapExpanded == true or map.SuperBigMapDesiredWidthTiles ~= nil
 		or map.SuperBigMapVanillaSourceMigration == true)
 	if not expansion_related and SuperBigMap.State.vanilla_source_migration_active ~= true then return end
+	if type(diagnostics.CompatibilityMap) == "function" then
+		diagnostics.CompatibilityMap("lifecycle: " .. tostring(event), map)
+	end
 	if event == "ChangingMap after expansion allocation plan"
 		and type(diagnostics.LoadingStart) == "function" then
 		diagnostics.LoadingStart("expanded map allocation", map, data)
@@ -52,16 +44,18 @@ local function LoadingLifecycle(event, map, data)
 	diagnostics.LoadingStep("lifecycle: " .. tostring(event), data, map)
 end
 
--- Register an OnMsg handler at most ONCE per message per session, even across mod
--- hot-reloads. Engine.ChainOnMsg CHAINS (wraps the previous handler), so a mid-game
--- reload -- which re-executes this module -- would otherwise STACK our handlers and run
--- each event 2x, 3x, ... That double-ran the map-change handlers and tripped the engine's
--- re-entrancy assert (not IsChangingMap()) in DoneGame during pre-game generation. The
--- guard flag lives in State, which persists across reloads, so re-execution is a no-op.
--- (Handlers delegate to SuperBigMap.<module> functions read at call time, so reloaded
--- domain logic still applies even though the handler itself is registered only once.)
+-- Register once per engine message registry, not once per process. A full Lua reload
+-- recreates cthreads.lua's private registry, but the mod environment/State survives.
+-- Its OnMsg/Msg sandbox proxies also survive, so neither proxy identifies the registry.
+-- GetStaticMsgNames is recreated alongside that registry and is its public epoch token.
+-- Re-executing just this module keeps the same token and must not stack callbacks.
 local function RegisterOnce(message_name, handler)
 	local State = SuperBigMap.State
+	local registry = Global("GetStaticMsgNames") or Global("OnMsg")
+	if State.registered_msg_registry ~= registry then
+		State.registered_msgs = {}
+		State.registered_msg_registry = registry
+	end
 	State.registered_msgs = State.registered_msgs or {}
 	State.msg_handlers = State.msg_handlers or {}
 	-- Always replace the delegated body, even when the engine-facing wrapper was already
@@ -120,7 +114,7 @@ local function ApplyUndergroundDarknessState(map)
 	local hr = Global("hr")
 	if type(hr) ~= "table" then return false end
 	local State = SuperBigMap.State
-	local environment = map and map.mapdata and map.mapdata.Environment
+	local environment = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	local should_reveal = State.expansion_session_active == true and IsModMap(map)
 		and environment == "Underground"
 		and ((SuperBigMap.Config or {}).UNDERGROUND_REVEAL_ALL_DARKNESS == true
@@ -130,16 +124,31 @@ local function ApplyUndergroundDarknessState(map)
 	-- vanilla UpdateRevealDarkness(map), not by whichever process-global value happened to be live.
 	State.original_enable_darkness_reveal = nil
 	State.original_enable_darkness_reveal_captured = nil
+	local darkness = SuperBigMap.UndergroundDarkness
+	local complete = false
 	if should_reveal then
 		hr.EnableDarknessReveal = 0
 	else
 		local update_reveal = Global("UpdateRevealDarkness")
 		if map and type(update_reveal) == "function" then
 			SafeCall(update_reveal, map)
+			-- Expanded undergrounds use the complete strength with the reflection marks on
+			-- (sbm_underground_darkness); every other map keeps vanilla's value with the marks off.
+			if environment == "Underground" and darkness and type(darkness.ApplyForMap) == "function"
+				and tonumber(hr.EnableDarknessReveal) == darkness.VANILLA_STRENGTH then
+				local strength = SafeCall(darkness.ApplyForMap, map, environment, IsModMap(map))
+				if strength == darkness.COMPLETE_STRENGTH then
+					hr.EnableDarknessReveal = strength
+					complete = true
+				end
+			end
 		else
 			-- No gameplay map means no underground darkness reveal.
 			hr.EnableDarknessReveal = 0
 		end
+	end
+	if not complete and darkness and type(darkness.SetMarking) == "function" then
+		SafeCall(darkness.SetMarking, false)
 	end
 	LoadingLifecycle("UndergroundDarknessState", map, {
 		environment = tostring(environment), before = tostring(before),
@@ -466,7 +475,7 @@ function Lifecycle.Apply(map, rebuild, skip_buildable_rebuild)
 		SafeCall(elevator_button.Show)
 	end
 	ApplyUndergroundDarknessState(map)
-	if map.mapdata and map.mapdata.Environment == "Underground"
+	if map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 		and map.SuperBigMapUndergroundStretchDone == true
 		and (SuperBigMap.Config or {}).UNDERGROUND_REVEAL_ALL_ENRICHMENTS_FOR_TESTING == true then
 		local deposits = SuperBigMap.DepositRules
@@ -479,7 +488,7 @@ end
 
 local function StretchEligibleForDeferredBounds(map)
 	local config = SuperBigMap.Config or {}
-	local env = map and map.mapdata and map.mapdata.Environment
+	local env = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	local desired = map and map.SuperBigMapDesiredWidthTiles
 	local generator = map and map.SuperBigMapGeneratorWidthTiles
 	return IsModMap(map)
@@ -489,7 +498,7 @@ end
 
 local function ShouldSkipNewMapBuildableRebuild(map)
 	local config = SuperBigMap.Config or {}
-	local env = map and map.mapdata and map.mapdata.Environment
+	local env = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	local buildable = map and map.buildable
 	return config.OPTIMIZE_POSTLOAD_DEFERRED_BOUNDS == true
 		and config.OPTIMIZE_STRETCH_DEFERRED_REBUILDS == true
@@ -502,9 +511,11 @@ end
 
 -- Install order (dependencies first); restore is the exact reverse.
 local APPLY_ORDER = {
+	"LegacyPathfinder",
 	"PregameToggle",
 	"LoadingUI",
 	"MapGeneration",
+	"ElevatorDebug",
 	"DepositRules",
 	"SectorGrid",
 	"SectorExploration",
@@ -517,9 +528,13 @@ local APPLY_ORDER = {
 	"MapBounds",
 	"RocketRules",
 	"HeatSafety",
+	"UndergroundDarkness",
+	"UndergroundSurvey",
 }
 
 local RESTORE_ORDER = {
+	"UndergroundSurvey",
+	"UndergroundDarkness",
 	"HeatSafety",
 	"RocketRules",
 	"MapBounds",
@@ -532,9 +547,11 @@ local RESTORE_ORDER = {
 	"SectorExploration",
 	"SectorGrid",
 	"DepositRules",
+	"ElevatorDebug",
 	"MapGeneration",
 	"LoadingUI",
 	"PregameToggle",
+	"LegacyPathfinder",
 }
 
 local function run_phase(order, method, skip_module)
@@ -759,7 +776,7 @@ RegisterOnce("PostNewMapLoaded", function(map, mapdata)
 	if HandleModEditorMap() then return end
 	LoadingLifecycle("PostNewMapLoaded", map, { mapdata = tostring(mapdata) })
 	local gen = SuperBigMap.MapGeneration
-	local env = map and map.mapdata and map.mapdata.Environment
+	local env = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	if IsModMap(map) and gen and type(gen.PatchDeferredUndergroundAccess) == "function" then
 		gen.PatchDeferredUndergroundAccess("PostNewMapLoaded:" .. tostring(env or "?"))
 	end
@@ -954,6 +971,20 @@ RegisterOnce("LoadGame", function()
 	if gen and type(gen.RecoverLoadedUndergroundReadiness) == "function" then
 		gen.RecoverLoadedUndergroundReadiness("LoadGame")
 	end
+	-- Presets are freshly loaded, not saved with terrain. Normalize BOTH maps:
+	-- loading an underground save otherwise leaves the offscreen surface with
+	-- vanilla dimensions/border even though its native saved pass grid is full size.
+	for _, loaded in ipairs(Global("LoadedMaps") or {}) do
+		if IsModMap(loaded) then
+			if gen and type(gen.SyncMapDataToGrids) == "function" then gen.SyncMapDataToGrids(loaded) end
+			local bounds = SuperBigMap.MapBounds
+			if bounds and type(bounds.ResetMapDataBounds) == "function" then bounds.ResetMapDataBounds(loaded) end
+		end
+	end
+	local readiness = SuperBigMap.GenerationReadiness
+	if readiness and type(readiness.RecoverLoadedSurfaceDensityFailure) == "function" then
+		readiness.RecoverLoadedSurfaceDensityFailure(Global("MainMap"))
+	end
 	if gen and type(gen.PatchDeferredUndergroundAccess) == "function" then
 		gen.PatchDeferredUndergroundAccess("LoadGame")
 	end
@@ -983,12 +1014,39 @@ RegisterOnce("LoadGame", function()
 			current.SuperBigMapUndergroundStretchFailed = tostring(reseat_result)
 		end
 	end
+	local terrain_copy = SuperBigMap.TerrainCopy
+	if terrain_copy and type(terrain_copy.InitializeUndergroundRubbleRendering) == "function" then
+		terrain_copy.InitializeUndergroundRubbleRendering(current)
+	end
+	local validation=SuperBigMap.DecorationValidation
+	if validation then
+		for _,loaded in ipairs(Global("LoadedMaps") or {}) do
+			if IsModMap(loaded) then validation.Loaded(loaded) end
+		end
+		if IsModMap(current) then validation.Schedule(current,"save load") end
+	end
 	-- Save load preserves the city's MapSectors from save data; if its grid
 	-- size doesn't match what our layout expects (e.g. saved at 10x10 vanilla,
 	-- now expecting 20x20), rebuild here -- now that mapdata is synced to the real size.
 	local sectors = SuperBigMap.SectorExploration
 	if sectors and type(sectors.EnsureSectorsBuilt) == "function" and current then
 		sectors.EnsureSectorsBuilt(current, "LoadGame")
+	end
+	local deposits = SuperBigMap.DepositRules
+	if deposits and type(deposits.RestorePendingSurfaceDiscovery) == "function" then
+		for _, loaded in ipairs(Global("LoadedMaps") or {}) do
+			deposits.RestorePendingSurfaceDiscovery(loaded)
+			-- Older expanded saves predate the explicit commander grant. Repair it
+			-- once; the persisted record prevents re-granting a depleted deposit.
+			if type(deposits.RevealCommanderStartDeposit) == "function" then
+				local granted, reason = deposits.RevealCommanderStartDeposit(loaded, true)
+				-- A developed old colony may have exhausted/obstructed every
+				-- candidate. That must not prevent loading the player's save.
+				if not granted then
+					LoadingLifecycle("commander deposit repair unavailable", loaded, { reason = reason })
+				end
+			end
+		end
 	end
 	-- Re-invalidate so the expanded terrain gets textures painted on. The save preserves the
 	-- type/height grid data but the renderer may not stream textures into the expanded area
@@ -1017,6 +1075,10 @@ RegisterOnce("ConstructionComplete", function(building)
 		gen.ScheduleExpandedElevatorSupplyRepair(map,
 			"ConstructionComplete " .. tostring(building.class))
 	end
+	local elevator_debug = SuperBigMap.ElevatorDebug
+	if elevator_debug and type(elevator_debug.ScheduleAudit) == "function" then
+		elevator_debug.ScheduleAudit(map, "ConstructionComplete " .. tostring(building.class))
+	end
 end)
 
 -- Vanilla remembers selection/overview independently on each city. Capture only a real expanded
@@ -1034,7 +1096,7 @@ RegisterOnce("CurrentMapChange", function(map_slot, map)
 		State.overview_switch_source_environment = nil
 		return
 	end
-	local environment = map and map.mapdata and map.mapdata.Environment
+	local environment = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	if IsModMap(map) and (environment == "Surface" or environment == "Underground") then
 		State.overview_switch_source_map = map
 		State.overview_switch_source_environment = environment
@@ -1071,13 +1133,17 @@ RegisterOnce("CurrentMapChangeDone", function(map_slot, map)
 		map.SuperBigMapSkipNextLifecycleBoundsRebuild = nil
 	end
 	Lifecycle.Apply(map, not defer_rebuild and not skip_final_underground_rebuild)
-	-- Lifecycle.Apply may rebuild passability after the surface generation pipeline has already
-	-- verified its resource footprints. Reassert the exact rover/extractor hexes at this final
-	-- boundary so PassBorder=0 remains true in gameplay even when stock terrain/object processing
-	-- restores a local blocked bit. The audit uses terrain.SetPassability only on a failed live
-	-- footprint; it neither changes heights nor opens unrelated mountain terrain.
+	-- Read-only audit of the outer resource footprints at the generation boundary only. Once the
+	-- surface pipeline has published T1, players build on those hexes, so a failed footprint means
+	-- nothing and re-auditing on every map switch (including after loads) only logged errors (owner
+	-- report 2026-09-26: the "mod problem detected" popup when returning to the surface).
 	local terrain_copy = SuperBigMap.TerrainCopy
-	if IsModMap(map) and map and map.mapdata and map.mapdata.Environment == "Surface"
+	if IsModMap(map) and terrain_copy
+		and type(terrain_copy.InitializeUndergroundRubbleRendering) == "function" then
+		terrain_copy.InitializeUndergroundRubbleRendering(map)
+	end
+	if IsModMap(map) and map and map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Surface"
+		and map.SuperBigMapSurfacePostPipelineRevalidationComplete ~= true
 		and type(map.SuperBigMapOuterResourceTerrainSites) == "table"
 		and terrain_copy and type(terrain_copy.AuditOuterResourceTerrain) == "function" then
 		local call_ok, audit_ok, audit_stats = pcall(
@@ -1135,11 +1201,6 @@ RegisterOnce("CurrentMapChangeDone", function(map_slot, map)
 	local entrance_highlight = SuperBigMap.SectorHighlight
 	if entrance_highlight and type(entrance_highlight.EnsureEntranceVisualsReady) == "function" then
 		SafeCall(entrance_highlight.EnsureEntranceVisualsReady, map, nil, "CurrentMapChangeDone")
-	-- TEMPORARY problem dump (remove with Code/sbm_problem_dump.lua).
-	local dump = SuperBigMap.ProblemDump
-	if dump and type(dump.Run) == "function" then
-		SafeCall(dump.Run, "CurrentMapChangeDone", map or Global("CurrentMap"))
-	end
 	end
 	-- Clear any legacy underground overview decals on a map switch.
 	do
@@ -1158,7 +1219,7 @@ RegisterOnce("CurrentMapChangeDone", function(map_slot, map)
 		local source_environment = State.overview_switch_source_environment
 		State.overview_switch_source_map = nil
 		State.overview_switch_source_environment = nil
-		local target_environment = map and map.mapdata and map.mapdata.Environment
+		local target_environment = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 		local surface_underground_switch = source_map and source_map ~= map
 			and ((source_environment == "Surface" and target_environment == "Underground")
 				or (source_environment == "Underground" and target_environment == "Surface"))
@@ -1178,6 +1239,18 @@ RegisterOnce("CurrentMapChangeDone", function(map_slot, map)
 	-- process-global renderer value to 90. The player-facing map is current again now, so derive
 	-- the final value from it exactly as vanilla does: Surface=0 and Underground=90.
 	ApplyUndergroundDarknessState(ResolveLiveMap(Global("CurrentMap")) or map)
+	-- The game's eye-adaptation reset lands on a pre-scene frame on expanded maps; re-issue it
+	-- once the new map renders (sbm_overview_render).
+	local render = SuperBigMap.OverviewRender
+	if IsModMap(map) and render and type(render.ResyncExposureAfterMapSwitch) == "function" then
+		SafeCall(render.ResyncExposureAfterMapSwitch, map)
+	end
+	local validation=SuperBigMap.DecorationValidation
+	if validation and IsModMap(map) then validation.Schedule(map,"map switch") end
+	local elevator_debug = SuperBigMap.ElevatorDebug
+	if IsModMap(map) and elevator_debug and type(elevator_debug.ScheduleAudit) == "function" then
+		elevator_debug.ScheduleAudit(map, "CurrentMapChangeDone final boundary")
+	end
 end)
 
 -- Already-current recovery never performs an artificial map switch, so it has no
@@ -1214,6 +1287,11 @@ RegisterOnce("SuperBigMapUndergroundSupplyReady", function(map, token_id, reason
 		gen.RebuildExpandedElevatorWaypointChains(map,
 			tostring(reason or "SuperBigMapUndergroundSupplyReady") .. " final geometry")
 	end
+	local elevator_debug = SuperBigMap.ElevatorDebug
+	if elevator_debug and type(elevator_debug.ScheduleAudit) == "function" then
+		elevator_debug.ScheduleAudit(map,
+			tostring(reason or "SuperBigMapUndergroundSupplyReady") .. " final boundary")
+	end
 end)
 
 -- Authoritative, class-agnostic rocket-landing hook: the RocketLanded message fires for
@@ -1230,6 +1308,26 @@ RegisterOnce("RocketLandAttempt", function(rocket)
 	if rockets and type(rockets.OnRocketLandAttempt) == "function" then
 		SafeCall(rockets.OnRocketLandAttempt, rocket)
 	end
+end)
+
+RegisterOnce("BuildingInit", function(obj)
+	if not active() or not obj or obj.class ~= "CaveInRubble" then return end
+	-- AddAreaRubble selects 'falling' and places the object AFTER BuildingInit.
+	-- Inspect its completed initialization, including while the game is paused.
+	CreateRealTimeThread(function()
+		Sleep(1)
+		if not active() or not IsValid(obj) then return end
+		local validation=SuperBigMap.DecorationValidation
+		local map=obj:GetMap()
+		if validation and IsModMap(map) and map.SuperBigMapUndergroundPrepared==true then
+			validation.Run("CaptureGroup",map,{obj})
+		end
+		local terrain_copy = SuperBigMap.TerrainCopy
+		if terrain_copy and type(terrain_copy.InitializeCaveInRendering) == "function" then
+			terrain_copy.InitializeCaveInRendering(obj)
+		end
+		if validation then validation.Schedule(obj:GetMap(),"new cave-in") end
+	end)
 end)
 
 RegisterOnce("RocketLanded", function(rocket)
@@ -1296,6 +1394,10 @@ RegisterOnce("ClassesPostprocess", function()
 	if gen then
 		gen.PatchRandomMapGenerator()
 	end
+	local elevator_debug = SuperBigMap.ElevatorDebug
+	if elevator_debug and type(elevator_debug.ApplyModBehavior) == "function" then
+		SafeCall(elevator_debug.ApplyModBehavior)
+	end
 	local sectors = SuperBigMap.SectorExploration
 	if sectors then
 		sectors.InstallSectorPatch()
@@ -1314,6 +1416,10 @@ RegisterOnce("DataLoaded", function()
 	if gen then
 		gen.PatchRandomMapGenerator()
 	end
+	local elevator_debug = SuperBigMap.ElevatorDebug
+	if elevator_debug and type(elevator_debug.ApplyModBehavior) == "function" then
+		SafeCall(elevator_debug.ApplyModBehavior)
+	end
 	local sectors = SuperBigMap.SectorExploration
 	if sectors then
 		sectors.InstallSectorPatch()
@@ -1324,36 +1430,57 @@ RegisterOnce("SectorScanned", function(status, sector, _old_status)
 	if not active() then
 		return
 	end
-	local sector_map = sector and type(sector.GetMap) == "function"
-		and SafeCall(sector.GetMap, sector) or Global("CurrentMap")
+	-- Engine builds have exposed this message as either (status, sector, old_status) or
+	-- (status, col, row). Only dereference the second argument when it is a sector object.
+	local sector_obj = type(sector) == "table" and sector or nil
+	local event_col = sector_obj and sector_obj.col or sector
+	local event_row = sector_obj and sector_obj.row or _old_status
+	if not sector_obj and type(event_col) == "number" and type(event_row) == "number" then
+		local city = Global("UICity") or Global("MainCity")
+		local sectors_col = city and type(city.MapSectors) == "table" and city.MapSectors[event_col]
+		sector_obj = type(sectors_col) == "table" and sectors_col[event_row] or nil
+	end
+	local sector_map = sector_obj and type(sector_obj.GetMap) == "function"
+		and SafeCall(sector_obj.GetMap, sector_obj) or Global("CurrentMap")
 	if not IsModMap(sector_map) then return end
 	-- Reveal cloned subsurface deposits/anomalies now that their sector is scanned.
 	local deposits = SuperBigMap.DepositRules
 	if deposits and type(deposits.OnSectorScanned) == "function" then
-		deposits.OnSectorScanned(status, sector)
+		deposits.OnSectorScanned(status, sector_obj)
 	end
 	-- Revealing an underground entrance completes a vanilla scenario that may create or refresh
 	-- its sign. Re-assert the exact post-expansion starting XYZ after the reveal has run.
 	local gen = SuperBigMap.MapGeneration
 	if gen and type(gen.RestoreEntranceBadgePositions) == "function" then
 		local map = sector_map
-		if not map and sector and sector.city and type(sector.city.GetMap) == "function" then
-			map = SafeCall(sector.city.GetMap, sector.city)
+		if not map and sector_obj and sector_obj.city and type(sector_obj.city.GetMap) == "function" then
+			map = SafeCall(sector_obj.city.GetMap, sector_obj.city)
 		end
 		SafeCall(gen.RestoreEntranceBadgePositions, map or Global("CurrentMap"), "SectorScanned")
-		-- Concrete/regolith deposits are gated on sector reveal, and the start reveal places
-		-- markers across the whole transformed winner box, which spans more than one
-		-- destination sector. Re-run the gate whenever a sector is scanned so the newly
-		-- revealed ones appear and the still-unexplored neighbours stay hidden.
-		local highlight = SuperBigMap.SectorHighlight
-		if highlight and type(highlight.ApplyOverviewResourceScanGate) == "function" then
-			SafeCall(highlight.ApplyOverviewResourceScanGate,
-				map or Global("CurrentMap"), nil, "SectorScanned")
-		-- TEMPORARY problem dump (remove with Code/sbm_problem_dump.lua).
-		local dump = SuperBigMap.ProblemDump
-		if dump and type(dump.Run) == "function" then
-			SafeCall(dump.Run, "SectorScanned", map or Global("CurrentMap"))
+	end
+	-- RegisterOnce stores one callback per message name, so sector-visual maintenance must share
+	-- this handler with the gameplay work above instead of registering a second SectorScanned body.
+	if editor_active() then return end
+	local sectors = SuperBigMap.SectorExploration
+	if sectors and type(sectors.RepairSectorVisualGeometry) == "function" then
+		local city = Global("UICity") or Global("MainCity")
+		local repairs = sectors.RepairSectorVisualGeometry(city)
+		local orphan_count, _, orphan_samples = 0, 0, "unavailable"
+		if type(sectors.PruneOrphanSectorDecals) == "function" then
+			orphan_count, _, orphan_samples = sectors.PruneOrphanSectorDecals(city, sector_map)
 		end
+		if type(sectors.AuditOverviewGridVisuals) == "function" then
+			sectors.AuditOverviewGridVisuals(city, "SectorScanned", {
+				scanned_status = tostring(status),
+				scanned_col = tostring(event_col),
+				scanned_row = tostring(event_row),
+				repaired_sector_positions = tostring(repairs.sector_positions),
+				repaired_decal_positions = tostring(repairs.decal_positions),
+				repaired_decal_scales = tostring(repairs.decal_scales),
+				repaired_scan_positions = tostring(repairs.scan_positions),
+				pruned_orphan_decals = tostring(orphan_count),
+				pruned_orphan_samples = tostring(orphan_samples),
+			})
 		end
 	end
 end)
@@ -1370,6 +1497,8 @@ local function ReinstallTerrainCriticalPatches(reason)
 		return false
 	end
 	-- The session gate above is intentional even though the hooks are internally map-gated.
+	local legacy = SuperBigMap.LegacyPathfinder
+	if legacy then legacy.ApplyModBehavior() end
 	local bounds = SuperBigMap.MapBounds
 	local bounds_fn = bounds and (bounds.ReinstallGlobalHooks or bounds.ApplyModBehavior)
 	local bounds_ok, bounds_result = false, "module/function unavailable"
@@ -1427,6 +1556,29 @@ RegisterOnce("ClassesBuilt", function()
 	if rockets and type(rockets.ApplyModBehavior) == "function" then
 		SafeCall(rockets.ApplyModBehavior)
 	end
+	local elevator_debug = SuperBigMap.ElevatorDebug
+	if elevator_debug and type(elevator_debug.ApplyModBehavior) == "function" then
+		SafeCall(elevator_debug.ApplyModBehavior)
+	end
+	local survey = SuperBigMap.UndergroundSurvey
+	if survey and type(survey.ApplyModBehavior) == "function" then
+		SafeCall(survey.ApplyModBehavior)
+	end
+end)
+
+-- The engine sends ModUnloadLua just before it unloads a mod's Lua (the mod was disabled or
+-- removed without restarting the game). Leave nothing of the shader override active: switch the
+-- reflection marks off, unmount, and restore vanilla's darkness strength for the current map.
+RegisterOnce("ModUnloadLua", function(mod_id)
+	local own_id = rawget(_G, "CurrentModId") or "SuperBigMap"
+	if mod_id ~= own_id then return end
+	local darkness = SuperBigMap.UndergroundDarkness
+	if darkness and type(darkness.Unmount) == "function" then
+		SafeCall(darkness.Unmount, "mod unloaded")
+	end
+	local update_reveal = Global("UpdateRevealDarkness")
+	local map = Global("CurrentMap")
+	if map and type(update_reveal) == "function" then SafeCall(update_reveal, map) end
 end)
 
 RegisterOnce("ModsReloaded", function()
@@ -1443,6 +1595,14 @@ RegisterOnce("ModsReloaded", function()
 	local gen = SuperBigMap.MapGeneration
 	if gen then
 		gen.PatchRandomMapGenerator()
+	end
+	local elevator_debug = SuperBigMap.ElevatorDebug
+	if elevator_debug and type(elevator_debug.ApplyModBehavior) == "function" then
+		SafeCall(elevator_debug.ApplyModBehavior)
+	end
+	local survey = SuperBigMap.UndergroundSurvey
+	if survey and type(survey.ApplyModBehavior) == "function" then
+		SafeCall(survey.ApplyModBehavior)
 	end
 	local sectors = SuperBigMap.SectorExploration
 	if sectors then
@@ -1551,11 +1711,6 @@ RegisterOnce("MapGenerated", function(map)
 	local entrance_highlight = SuperBigMap.SectorHighlight
 	if mod_map and entrance_highlight and type(entrance_highlight.EnsureEntranceVisualsReady) == "function" then
 		SafeCall(entrance_highlight.EnsureEntranceVisualsReady, map, nil, "MapGenerated-finalized")
-	-- TEMPORARY problem dump (remove with Code/sbm_problem_dump.lua).
-	local dump = SuperBigMap.ProblemDump
-	if dump and type(dump.Run) == "function" then
-		SafeCall(dump.Run, "MapGenerated-finalized", map or Global("CurrentMap"))
-	end
 	end
 	-- The startup OverviewMode message may have fired while exact-vanilla source
 	-- generation owned CurrentMap. Reframe explicitly now that the expanded map and
@@ -1600,34 +1755,6 @@ RegisterOnce("NewHour", function(hour)
 			pruned_orphan_decals = tostring(orphan_count),
 			pruned_orphan_samples = tostring(orphan_samples),
 		})
-	end
-end)
-
-RegisterOnce("SectorScanned", function(status, col, row)
-	if not active() or editor_active() then return end
-	local map = Global("CurrentMap")
-	if not IsModMap(map) then return end
-	local sectors = SuperBigMap.SectorExploration
-	if sectors and type(sectors.RepairSectorVisualGeometry) == "function" then
-		local city = Global("UICity") or Global("MainCity")
-		local repairs = sectors.RepairSectorVisualGeometry(city)
-		local orphan_count, _, orphan_samples = 0, 0, "unavailable"
-		if type(sectors.PruneOrphanSectorDecals) == "function" then
-			orphan_count, _, orphan_samples = sectors.PruneOrphanSectorDecals(city, map)
-		end
-		if type(sectors.AuditOverviewGridVisuals) == "function" then
-			sectors.AuditOverviewGridVisuals(city, "SectorScanned", {
-				scanned_status = tostring(status),
-				scanned_col = tostring(col),
-				scanned_row = tostring(row),
-				repaired_sector_positions = tostring(repairs.sector_positions),
-				repaired_decal_positions = tostring(repairs.decal_positions),
-				repaired_decal_scales = tostring(repairs.decal_scales),
-				repaired_scan_positions = tostring(repairs.scan_positions),
-				pruned_orphan_decals = tostring(orphan_count),
-				pruned_orphan_samples = tostring(orphan_samples),
-			})
-		end
 	end
 end)
 

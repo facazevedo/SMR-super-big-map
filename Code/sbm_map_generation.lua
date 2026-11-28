@@ -58,213 +58,10 @@ local underground_shared_wonder_texture_pins =
 -- so existing call sites are unchanged; only the gen-time TerrainSize below stays local.
 local Engine = SuperBigMap.Engine
 local Global = Engine.Global
+local TryCall = Engine.TryCall
 local SafeCall = Engine.SafeCall
 local Unpack = Engine.Unpack
 local IsKindOfSafe = Engine.IsKindOf
-
--- Default-off optimization-trace API. This must remain above every ordinary map-generation call
--- and outside the lazy-underground config gate. Each entry is the same allocation-free no-op: no
--- path lookup, clock, formatting, console/file I/O, protected call, or RNG can occur. A staged
--- lazy-enabled diagnostic run replaces these methods with the bounded implementation below.
-SuperBigMap.OptimizationTrace = { NOOP_DEFAULT_OFF = true }
-function SuperBigMap.OptimizationTrace.Noop()
-	return false
-end
-SuperBigMap.OptimizationTrace.ConfiguredPath = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.IsActive = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.Start = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.Before = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.After = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.Step = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.Error = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.EarlyReturn = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.Finish = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.Emit = SuperBigMap.OptimizationTrace.Noop
-SuperBigMap.OptimizationTrace.Publish = SuperBigMap.OptimizationTrace.Noop
-
--- Post-T1 diagnostic heartbeat. The staged debugger environment is not the mod environment, so
--- a debugger `_G` value is not visible to an already-installed production wrapper. Installation
--- therefore copies the primitive sink identity into this module closure and publishes only an
--- emitter function. The wrapper passes that emitter down the synchronous materialization stack;
--- a GenerateRandomMap module reload cannot revoke or replace the private capability already on
--- the stack. Ordinary production sees a nil closure local and returns before clock/format/I/O/RNG.
-local DiagnosticHeartbeat = {}
-function DiagnosticHeartbeat.ValidateSink(sink)
-	if type(sink) ~= "table"
-		or sink.schema ~= "smr.ralph.lazy-terminal-failure-sink.v1"
-		or sink.diagnostic_only ~= true
-		or sink.acceptance_timing_eligible ~= false
-		or type(sink.nonce) ~= "string" or sink.nonce == "" or #sink.nonce > 128
-		or type(sink.manifest_sha256) ~= "string"
-		or not sink.manifest_sha256:match("^[0-9a-fA-F]+$")
-		or #sink.manifest_sha256 ~= 64
-		or type(sink.heartbeat_prefix) ~= "string" or sink.heartbeat_prefix == ""
-		or #sink.heartbeat_prefix > 1000
-		or type(sink.bundle_path) ~= "string" or sink.bundle_path == ""
-		or #sink.bundle_path > 1000
-		or type(sink.sentinel_path) ~= "string" or sink.sentinel_path == ""
-		or #sink.sentinel_path > 1000 then
-		return false, "diagnostic sink contract is invalid"
-	end
-	return true
-end
-
-function DiagnosticHeartbeat.Emit(sink, map, phase, edge, fields, write_capability, clock_capability)
-	if not DiagnosticHeartbeat.ValidateSink(sink) then return false end
-	local write = write_capability
-	local clock = clock_capability
-	if type(write) ~= "function" or type(clock) ~= "function" then return false end
-	local now_ok, now = pcall(clock)
-	if not now_ok or type(now) ~= "number" then return false end
-	local function bounded(value, limit)
-		value = tostring(value == nil and "" or value):gsub("[\r\n\t=]+", " ")
-		limit = tonumber(limit) or 160
-		return #value <= limit and value or value:sub(1, limit)
-	end
-	local sequence = (tonumber(sink.heartbeat_sequence) or 0) + 1
-	if sequence > 512 then return false end
-	sink.heartbeat_sequence = sequence
-	if type(sink.heartbeat_started_ms) ~= "number" then sink.heartbeat_started_ms = now end
-	local descriptor
-	local report
-	local surface = map
-	if map and type(map.mapdata) == "table" and map.mapdata.Environment == "Underground" then
-		surface = Global("MainMap")
-	end
-	if surface then
-		descriptor = surface.SuperBigMapLazyUndergroundDescriptor
-		report = surface.SuperBigMapLazyUndergroundFeasibilityReport
-	end
-	local rows = {
-		"schema=smr.sbm.lazy-phase-heartbeat.v1",
-		"sequence=" .. tostring(sequence),
-		"nonce=" .. bounded(sink.nonce, 128),
-		"command_manifest_sha256=" .. sink.manifest_sha256:lower(),
-		"edge=" .. bounded(edge, 16),
-		"phase=" .. bounded(phase, 128),
-		"elapsed_ms=" .. tostring(math.max(0, now - sink.heartbeat_started_ms)),
-		"map_slot=" .. bounded(map and map.slot, 32),
-		"environment=" .. bounded(map and map.mapdata and map.mapdata.Environment, 32),
-		"descriptor_state=" .. bounded(descriptor and descriptor.state, 64),
-		"materialization_attempts=" .. tostring(descriptor and descriptor.materialization_attempts),
-		"generation_count=" .. tostring(descriptor and descriptor.generation_count),
-		"target_z_digest=" .. tostring(descriptor and descriptor.materialization_passage_pad_z_digest),
-		"validation_z_digest=" .. tostring(descriptor and descriptor.validation_z_digest),
-		"reentry_phase=" .. bounded(report and report.persisted_state_materialization_reentry_phase, 96),
-		"reentry_count=" .. tostring(report and report.persisted_state_materialization_reentry_count),
-	}
-	if type(fields) == "table" then
-		local keys = {}
-		for key, value in pairs(fields) do
-			local value_type = type(value)
-			if value_type == "nil" or value_type == "boolean"
-				or value_type == "number" or value_type == "string" then
-				keys[#keys + 1] = key
-			end
-		end
-		table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-		for index = 1, math.min(#keys, 16) do
-			local key = keys[index]
-			rows[#rows + 1] = "field_" .. bounded(key, 48) .. "="
-				.. bounded(fields[key], 192)
-		end
-		if #keys > 16 then rows[#rows + 1] = "field_omitted=" .. tostring(#keys - 16) end
-	end
-	rows[#rows + 1] = "complete=true"
-	local payload = table.concat(rows, "\n") .. "\n"
-	if #payload > 16384 then return false end
-	local path = sink.heartbeat_prefix .. string.format("%04d.txt", sequence)
-	local protected_write = Global("sprocall") or pcall
-	local call_ok, write_error = protected_write(write, path, payload)
-	return call_ok and not write_error
-end
-
-function SuperBigMap.DiagnosticPhaseHeartbeat(map, phase, edge, fields)
-	return DiagnosticHeartbeat.Emit(DiagnosticHeartbeat.sink, map, phase, edge, fields,
-		DiagnosticHeartbeat.write_capability, DiagnosticHeartbeat.clock_capability)
-end
-
-function SuperBigMap.InstallDiagnosticPhaseHeartbeatSink(sink, surface, expected_descriptor,
-		write_capability, clock_capability)
-	local valid, reason = DiagnosticHeartbeat.ValidateSink(sink)
-	if not valid then return false, reason end
-	if DiagnosticHeartbeat.sink ~= nil then
-		return false, "diagnostic heartbeat sink is already installed"
-	end
-	if type(write_capability) ~= "function" or type(clock_capability) ~= "function" then
-		return false, "diagnostic heartbeat transport capabilities are unavailable"
-	end
-	local first_clock_ok, first_clock = pcall(clock_capability)
-	local second_clock_ok, second_clock = pcall(clock_capability)
-	if not first_clock_ok or not second_clock_ok
-		or type(first_clock) ~= "number" or type(second_clock) ~= "number"
-		or first_clock ~= first_clock or second_clock ~= second_clock
-		or second_clock < first_clock then
-		return false, "diagnostic heartbeat monotonic clock capability is invalid"
-	end
-	local State = SuperBigMap.State
-	local ready_target = State.lazy_diagnostic_ready_target
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	local lazy = SuperBigMap.LazyUndergroundFeasibility
-	local maps = Global("Maps")
-	if type(ready_target) ~= "table"
-		or ready_target.surface ~= surface
-		or ready_target.descriptor ~= expected_descriptor
-		or ready_target.descriptor ~= descriptor
-		or ready_target.report ~= report
-		or type(lazy) ~= "table" or type(lazy.StateSurface) ~= "function"
-		or lazy.StateSurface() ~= surface
-		or type(descriptor) ~= "table" or type(report) ~= "table"
-		or descriptor.state ~= "ready-for-first-access"
-		or tonumber(descriptor.materialization_attempts) ~= 0
-		or tonumber(descriptor.generation_count) ~= 0
-		or type(maps) ~= "table" or maps[2] then
-		return false, "diagnostic heartbeat sink requires the exact pre-access T1 state"
-	end
-	-- Copy only bounded primitives. The staged table is never retained, and neither the private
-	-- capability nor its emitter is attached to a map/descriptor/report/save.
-	local private = {
-		schema = sink.schema,
-		diagnostic_only = true,
-		acceptance_timing_eligible = false,
-		nonce = sink.nonce,
-		manifest_sha256 = sink.manifest_sha256:lower(),
-		bundle_path = sink.bundle_path,
-		sentinel_path = sink.sentinel_path,
-		heartbeat_prefix = sink.heartbeat_prefix,
-		heartbeat_sequence = 0,
-	}
-	local function emitter(map, phase, edge, fields)
-		return DiagnosticHeartbeat.Emit(private, map, phase, edge, fields,
-			write_capability, clock_capability)
-	end
-	if not emitter(surface, "diagnostic-heartbeat-handshake", "BEFORE", {
-		owner = "mod-environment-closure",
-	}) or not emitter(surface, "diagnostic-heartbeat-handshake", "AFTER", {
-		owner = "mod-environment-closure",
-	}) then
-		return false, "diagnostic heartbeat handshake publication failed"
-	end
-	DiagnosticHeartbeat.sink = private
-	DiagnosticHeartbeat.write_capability = write_capability
-	DiagnosticHeartbeat.clock_capability = clock_capability
-	State.lazy_diagnostic_heartbeat_emitter = emitter
-	State.lazy_diagnostic_heartbeat_required = true
-	State.lazy_diagnostic_heartbeat_authorize = function(candidate)
-		return candidate == emitter and DiagnosticHeartbeat.sink == private
-			and DiagnosticHeartbeat.write_capability == write_capability
-			and DiagnosticHeartbeat.clock_capability == clock_capability
-	end
-	return true, {
-		schema = "smr.sbm.lazy-phase-heartbeat-handshake.v1",
-		nonce = private.nonce,
-		manifest_sha256 = private.manifest_sha256,
-		heartbeat_sequence = private.heartbeat_sequence,
-		private_capability = true,
-		pre_access = true,
-	}
-end
 
 local function PointXY(pos)
 	if not pos then
@@ -287,6 +84,589 @@ local function cfg_bool(key, default)
 	end
 	return default
 end
+
+-- BEGIN NATIVE FILLER MASK CACHE (actual-source fixture extraction boundary).
+-- Stock Filler creates one fixed distance field. Cache raw radius masks AND
+-- separate live eligibility grids, maintaining every admitted placement clear.
+-- Each API boundary still writes its complete original output. Similarity and
+-- random selection always operate on the caller's independent trial grid.
+-- A GridDest -> GridDistanceMars lineage admits that one field. Known mutations
+-- invalidate before executing; a full end-of-scope guard additionally detects
+-- unexpected writes through userdata methods. Never publish a failed certificate.
+function SuperBigMap.InstallNativeFillerMaskCache(generator, class, read, write)
+	local stats = { scopes = 0, calls = 0, hits = 0, misses = 0, clones = 0,
+		freed = 0, live = 0, peak = 0, unsupported = 0, invalidations = 0,
+		guards = 0, place_guards = 0, and_calls = 0, and_hits = 0, and_misses = 0,
+		clears = 0, updates = 0, evictions = 0, installed = false, restored = false }
+	local originals, wrappers, owned = {}, {}, {}
+	local scope, saved_start, saved_end, start_wrapper, end_wrapper
+	local unpack_values = table.unpack or unpack
+	local function pack(...) return { n = select("#", ...), ... } end
+	local function fail(why)
+		stats.failure = stats.failure or tostring(why)
+		return false
+	end
+	local thread = type(coroutine) == "table" and coroutine.running
+	local function here() return scope and thread() == scope.thread end
+	local function release(grid)
+		if not owned[grid] then return fail("unowned filler scratch release") end
+		local ok, why = pcall(grid.free, grid)
+		if not ok then return fail("filler scratch free: " .. tostring(why)) end
+		owned[grid] = nil
+		stats.live, stats.freed = stats.live - 1, stats.freed + 1
+		return true
+	end
+	local function own(grid, caller)
+		if (type(grid) ~= "userdata" and type(grid) ~= "table") or owned[grid]
+			or grid == caller or (scope and (grid == scope.source or grid == scope.place)) then
+			fail("invalid or aliased filler scratch")
+			return nil
+		end
+		owned[grid] = true
+		stats.live = stats.live + 1
+		stats.peak = math.max(stats.peak, stats.live)
+		return grid
+	end
+	local function dimensions(grid)
+		if originals.IsComputeGrid(grid) ~= "U" then return nil end
+		local w, h = grid:size()
+		if math.type(w) ~= "integer" or math.type(h) ~= "integer"
+			or w <= 0 or h <= 0 or w > 2048 or h > 2048 then return nil end
+		return w, h
+	end
+	local function compare_guard(source, guard, label)
+		local lo, hi = originals.GridMinMax(source)
+		if type(lo) ~= "number" or type(hi) ~= "number" or lo < 0 or hi > 16777216 then
+			fail("filler " .. label .. " left exact comparison range")
+			return
+		end
+		-- Unsigned subtraction can hide negative differences. Independent f32
+		-- repacks are exact over the admitted integer range; take absolute difference.
+		local delta = own(originals.GridRepack(source, "f", 32, true), source)
+		local expected = own(originals.GridRepack(guard, "f", 32, true), guard)
+		if not delta or not expected then return end
+		originals.GridAddMulDiv(delta, expected, -1)
+		originals.GridAbs(delta)
+		if originals.GridCount(delta, 0, 2147483647) ~= 0 then
+			fail("filler " .. label .. " changed")
+		end
+		release(expected)
+		release(delta)
+	end
+	local function check_guard()
+		if not scope then return end
+		if scope.guard then
+			compare_guard(scope.source, scope.guard, "immutable source")
+			stats.guards = stats.guards + 1
+		end
+		if scope.place_guard then
+			compare_guard(scope.place, scope.place_guard, "maintained place")
+			stats.place_guards = stats.place_guards + 1
+		end
+	end
+	local function clear()
+		local ok, why = pcall(check_guard)
+		if not ok then fail("filler source guard: " .. tostring(why)) end
+		for grid in pairs(owned) do release(grid) end
+		if scope then
+			scope.source, scope.guard, scope.entries = nil, nil, {}
+			scope.place, scope.place_guard, scope.pending = nil, nil, nil
+			scope.disabled = true
+		end
+	end
+	local function close()
+		clear()
+		scope = nil
+		for name, wrapper in pairs(wrappers) do
+			local ok, current = pcall(read, name)
+			if ok and current == wrapper then
+				local wrote, good = pcall(write, name, originals[name])
+				if not wrote or not good then fail("filler global restore: " .. name) end
+			elseif not ok or current ~= originals[name] then
+				fail("filler global rebound: " .. name)
+			end
+		end
+		if start_wrapper then
+			if class.ProcStart == start_wrapper then class.ProcStart = saved_start
+			elseif class.ProcStart ~= saved_start then fail("filler ProcStart rebound") end
+			if class.ProcEnd == end_wrapper then class.ProcEnd = saved_end
+			elseif class.ProcEnd ~= saved_end then fail("filler ProcEnd rebound") end
+		end
+		stats.restored = stats.failure == nil and stats.live == 0
+		return stats.failure == nil, stats.failure
+	end
+	local function install()
+		if type(class) ~= "table" or type(read) ~= "function" or type(write) ~= "function"
+			or type(thread) ~= "function" or type(math.type) ~= "function" then return end
+		saved_start, saved_end = class.ProcStart, class.ProcEnd
+		if type(saved_start) ~= "function" or type(saved_end) ~= "function" then return end
+		local mutations = { "GridAnd", "GridOr", "GridNot", "GridCircleSet", "GridFill",
+			"GridMulDivAdd", "GridMulAddScaled", "GridOpFree" }
+		local names = { "GridMask", "GridDest", "GridDistanceMars", "IsComputeGrid",
+			"GridMinMax", "GridRepack", "GridAddMulDiv", "GridAbs", "GridCount" }
+		for _, name in ipairs(mutations) do names[#names + 1] = name end
+		for _, name in ipairs(names) do
+			originals[name] = read(name)
+			if type(originals[name]) ~= "function" then return end
+		end
+		local function invalidate(...)
+			if scope and scope.source then
+				for i = 1, select("#", ...) do
+					local grid = select(i, ...)
+					if grid == scope.source or (scope.place_guard and grid == scope.place)
+						or (scope.pending and grid == scope.pending.destination) then
+						stats.invalidations = stats.invalidations + 1
+						clear()
+						break
+					end
+				end
+			end
+		end
+		for _, name in ipairs(mutations) do
+			local original = originals[name]
+			wrappers[name] = function(...)
+				invalidate(...)
+				return original(...)
+			end
+		end
+		-- These may write to an explicit destination, so conservatively invalidate
+		-- on any source mention. Own guard operations call originals directly.
+		for _, name in ipairs({ "GridRepack", "GridAddMulDiv", "GridAbs" }) do
+			local original = originals[name]
+			wrappers[name] = function(...)
+				invalidate(...)
+				return original(...)
+			end
+		end
+		wrappers.GridDest = function(...)
+			-- A second allocation before the paired And abandons the optimization,
+			-- not the caller's already completed raw-mask output.
+			if here() and scope.pending then invalidate(scope.pending.destination) end
+			local result = pack(originals.GridDest(...))
+			if here() then
+				scope.dest_input = select(1, ...)
+				scope.dest_output = result.n == 1 and result[1] or nil
+			end
+			return unpack_values(result, 1, result.n)
+		end
+		wrappers.GridDistanceMars = function(...)
+			invalidate(...)
+			local result = pack(originals.GridDistanceMars(...))
+			if here() and not scope.disabled then
+				local src, dst, a, b = ...
+				scope.distances = scope.distances + 1
+				if scope.distances == 1 and select("#", ...) == 4 and a == 1 and b == 1
+					and src == scope.dest_input and dst == scope.dest_output and src ~= dst then
+					scope.source = dst
+					scope.place = src
+				else scope.disabled = true end
+			end
+			return unpack_values(result, 1, result.n)
+		end
+		local function mask(src, dst, from, to, scale)
+			local w, h = dimensions(src)
+			local dw, dh = dimensions(dst)
+			local pw, ph = dimensions(scope.place)
+			if not w or dw ~= w or dh ~= h or pw ~= w or ph ~= h then return false end
+			if not scope.guard then
+				local lo, hi = originals.GridMinMax(src)
+				if type(lo) ~= "number" or type(hi) ~= "number" or lo < 0 or hi > 16777216 then return false end
+				local pl, pu = originals.GridMinMax(scope.place)
+				if type(pl) ~= "number" or type(pu) ~= "number" or pl < 0 or pu > 16777216 then return false end
+				scope.capacity = math.min(8, math.floor(33554432 / (w * h * 8)))
+				if scope.capacity < 1 then return false end
+				stats.capacity, stats.pair_byte_bound = scope.capacity, scope.capacity * w * h * 8
+				-- Source + live-place guards and two temporary f32 comparison grids.
+				stats.scratch_byte_bound = (2 * scope.capacity + 4) * w * h * 4
+				scope.guard = own(src:clone(), src)
+				if not scope.guard then return false end
+				scope.place_guard = own(scope.place:clone(), scope.place)
+				if not scope.place_guard then return false end
+			end
+			stats.calls = stats.calls + 1
+			scope.clock = scope.clock + 1
+			for _, entry in ipairs(scope.entries) do
+				if entry.from == from and entry.to == to and entry.scale == scale then
+					dst:copy(entry.grid)
+					entry.last = scope.clock
+					stats.hits = stats.hits + 1
+					scope.pending = { destination = dst, entry = entry }
+					return true, dst
+				end
+			end
+			local result = pack(originals.GridMask(src, dst, from, to, scale))
+			stats.misses = stats.misses + 1
+			if result.n ~= 1 or result[1] ~= dst then
+				fail("filler native mask return contract changed")
+				return true, unpack_values(result, 1, result.n)
+			end
+			if #scope.entries == scope.capacity then
+				local oldest = 1
+				for i = 2, #scope.entries do
+					if scope.entries[i].last < scope.entries[oldest].last then oldest = i end
+				end
+				local victim = scope.entries[oldest]
+				if victim.eligible and not release(victim.eligible) then return true, dst end
+				if not release(victim.grid) then return true, dst end
+				table.remove(scope.entries, oldest)
+				stats.evictions = stats.evictions + 1
+			end
+			local copy = own(dst:clone(), dst)
+			if copy then
+				scope.entries[#scope.entries + 1] = { grid = copy, from = from, to = to,
+					scale = scale, last = scope.clock }
+				stats.clones = stats.clones + 1
+				scope.pending = { destination = dst, entry = scope.entries[#scope.entries] }
+			end
+			return true, dst
+		end
+		wrappers.GridMask = function(...)
+			local src, dst, from, to, scale = ...
+			if scope and scope.pending then invalidate(scope.pending.destination) end
+			if scope and (dst == scope.source or dst == scope.place) then invalidate(dst) end
+			if select("#", ...) ~= 5 then invalidate(src) end
+			if here() and not scope.disabled and not stats.failure and select("#", ...) == 5
+				and src == scope.source and dst ~= src and dst == scope.dest_output
+				and scope.dest_input == src and math.type(from) == "integer" and from >= 0
+				and math.type(to) == "integer" and to == 2147483647
+				and math.type(scale) == "integer" and scale == 1 then
+				scope.dest_output = nil
+				local result = pack(pcall(mask, src, dst, from, to, scale))
+				if not result[1] then fail("filler cache operation: " .. tostring(result[2])) end
+				if stats.failure then clear() end
+				if result[1] and result[2] then return unpack_values(result, 3, result.n) end
+			end
+			stats.unsupported = stats.unsupported + 1
+			return originals.GridMask(...)
+		end
+		local function intersect(dst, other)
+			local entry = scope.pending.entry
+			scope.pending = nil
+			stats.and_calls = stats.and_calls + 1
+			if entry.eligible then
+				dst:copy(entry.eligible)
+				stats.and_hits = stats.and_hits + 1
+				return dst
+			end
+			local result = pack(originals.GridAnd(dst, other))
+			stats.and_misses = stats.and_misses + 1
+			if result.n ~= 1 or result[1] ~= dst then
+				fail("filler native And return contract changed")
+			else
+				entry.eligible = own(dst:clone(), dst)
+				if entry.eligible then stats.clones = stats.clones + 1 end
+			end
+			return unpack_values(result, 1, result.n)
+		end
+		wrappers.GridAnd = function(...)
+			local dst, other = ...
+			if here() and not scope.disabled and not stats.failure and scope.pending
+				and select("#", ...) == 2 and dst == scope.pending.destination and other == scope.place then
+				local result = pack(pcall(intersect, dst, other))
+				if not result[1] then fail("filler paired And: " .. tostring(result[2])) end
+				if stats.failure then clear() end
+				if result[1] then return unpack_values(result, 2, result.n) end
+			else
+				if scope and scope.pending then invalidate(scope.pending.destination) end
+				invalidate(...)
+			end
+			return originals.GridAnd(...)
+		end
+		wrappers.GridCircleSet = function(...)
+			local grid, value, center, radius = ...
+			if here() and not scope.disabled and not stats.failure and scope.place_guard
+				and select("#", ...) == 4 and grid == scope.place and math.type(value) == "integer"
+				and value == 0 and center ~= nil and type(radius) == "number"
+				and radius == radius and radius >= 0 and radius < math.huge then
+				-- Preserve original call and its full tuple before maintaining owned grids.
+				local result = pack(originals.GridCircleSet(...))
+				local ok, why = pcall(function()
+					originals.GridCircleSet(scope.place_guard, value, center, radius)
+					for _, entry in ipairs(scope.entries) do
+						if entry.eligible then
+							originals.GridCircleSet(entry.eligible, value, center, radius)
+							stats.updates = stats.updates + 1
+						end
+					end
+					stats.clears = stats.clears + 1
+				end)
+				if not ok then fail("filler maintained clear: " .. tostring(why)); clear() end
+				return unpack_values(result, 1, result.n)
+			end
+			invalidate(...)
+			return originals.GridCircleSet(...)
+		end
+		wrappers.GridOpFree = function(...)
+			-- Stock Filler frees place_grid here, BEFORE ProcEnd. Compare while live.
+			if scope and scope.place_guard then
+				for i = 1, select("#", ...) do
+					if select(i, ...) == scope.place then clear(); break end
+				end
+			end
+			invalidate(...)
+			return originals.GridOpFree(...)
+		end
+		start_wrapper = function(self, tag, ...)
+			local result = pack(saved_start(self, tag, ...))
+			if self == generator and tag == "FindPrefabPos_Filler" then
+				if scope then fail("nested filler scope"); clear() end
+				scope = { thread = thread(), entries = {}, clock = 0, distances = 0 }
+				stats.scopes = stats.scopes + 1
+			end
+			return unpack_values(result, 1, result.n)
+		end
+		end_wrapper = function(self, tag, ...)
+			if self == generator and tag == "FindPrefabPos_Filler" then clear(); scope = nil end
+			return saved_end(self, tag, ...)
+		end
+		class.ProcStart, class.ProcEnd = start_wrapper, end_wrapper
+		for name, wrapper in pairs(wrappers) do
+			if not write(name, wrapper) then fail("filler global install: " .. name); return end
+		end
+		stats.installed = true
+	end
+	local ok, why = pcall(install)
+	if not ok then fail("filler install: " .. tostring(why)) end
+	if stats.failure then close() end
+	return close, stats
+end
+-- END NATIVE FILLER MASK CACHE.
+
+-- BEGIN NATIVE PLAYABLE DISTANCE CACHE.
+-- Candidate for supported production embedding. No private runtime APIs.
+function SuperBigMap.InstallNativePlayableDistanceCache(generator,class,read,write)
+ local stats={installed=false,restored=false,scopes=0,primary=0,secondary=0,
+  native_primary=0,native_secondary=0,cached_primary=0,cached_secondary=0,
+  unions=0,writes=0,transforms=0,minimums=0,copies=0,guards=0,
+  allocated=0,freed=0,live=0,peak=0,invalidations=0}
+ local originals,wrappers,owned={},{},{};local scope
+ local saved_start,saved_end,start_wrapper,end_wrapper
+ local pack=function(...)return {n=select('#',...),...}end
+ local unpack_values=table.unpack or unpack
+ local function fail(why)stats.failure=stats.failure or tostring(why);return false end
+ local function thread()return coroutine.running() or 'main'end
+ local function here()return scope and not scope.disabled and scope.thread==thread()end
+ local function number(v)return type(v)=='number' and v==v and v>-math.huge and v<math.huge end
+ local function integer(v)return number(v) and math.type(v)=='integer'end
+ local function release(g)
+  if not owned[g]then return fail('unowned distance scratch')end
+  local ok,why=pcall(g.free,g);if not ok then return fail('distance free: '..tostring(why))end
+  owned[g]=nil;stats.live=stats.live-1;stats.freed=stats.freed+1;return true
+ end
+ local function own(g,caller)
+  if (type(g)~='table' and type(g)~='userdata') or owned[g] or g==caller
+   or (scope and (g==scope.place or g==scope.bounds or g==scope.primary or g==scope.dest))then
+   fail('invalid/aliased distance scratch');return nil
+  end
+  owned[g]=true;stats.allocated=stats.allocated+1;stats.live=stats.live+1
+  stats.peak=math.max(stats.peak,stats.live);return g
+ end
+ local function valid(g,limit,w,h)
+  if originals.IsComputeGrid(g)~='U'then return false end
+  local x,y=g:size();if not integer(x) or not integer(y) or x<=0 or y<=0 or (w and (x~=w or y~=h))then return false end
+  local lo,hi=originals.GridMinMax(g)
+  return number(lo) and number(hi) and lo>=0 and hi<=limit and lo%1==0 and hi%1==0,x,y
+ end
+ local function compare(a,b)
+  if not valid(a,16777216,scope.width,scope.height) or not valid(b,16777216,scope.width,scope.height)then return fail('distance guard range')end
+  local delta=own(originals.GridRepack(a,'f',32,true),a);if not delta then return false end
+  local expected=own(originals.GridRepack(b,'f',32,true),b);if not expected then return false end
+  originals.GridAddMulDiv(delta,expected,-1);originals.GridAbs(delta)
+  -- Native count excludes its lower bound: include every nonzero integer delta.
+  local same=originals.GridCount(delta,0,2147483647)==0
+  release(expected);release(delta);stats.guards=stats.guards+1
+  if not same then return fail('distance input changed outside admitted writes')end
+  return true
+ end
+ local function clear()
+  if scope and scope.ready then
+   local ok,why=pcall(function()
+    if not scope.place_freed then compare(scope.place,scope.place_guard)end
+    if not scope.bounds_freed then compare(scope.bounds,scope.bounds_guard)end
+   end)
+   if not ok then fail('distance guards: '..tostring(why))end
+  end
+  for g in pairs(owned)do release(g)end
+  if scope then scope.ready=false;scope.disabled=true;scope.dest=nil;scope.dest_source=nil;scope.pending=nil end
+ end
+ local function disable()
+  if scope and not scope.disabled then stats.invalidations=stats.invalidations+1;clear()end
+ end
+ local function guarded(fn,...)
+  local out=pack(pcall(fn,...))
+  if not out[1]then fail('distance private operation: '..tostring(out[2]));clear();return false end
+  if stats.failure then clear();return false end
+  return true,unpack_values(out,2,out.n)
+ end
+ local function touches(...)
+  if not scope or not scope.ready then return false end
+  for i=1,select('#',...)do local g=select(i,...)
+   if g==scope.place or g==scope.bounds or owned[g]then return true end
+  end
+  return false
+ end
+ local function setup(place,dest,bounds)
+  local good,w,h=valid(place,1)
+  if not good or w*h*6*4>16777216 or not valid(bounds,1,w,h) or not valid(dest,1,w,h)then disable();return false end
+  scope.place,scope.bounds,scope.primary=place,bounds,dest;scope.width,scope.height=w,h
+  scope.place_guard=own(place:clone(),place);scope.bounds_guard=own(bounds:clone(),bounds)
+  scope.distance_place=own(originals.GridDest(place),place);scope.distance_bounds=own(originals.GridDest(bounds),bounds)
+  if not scope.place_guard or not scope.bounds_guard or not scope.distance_place or not scope.distance_bounds then return false end
+  scope.ready=true;scope.dirty=true
+  originals.GridDistanceMars(scope.bounds_guard,scope.distance_bounds,1,1);stats.transforms=stats.transforms+1
+  return true
+ end
+ local function union_after(place,dest,bounds)
+  if not scope.ready and not setup(place,dest,bounds)then return end
+  scope.pending=dest;scope.primary=dest;stats.unions=stats.unions+1
+ end
+ local function primary(dest,calibrate)
+  originals.GridDistanceMars(scope.place_guard,scope.distance_place,1,1);stats.transforms=stats.transforms+1
+  if not calibrate then
+   originals.GridMin(scope.distance_place,dest,scope.distance_bounds)
+   stats.minimums=stats.minimums+1;stats.cached_primary=stats.cached_primary+1
+  end
+  scope.pending=nil;scope.dirty=false;stats.primary=stats.primary+1
+  return dest
+ end
+ local function secondary(dest)
+  dest:copy(scope.distance_place);stats.copies=stats.copies+1;stats.cached_secondary=stats.cached_secondary+1
+  stats.secondary=stats.secondary+1;return dest
+ end
+ local function close()
+  if scope then fail('unfinished Playable procedure');clear();scope=nil end
+  for g in pairs(owned)do release(g)end
+  local restore_good=true
+  for name,wrapper in pairs(wrappers)do
+   local ok,current=pcall(read,name)
+   if ok and current==wrapper then
+    local wrote,good=pcall(write,name,originals[name])
+    local checked,value=pcall(read,name)
+    if not wrote or not good or not checked or value~=originals[name]then restore_good=false;fail('distance global restore '..name)end
+   elseif not ok or current~=originals[name]then restore_good=false;fail('distance global rebound '..name)end
+  end
+  if start_wrapper then
+   if class.ProcStart==start_wrapper then class.ProcStart=saved_start
+   elseif class.ProcStart~=saved_start then restore_good=false;fail('distance ProcStart rebound')end
+   if class.ProcEnd==end_wrapper then class.ProcEnd=saved_end
+   elseif class.ProcEnd~=saved_end then restore_good=false;fail('distance ProcEnd rebound')end
+  end
+  stats.restored=restore_good and stats.live==0
+  return stats.failure==nil,stats.failure
+ end
+ local function install()
+  if type(class)~='table' or type(read)~='function' or type(write)~='function' or type(math.type)~='function'then return end
+  saved_start,saved_end=class.ProcStart,class.ProcEnd
+  if type(saved_start)~='function' or type(saved_end)~='function'then return end
+  for _,name in ipairs({'GridDest','GridOr','GridDistanceMars','GridCircleSet','GridOpFree',
+   'GridMin','GridRepack','GridAddMulDiv','GridAbs','GridCount','GridMinMax','IsComputeGrid',
+   'GridAnd','GridNot','GridMask','GridFill','GridMulDivAdd','GridMulAddScaled'})do
+   originals[name]=read(name);if type(originals[name])~='function'then return end
+  end
+  wrappers.GridDest=function(...)
+   local out=pack(originals.GridDest(...))
+   if here()then
+    scope.dest_source,scope.dest=nil,nil
+    if select('#',...)==1 and out.n==1 and out[1]~=select(1,...) and not owned[out[1]]then
+     scope.dest_source=select(1,...);scope.dest=out[1]
+    end
+   end
+   return unpack_values(out,1,out.n)
+  end
+  wrappers.GridOr=function(...)
+   local place,dest,bounds=...
+   local admitted=here() and select('#',...)==3 and place~=dest and place~=bounds and dest~=bounds
+    and scope.dest_source==place and scope.dest==dest and not scope.pending
+    and (not scope.ready or (place==scope.place and bounds==scope.bounds and not scope.primary))
+   if scope and not scope.disabled and not admitted and (here() or touches(...))then disable()end
+   local out=pack(originals.GridOr(...))
+   if admitted then guarded(union_after,place,dest,bounds)end
+   return unpack_values(out,1,out.n)
+  end
+  wrappers.GridDistanceMars=function(...)
+   local src,dst,a,b=...
+   if here() and scope.ready then
+    if select('#',...)==3 and src==scope.pending and integer(dst) and dst==1 and integer(a) and a==1 and scope.dirty then
+     if not scope.primary_contract then
+      -- Keep real native exceptions outside the private fallback pcall: never retry them.
+      local out=pack(originals.GridDistanceMars(...));stats.native_primary=stats.native_primary+1
+      if out.n~=1 or out[1]~=src then disable();return unpack_values(out,1,out.n)end
+      scope.primary_contract=true;guarded(primary,src,true)
+      return unpack_values(out,1,out.n)
+     end
+     local out=pack(guarded(primary,src,false))
+     if out[1]then return unpack_values(out,2,out.n)end
+     -- Recover the original raw input before the authoritative fallback transform.
+     originals.GridOr(scope.place,src,scope.bounds)
+    elseif select('#',...)==4 and src==scope.place and dst==scope.dest and scope.dest_source==src
+     and dst~=scope.bounds and dst~=scope.primary and integer(a) and a==1 and integer(b) and b==1
+     and not scope.pending and not scope.dirty and scope.primary then
+     scope.dest=nil;scope.dest_source=nil
+     if not scope.secondary_contract then
+      local out=pack(originals.GridDistanceMars(...));stats.native_secondary=stats.native_secondary+1
+      if out.n~=1 or out[1]~=dst then disable();return unpack_values(out,1,out.n)end
+      scope.secondary_contract=true;stats.secondary=stats.secondary+1
+      return unpack_values(out,1,out.n)
+     end
+     local out=pack(guarded(secondary,dst));if out[1]then return unpack_values(out,2,out.n)end
+    else disable()end
+   elseif touches(...)then disable()end
+   return originals.GridDistanceMars(...)
+  end
+  wrappers.GridCircleSet=function(...)
+   local g,value,center,radius=...
+   if here() and scope.ready and select('#',...)==4 and g==scope.place and integer(value) and value==1
+    and center~=nil and number(radius) and radius>=0 and not scope.pending then
+    local out=pack(originals.GridCircleSet(...))
+    guarded(function()
+     originals.GridCircleSet(scope.place_guard,value,center,radius);scope.dirty=true;stats.writes=stats.writes+1
+    end)
+    return unpack_values(out,1,out.n)
+   end
+   if touches(...)then disable()end
+   return originals.GridCircleSet(...)
+  end
+  wrappers.GridOpFree=function(...)
+   local g=...
+   if scope and scope.ready then
+    if select('#',...)~=1 or not here()then if touches(...)then disable()end
+    elseif g==scope.place or g==scope.bounds then
+     -- Stock frees bounds, then place, then primary before ProcEnd.
+     clear()
+    elseif g and g==scope.primary then scope.primary=nil;scope.pending=nil end
+   end
+   return originals.GridOpFree(...)
+  end
+  for _,name in ipairs({'GridAnd','GridNot','GridMask','GridFill','GridMulDivAdd','GridMulAddScaled',
+   'GridMin','GridRepack','GridAddMulDiv','GridAbs'})do
+   wrappers[name]=function(...)if touches(...)then disable()end;return originals[name](...)end
+  end
+  start_wrapper=function(self,tag,...)
+   local out=pack(saved_start(self,tag,...))
+   if self==generator and tag=='FindPrefabPos_Playable'then
+    if scope then fail('nested Playable scope');clear()end
+    scope={thread=thread()};stats.scopes=stats.scopes+1
+   end
+   return unpack_values(out,1,out.n)
+  end
+  end_wrapper=function(self,tag,...)
+   if self==generator and tag=='FindPrefabPos_Playable'then
+    if not scope or scope.thread~=thread()then fail('Playable scope endpoint')
+    else clear();scope=nil end
+   end
+   return saved_end(self,tag,...)
+  end
+  class.ProcStart,class.ProcEnd=start_wrapper,end_wrapper
+  for name,wrapper in pairs(wrappers)do
+   if not write(name,wrapper) or read(name)~=wrapper then fail('distance install '..name);return end
+  end
+  stats.installed=true
+ end
+ local ok,why=pcall(install);if not ok then fail('distance install: '..tostring(why))end
+ if stats.failure then close()end
+ return close,stats
+end
+-- END NATIVE PLAYABLE DISTANCE CACHE.
 
 -- Test-only determinism capture seam. Normal gameplay never installs this hook, so the fast path
 -- is one table lookup and an immediate return. A deliberately armed capture is fail-closed: losing
@@ -315,11 +695,20 @@ end
 -- owned. Correctness depends on the observed renderer value, never a delay or frame count.
 function SuperBigMap.EnsureVanillaDarknessReady(map)
 	if not map or not map.mapdata then return false, "map data unavailable" end
-	local environment = map.mapdata.Environment
+	local environment = Engine.MapDataEnvironment(map.mapdata)
 	if environment ~= "Surface" and environment ~= "Underground" then
 		return true, "environment does not use underground darkness"
 	end
-	local expected = environment == "Underground" and 90 or 0
+	local darkness = SuperBigMap.UndergroundDarkness
+	local grid = SuperBigMap.SectorGrid
+	local is_mod_map = grid and type(grid.IsModMap) == "function" and grid.IsModMap(map) == true
+	-- Sets the reflection mark flag to match: on only for an expanded underground at strength 100.
+	local ok_strength, underground_strength = false, 90
+	if darkness and type(darkness.ApplyForMap) == "function" then
+		ok_strength, underground_strength = pcall(darkness.ApplyForMap, map, environment, is_mod_map)
+	end
+	if not ok_strength or type(underground_strength) ~= "number" then underground_strength = 90 end
+	local expected = environment == "Underground" and underground_strength or 0
 	local platform = Global("Platform")
 	local is_editor_active = Global("IsEditorActive")
 	if type(platform) == "table" and platform.editor == true
@@ -670,12 +1059,8 @@ end
 -- Preserve SafeCall's exact behavior and result tuple while timing only the opt-in diagnostic run.
 local function TimedSafeCall(name, map, func, ...)
 	local diagnostics = SuperBigMap.Diagnostics
-	local optimization_trace = SuperBigMap.OptimizationTrace
-	local optimization_active = type(optimization_trace) == "table"
-		and type(optimization_trace.IsActive) == "function"
-		and optimization_trace.IsActive() == true
 	if not (diagnostics and type(diagnostics.LoadingEnabled) == "function"
-		and diagnostics.LoadingEnabled() == true) and not optimization_active then
+		and diagnostics.LoadingEnabled() == true) then
 		return SafeCall(func, ...)
 	end
 	local token = LoadingBegin(name, map)
@@ -1151,7 +1536,7 @@ function SuperBigMap.RockParityTraceEnabled(map)
 	local config = SuperBigMap.Config or {}
 	return config.TRACE_UNDERGROUND_ROCK_PARITY == true
 		and type(map) == "table" and type(map.mapdata) == "table"
-		and map.mapdata.Environment == "Underground"
+		and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 end
 
 function SuperBigMap.RockParityDescribeValues(values, first)
@@ -1326,7 +1711,7 @@ function SuperBigMap.RockParityTraceContext(trace, map, generator, procedure, or
   trace_schema = tostring(trace and trace.schema_version or 5),
 		trace_invocation = tostring(trace and trace.invocation or 0),
 		mode = tostring(trace and trace.mode or SuperBigMap.RockParityTraceMode(map)),
-		environment = tostring(type(mapdata) == "table" and mapdata.Environment or "?"),
+		environment = tostring(type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata) or "?"),
 		procedure = tostring(procedure or "?"),
 		procedure_ordinal = tostring(ordinal or 0),
 		holder_seed = SuperBigMap.RockParityTraceScalar(
@@ -2312,31 +2697,6 @@ local function ClearPendingMap(map_name)
 	end
 end
 
-function SuperBigMap.GenerationReadiness.InitializeFreshUndergroundExpansionState(map)
-	if type(map) ~= "table" or type(map.mapdata) ~= "table"
-		or map.mapdata.Environment ~= "Underground" then
-		return false
-	end
-	-- Map instances and their MapVar-backed fields can be reused while a new game is assembled.
-	-- Allocation is not preparation: start every fresh underground transaction with explicit false
-	-- completion bits, no inherited access failure, and no commitment from the previous scenario.
-	map.SuperBigMapExpanded = false
-	map.SuperBigMapUndergroundPrepared = false
-	map.SuperBigMapUndergroundStretchDone = false
-	map.SuperBigMapUndergroundStretchPending = false
-	map.SuperBigMapUndergroundStretchRunning = false
-	map.SuperBigMapUndergroundStretchFailed = nil
-	map.SuperBigMapUndergroundPreparationFailed = false
-	map.SuperBigMapUndergroundPassagePairOK = nil
-	map.SuperBigMapUndergroundEnrichmentReachabilityOK = nil
-	map.SuperBigMapUndergroundPassagePreparationDebug = nil
-	map.SuperBigMapUndergroundEnrichmentRelocationDebug = nil
-	map.SuperBigMapUndergroundDeferredGeometry = false
-	map.SuperBigMapPassageSurfaceFinalCommitted = nil
-	map.SuperBigMapOneToOneGenerationVersion = nil
-	return true
-end
-
 local function ClearPreparedMapInstance(map)
 	if type(map) ~= "table" then
 		return false
@@ -2351,35 +2711,15 @@ local function ClearPreparedMapInstance(map)
 	map.SuperBigMapCapturedClutterFill = nil
 	map.SuperBigMapClutterGridStretched = nil
 	map.SuperBigMapClutterGridStretchUnavailable = nil
-	map.SuperBigMapExpanded = nil
 	map.SuperBigMapExpansionPending = nil
 	map.SuperBigMapNativeGenerationComplete = nil
 	map.SuperBigMapNativeGenerationCompleteSource = nil
 	map.SuperBigMapCityInitializationComplete = nil
 	map.SuperBigMapGenerationReadinessVersion = nil
 	map.SuperBigMapSurfaceStretchDone = nil
+	map.SuperBigMapSurfaceStretchFailed = nil
 	map.SuperBigMapSurfaceStretchScheduled = nil
 	map.SuperBigMapSurfaceStretchAwaitingReadiness = nil
-	if cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-		or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false) then
-		map.SuperBigMapLazyUndergroundDescriptor = false
-		map.SuperBigMapLazyUndergroundFeasibilityReport = false
-	end
-	if type(map.mapdata) == "table" and map.mapdata.Environment == "Underground" then
-		map.SuperBigMapUndergroundPrepared = nil
-		map.SuperBigMapUndergroundStretchDone = nil
-		map.SuperBigMapUndergroundStretchPending = nil
-		map.SuperBigMapUndergroundStretchRunning = nil
-		map.SuperBigMapUndergroundStretchFailed = nil
-		map.SuperBigMapUndergroundPreparationFailed = nil
-		map.SuperBigMapUndergroundPassagePairOK = nil
-		map.SuperBigMapUndergroundEnrichmentReachabilityOK = nil
-		map.SuperBigMapUndergroundPassagePreparationDebug = nil
-		map.SuperBigMapUndergroundEnrichmentRelocationDebug = nil
-		map.SuperBigMapUndergroundDeferredGeometry = nil
-		map.SuperBigMapPassageSurfaceFinalCommitted = nil
-		map.SuperBigMapOneToOneGenerationVersion = nil
-	end
 	map.SuperBigMapSourceWidth = nil
 	map.SuperBigMapSourceHeight = nil
 	map.SuperBigMapSourceX = nil
@@ -2586,10 +2926,6 @@ local function AttachPendingMapState(map)
 	if not pending then
 		return false
 	end
-	if map.SuperBigMapNativeGenerationComplete ~= true
-		and map.SuperBigMapPassageBootstrapComplete ~= true then
-		SuperBigMap.GenerationReadiness.InitializeFreshUndergroundExpansionState(map)
-	end
 
 	map.SuperBigMapExpansionPending = true
 	map.SuperBigMapNativeGenerationComplete = nil
@@ -2624,7 +2960,7 @@ local function IsEligibleMapData(map_slot, mapdata, map_instance)
 	-- main-slot-only and surface-only gates, so it gets the same 8192 allocation + native-capped
 	-- generator as the surface (its stretch then applies the identical transform).
 	local underground_ok = cfg_bool("STRETCH_UNDERGROUND", false)
-		and type(mapdata) == "table" and mapdata.Environment == "Underground"
+		and type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata) == "Underground"
 
 	if map_slot ~= 1 and not underground_ok then
 		return false, "not the main map slot"
@@ -2638,7 +2974,7 @@ local function IsEligibleMapData(map_slot, mapdata, map_instance)
 		return false, "missing terrain mapdata"
 	end
 
-	if mapdata.Environment ~= "Surface" and not underground_ok then
+	if Engine.MapDataEnvironment(mapdata) ~= "Surface" and not underground_ok then
 		return false, "not a surface map"
 	end
 
@@ -2793,7 +3129,6 @@ local function PrepareMapDataForExpansion(map_slot, map_name, map_instance, sour
 	}
 	StorePendingMap(map_name, pending)
 
-	SuperBigMap.GenerationReadiness.InitializeFreshUndergroundExpansionState(map_instance)
 	map_instance.SuperBigMapExpansionPending = true
 	map_instance.SuperBigMapNativeGenerationComplete = nil
 	map_instance.SuperBigMapNativeGenerationCompleteSource = nil
@@ -2969,6 +3304,108 @@ local function CopyMigratedTerrain(source, destination)
 	FreeMigrationGrid(source_type, source_type_raw)
 	FreeMigrationGrid(destination_type, destination_type_raw)
 	if not ok then error(err) end
+end
+
+-- 1.1's ApplyForcedImpass writes a source-sized type grid while underground
+-- generation is viewing an expanded backing through native-sized dimensions.
+-- Preserve cell pitch: pad/copy the source rectangle, never rescale it. The
+-- native setter must receive the physical backing size, even in source view.
+function SuperBigMap.InstallSourceTerrainWriteBridge(map, source_w, source_h, backing_w, backing_h, defer_impass)
+	local api = Global("terrain")
+	local set_type, set_impass = api.SetTypeGrid, api.SetForcedImpassFromMask
+	local rebuild_pass = api.RebuildPassability
+	local stats = { type_writes = 0, mask_writes = 0, deferred_masks = 0, deferred_rebuilds = 0 }
+	local function write(original, target, grid, mask, ...)
+		if target ~= map then return original(target, grid, ...) end
+		if mask then
+			local bytes, encode_error = Global("GridWriteStr")(grid)
+			if type(bytes) ~= "string" then
+				stats.error = "forced impassability capture: " .. tostring(encode_error)
+				error(stats.error)
+				return nil
+			end
+			map.SuperBigMapForcedImpassSource = bytes
+			if defer_impass == true then
+				-- Passage anchors have already been generated. Their authored coordinates and
+				-- the surface's nearest-valid-footprint planner do not read this underground
+				-- raster. Keep its exact bytes for the final stretch, before access is allowed,
+				-- instead of installing a temporary source mask that must later be replaced.
+				map.SuperBigMapForcedImpassDeferred = true
+				stats.deferred_masks = stats.deferred_masks + 1
+				return nil
+			end
+		end
+		local w, h = grid:size()
+		local expected_w = w * backing_w / source_w
+		local expected_h = h * backing_h / source_h
+		if expected_w % 1 ~= 0 or expected_h % 1 ~= 0 then
+			stats.error = "source terrain write has non-integral backing dimensions"
+			error(stats.error)
+			return nil
+		end
+		local args = PackValues(...)
+		local raw, padded
+		if mask then
+			padded = Global("NewComputeGrid")(expected_w, expected_h, "U", 8)
+			Global("GridFill")(padded, 0)
+		else
+			raw = api.GetTypeGrid(target)
+			local rw, rh = raw:size()
+			if rw ~= expected_w or rh ~= expected_h then
+				stats.error = "source terrain write does not match physical type-grid dimensions"
+				error(stats.error)
+				return nil
+			end
+			-- Native unscaled, corner-anchored regional writing preserves every cell
+			-- outside the source rectangle. Its API requires a real U8 compute grid;
+			-- the generator's packed grid is not necessarily U8. Exact repacking plus
+			-- this write avoids copying tens of millions of cells into a padded grid.
+			local typed
+			local results = PackValues(pcall(function()
+				typed = Global("GridRepack")(grid, "U", 8)
+				if not typed then return "source type-grid U8 conversion failed" end
+				return original(target, {
+					type_grid = typed, pos = Global("point")(0, 0), scale = 100, centered = false,
+				}, Unpack(args, 1, args.n))
+			end))
+			if typed then FreeMigrationGrid(typed, grid) end
+			if not results[1] or results[2] then
+				stats.error = "source regional type-grid write: " .. tostring(results[2])
+				error(stats.error)
+				return nil
+			end
+			stats.type_writes = stats.type_writes + 1
+			return Unpack(results, 2, results.n)
+		end
+		local results = PackValues(pcall(function()
+			padded:copyrect(grid, Global("box")(0, 0, w, h), Global("point")(0, 0))
+			return original(target, padded, Unpack(args, 1, args.n))
+		end))
+		FreeMigrationGrid(padded, raw)
+		if not results[1] then error(results[2]); return nil end
+		stats[mask and "mask_writes" or "type_writes"] = stats[mask and "mask_writes" or "type_writes"] + 1
+		return Unpack(results, 2, results.n)
+	end
+	local type_wrapper = function(target, grid, ...) return write(set_type, target, grid, false, ...) end
+	local mask_wrapper = function(target, grid, ...) return write(set_impass, target, grid, true, ...) end
+	local rebuild_wrapper = function(target, ...)
+		-- Only the final native rebuild AFTER the captured mask is redundant. Earlier
+		-- generation queries and other maps keep their original rebuilds. Final expanded
+		-- terrain is rebuilt synchronously before underground access/entrance validation.
+		if target == map and stats.deferred_masks > 0 then
+			stats.deferred_rebuilds = stats.deferred_rebuilds + 1
+			return nil
+		end
+		return rebuild_pass(target, ...)
+	end
+	api.SetTypeGrid = type_wrapper
+	if type(set_impass) == "function" then api.SetForcedImpassFromMask = mask_wrapper end
+	if defer_impass == true and type(rebuild_pass) == "function" then api.RebuildPassability = rebuild_wrapper end
+	return function()
+		if api.SetTypeGrid == type_wrapper then api.SetTypeGrid = set_type end
+		if api.SetForcedImpassFromMask == mask_wrapper then api.SetForcedImpassFromMask = set_impass end
+		if api.RebuildPassability == rebuild_wrapper then api.RebuildPassability = rebuild_pass end
+	end, stats
 end
 
 local function MapObjects(map)
@@ -3234,26 +3671,48 @@ end
 -- through the passage bootstrap and delegate the query to it. Retention is released as soon as the
 -- bootstrap's selection window closes; the slot cost is one of the thirteen idle slots measured
 -- free at that call (iter-012), never the one the underground phase uses.
+function SuperBigMap.PrepareTemporarySourceForUnload(source, deferred)
+	if not deferred then return true end
+	local reason = "SuperBigMapVanillaSourceMigration"
+	local edits = source.SuspendPassEditsReasons
+	local processes = source.SuspendProcessReasons
+	local pass = type(processes)=="table" and processes.Passability
+	local cancel = Global("CancelProcessing")
+	local function sole(t, key)
+		return type(t)=="table" and t[key]~=nil and next(t)==key and next(t,key)==nil
+	end
+	-- The source's last query has finished and this owned backing is about to
+	-- be destroyed. Cancel its deferred Lua passability callbacks through the
+	-- engine's teardown API, just as DoneMap does, BEFORE DoneMap checks for
+	-- unbalanced processing reasons. Do not flush a grid nobody will read again,
+	-- clear a foreign reason, or suppress the engine's cleanup assertion.
+	if sole(edits,reason) and sole(processes,"Passability") and sole(pass,"PassEdits")
+		and type(cancel)=="function" then
+		local ok = pcall(cancel,source,"Passability")
+		if ok and not source.SuspendProcessReasons.Passability
+			and not (source.SuspendedProcessing and source.SuspendedProcessing.Passability) then
+			return true
+		end
+	end
+	-- Changed engine protocol: retain the normal balanced flush as a fallback.
+	if type(source.ResumePassEdits)~="function" then return false,"source resume API unavailable" end
+	local ok,why=pcall(source.ResumePassEdits,source,reason)
+	if not ok then return false,tostring(why) end
+	if source.SuspendPassEditsReasons and next(source.SuspendPassEditsReasons) then
+		return false,"temporary source retains another pass-edit owner"
+	end
+	for _,reasons in pairs(source.SuspendProcessReasons or {}) do
+		if type(reasons)=="table" and next(reasons) then
+			return false,"temporary source retains another processing owner"
+		end
+	end
+	return true
+end
+
 local function ReleaseRetainedNativeSourceMap(surface_map, reason)
 	local retention = type(surface_map) == "table"
 		and surface_map.SuperBigMapRetainedNativeSourceMap or nil
-	if type(retention) ~= "table" then
-		-- The in-place Surface architecture never allocates a second map, so there is no slot to
-		-- unload. Treat that narrowly certified state as an already-complete release instead of
-		-- weakening the generic fail-closed path. The certificate is stamped only after stock
-		-- generation and every native-source capture required by the stretch have succeeded.
-		local in_place_version = type(surface_map) == "table"
-			and surface_map.SuperBigMapSurfaceSourceGeneratedInPlaceVersion or nil
-		if in_place_version == 1
-			and surface_map.SuperBigMapRetainedNativeSourceUnloadFailed == nil then
-			LoadingStep("in-place vanilla source requires no retained backing release", {
-				architecture_version = in_place_version,
-				reason = tostring(reason),
-			}, surface_map)
-			return true
-		end
-		return false
-	end
+	if type(retention) ~= "table" then return false end
 	surface_map.SuperBigMapRetainedNativeSourceMap = nil
 	local maps = Global("Maps")
 	local change_map_in_slot = Global("ChangeMapInSlot")
@@ -3271,6 +3730,13 @@ local function ReleaseRetainedNativeSourceMap(surface_map, reason)
 	local unload_token = LoadingBegin("unload retained vanilla source backing", surface_map, {
 		source_slot = tostring(slot), reason = tostring(reason),
 	})
+	local ready,prepare_error=SuperBigMap.PrepareTemporarySourceForUnload(retention.map,retention.pass_edits_deferred)
+	if not ready then
+		surface_map.SuperBigMapRetainedNativeSourceMap=retention
+		surface_map.SuperBigMapRetainedNativeSourceUnloadFailed=tostring(prepare_error)
+		LoadingEnd(unload_token,{error=tostring(prepare_error)},false)
+		return false
+	end
 	local unload_call_ok, unload_error = pcall(change_map_in_slot, slot, "")
 	local unload_ok = unload_call_ok and unload_error == nil
 	if not unload_ok and retention.pass_edits_deferred and retention.map
@@ -4650,18 +5116,14 @@ function ElevatorSupplyRepair.Schedule(map, reason)
 	end
 	State.elevator_supply_repair_scheduled[map] = tostring(reason)
 	local function run()
-		local scheduled_reason = State.elevator_supply_repair_scheduled[map]
-		State.elevator_supply_repair_scheduled[map] = nil
-		if Global("CurrentMap") ~= map or not IsExpandedSupplyContext(map) then
-			ExpansionAudit("ELEVATOR_SUPPLY_REPAIR_SKIPPED", {
-				reason = tostring(scheduled_reason), current_map = tostring(Global("CurrentMap")),
-			}, map)
-			return
-		end
-		ElevatorSupplyRepair.Networks(map,
-			"scheduled after supply connection: " .. tostring(scheduled_reason))
-		ElevatorSupplyRepair.CargoNetworks(map,
-			"scheduled after local connection: " .. tostring(scheduled_reason))
+		-- The suspended thread may be saved. Do not capture transient module/state
+		-- tables; the mod environment itself has a stable engine persistence ID.
+		local live = rawget(_G, "SuperBigMap")
+		local live_state = live.State
+		local scheduled_reason = live_state.elevator_supply_repair_scheduled
+			and live_state.elevator_supply_repair_scheduled[map] or reason
+		if live_state.elevator_supply_repair_scheduled then live_state.elevator_supply_repair_scheduled[map] = nil end
+		live.ElevatorSupplyRepair.RunScheduled(map, scheduled_reason)
 	end
 	if type(map.CreateGameTimeThread) == "function" then
 		map:CreateGameTimeThread(run)
@@ -4677,6 +5139,19 @@ function ElevatorSupplyRepair.Schedule(map, reason)
 	end
 	create(run)
 	return true
+end
+
+function ElevatorSupplyRepair.RunScheduled(map, scheduled_reason)
+		if Global("CurrentMap") ~= map or not IsExpandedSupplyContext(map) then
+			ExpansionAudit("ELEVATOR_SUPPLY_REPAIR_SKIPPED", {
+				reason = tostring(scheduled_reason), current_map = tostring(Global("CurrentMap")),
+			}, map)
+			return
+		end
+		ElevatorSupplyRepair.Networks(map,
+			"scheduled after supply connection: " .. tostring(scheduled_reason))
+		ElevatorSupplyRepair.CargoNetworks(map,
+			"scheduled after local connection: " .. tostring(scheduled_reason))
 end
 end
 
@@ -4938,7 +5413,7 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 	if not destination or not destination.mapdata then
 		return false, "expanded destination map data is unavailable"
 	end
-	if destination.mapdata.Environment ~= "Surface" then
+	if Engine.MapDataEnvironment(destination.mapdata) ~= "Surface" then
 		return false, "destination is not a surface map"
 	end
 
@@ -5074,6 +5549,7 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 	SuperBigMap.State.vanilla_source_migration_active = true
 	SuperBigMap.State.pending_vanilla_underground_seed = nil
 	SuperBigMap.State.underground_seed_reservation_trace = nil
+	local native_composition_error
 	local ok, migration_error = pcall(function()
 		local allocation_token = LoadingBegin("allocate temporary vanilla backing", destination,
 			{ source_slot = source_slot })
@@ -5155,9 +5631,9 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 			mode = discard_source_pass_edits and "discard_on_unload" or "flush",
 		})
 		if discard_source_pass_edits then
-			-- Nothing downstream consumes source.passable/buildable: height/type are stretched directly,
-			-- marker state is value-captured, and transferred objects are revalidated on destination.
-			-- Keep the batch suspended so ChangeMapInSlot can destroy it without first rebuilding it.
+			-- Height/type are stretched directly and transferred objects are revalidated on
+			-- destination. Retain the native source for the passage-query bridge below, but
+			-- do not add a final migration flush before releasing that isolated backing.
 			source_pass_edits_deferred = true
 		else
 			if type(source.ResumePassEdits) == "function" then
@@ -5205,16 +5681,10 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 				reserved_seed = tostring(pending.seed),
 				authority_tag = tostring(pending.authority_tag or "production"),
 			}, destination)
-			-- Read the authored underground entrance markers now, on this real-time thread. The
-			-- capsule planner needs them but runs where ChangeMapInSlot's yield requirement may not
-			-- hold; after this the oracle answers from cache. Not fatal if it fails.
-			local oracle = SuperBigMap.UndergroundOracle
-			if type(oracle) == "table" and type(oracle.Prime) == "function" then
-				SafeCall(oracle.Prime, destination)
-			end
 		else
 			SuperBigMap.State.test_twin_underground_seed = nil
 		end
+		destination.SuperBigMapRequestedAnomalies = source.SuperBigMapRequestedAnomalies
 		local coordinate_capture_token = LoadingBegin("capture native enrichment coordinates", source)
 		source_generated_enrichments = CaptureGeneratedNativeEnrichments(
 			source, "temporary vanilla backing generation complete")
@@ -5274,8 +5744,6 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 			and type(AnnotateDecorRelief) == "function"
 		local direct_terrain_ok, direct_terrain_grids = false, 0
 		if direct_terrain then
-			SuperBigMap.OptimizationTrace.Start(destination,
-				"temporary-source direct terrain stretch")
 			local direct_token = LoadingBegin(
 				"stretch temporary source terrain directly to destination", destination)
 			local call_ok, stretch_ok, stretched_grids = pcall(
@@ -5313,6 +5781,20 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 		LoadingStep("native enrichment records staged on destination", {
 			record_count = #native_enrichment_records,
 		}, destination)
+		if Engine.MapDataEnvironment(source.mapdata) == "Surface" then
+			local validation = SuperBigMap.DecorationValidation
+			source.SuperBigMapSupportIdSequence = math.max(source.SuperBigMapSupportIdSequence or 0,
+				destination.SuperBigMapSupportIdSequence or 0)
+			local capture = validation and validation.CaptureNativeCompositions(source)
+			if type(capture) ~= "table" or not capture.captured then
+				native_composition_error = "native rock composition capture failed"
+				error(native_composition_error)
+				return false
+			end
+			destination.SuperBigMapNativeCompositionCapture = capture
+			destination.SuperBigMapSupportIdSequence = math.max(destination.SuperBigMapSupportIdSequence or 0,
+				source.SuperBigMapSupportIdSequence or 0)
+		end
 		local object_transfer_token = LoadingBegin("transfer generated non-enrichment objects", destination)
 		local transferred = TransferGeneratedObjects(source, destination, source_baseline,
 			native_enrichment_excluded)
@@ -5343,6 +5825,7 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 		destination.SuperBigMapSurfaceBuildableCurrent = true
 	end)
 
+	if native_composition_error then ok, migration_error = false, native_composition_error end
 	-- Always restore the real surface as current and release the temporary slot. This also keeps
 	-- the slot available for the vanilla additional-map/underground phase that follows Generate.
 	rawset(_G, "MainMap", destination_main_map)
@@ -5372,7 +5855,9 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 	elseif maps[source_slot] then
 		local unload_token = LoadingBegin("unload temporary vanilla backing", destination,
 			{ source_slot = source_slot, pass_edits_deferred = tostring(source_pass_edits_deferred) })
-		local unload_call_ok, unload_error = pcall(change_map_in_slot, source_slot, "")
+		local ready,prepare_error=SuperBigMap.PrepareTemporarySourceForUnload(source,source_pass_edits_deferred)
+		local unload_call_ok, unload_error=false,prepare_error
+		if ready then unload_call_ok,unload_error=pcall(change_map_in_slot,source_slot,"") end
 		local unload_ok = unload_call_ok and unload_error == nil
 		local resumed_for_retry = false
 		if not unload_ok and source_pass_edits_deferred and source
@@ -5422,8 +5907,6 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 		end
 	end
 	if not ok then
-		SuperBigMap.OptimizationTrace.Before(
-			"temporary source migration rollback cleanup", destination)
 		local pending = SuperBigMap.State.pending_vanilla_underground_seed
 		if type(pending) ~= "table" or pending.surface == destination then
 			SuperBigMap.State.pending_vanilla_underground_seed = nil
@@ -5445,16 +5928,10 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 		end
 		destination.SuperBigMapPendingNativeSurfacePassageBuildable = nil
 		ReleaseRetainedNativeSourceMap(destination, "temporary source migration failed")
-		SuperBigMap.OptimizationTrace.After(
-			"temporary source migration rollback cleanup", destination)
 	end
 	SuperBigMap.State.vanilla_source_migration_active = false
 	if not ok then
 		EndSurfaceExpansionLoading(destination)
-		SuperBigMap.OptimizationTrace.Error("temporary source migration", destination,
-			migration_error)
-		SuperBigMap.OptimizationTrace.Finish(destination, false,
-			"temporary source migration failed")
 		error("temporary vanilla source migration failed: " .. tostring(migration_error))
 	end
 	SetLoadingPhase("Finishing the expanded map...")
@@ -5648,26 +6125,52 @@ local function ArtefactClearObstructions(object, obj_prefab_marker, landscape_po
 		landscape_pos, flatten_shape)
 end
 
+function SuperBigMap.PrepareProvisionalSurfacePassageBuildable(object, shape)
+	-- Only the source-space buildable bridge is needed by the next native search.
+	-- ClearObstructions also permanently deletes rocks and entire prefab collections
+	-- at this provisional pose, which the final entrance does not occupy. SessionRandom
+	-- fallback poses vary between runs, so that obsolete deletion damages native terrain
+	-- and makes the final pass grid nondeterministic. Retain the native mark/repair/finish
+	-- transaction, but leave every surface object in place. Final commitment still uses
+	-- AlignPassagePairsToSharedHex's full candidate and footprint checks.
+	local map, pos = object:GetMap(), object:GetPos()
+	Global("LandscapeMarkCancel")(map)
+	local landscape = Global("LandscapeMarkStart")(map, pos)
+	if not landscape then error("provisional passage landscape is unavailable"); return false end
+	local ok, err = pcall(function()
+		local primes, bbox = Global("Landscape_MarkShape")(map, landscape.mark, shape,
+			pos, object:GetAngle(), map.landscape_grid, map.object_hex_grid)
+		if not primes then error("provisional passage shape marking failed"); return false end
+		landscape.bbox = Global("Extend")(landscape.bbox, bbox)
+		landscape.primes = landscape.primes + primes
+		Global("Landscape_FixBuildable")(landscape, landscape.grid, map.buildable.z_grid,
+			Global("buildUnbuildableZ")(), Global("guim") / 3)
+		return true
+	end)
+	local finish_ok, finish_err = pcall(Engine.FinishLandscape, map, landscape.mark)
+	if not ok or err ~= true or not finish_ok then
+		error("provisional passage buildable repair failed: " .. tostring(
+			not ok and err or not finish_ok and finish_err or "shape marking failed"))
+		return false
+	end
+	return true
+end
+
 local function DeferredArtefactPreflight(map)
 	local required = {
-		PlaceBuildingIn = Global("PlaceBuildingIn"),
-		SpawnUndergroundPassage = Global("SpawnUndergroundPassage"),
-		ClearObstructions = Global("ClearObstructions"),
-		GetExtendedSpawnShape = Global("GetExtendedSpawnShape"),
-		GetEnclosedShape = Global("GetEnclosedShape"),
-		GetEntityOutlineShape = Global("GetEntityOutlineShape"),
-		ShrinkShape = Global("ShrinkShape"),
-		FlattenTerrainInBuildShape = Global("FlattenTerrainInBuildShape"),
-		HexShapeForEach = Global("HexShapeForEach"),
-		HexToWorld = Global("HexToWorld"),
-		WorldToHex = Global("WorldToHex"),
-		buildUnbuildableZ = Global("buildUnbuildableZ"),
-		DoneObject = Global("DoneObject"),
-		point = Global("point"),
-		RGB = Global("RGB"),
+		"PlaceBuildingIn", "SpawnUndergroundPassage", "ClearObstructions",
+		"LandscapeMarkCancel", "LandscapeMarkStart", "Landscape_MarkShape",
+		"Landscape_FixBuildable", "LandscapeFinish", "Extend", "GetExtendedSpawnShape",
+		"GetEntityOutlineShape", "ShrinkShape", "FlattenTerrainInBuildShape",
+		"HexShapeForEach", "HexToWorld", "WorldToHex", "buildUnbuildableZ", "DoneObject",
+		"point", "RGB",
 	}
-	for name, fn in pairs(required) do
-		if type(fn) ~= "function" then return false, name .. " is unavailable" end
+	for _, name in ipairs(required) do
+		if type(Global(name)) ~= "function" then return false, name .. " is unavailable" end
+	end
+	local guim_value = Global("guim")
+	if type(guim_value) ~= "number" or not (guim_value > 0 and guim_value < math.huge) then
+		return false, "guim is unavailable"
 	end
 	if not map or type(map.MapGet) ~= "function"
 		or type(map.SuspendPassEdits) ~= "function" or type(map.ResumePassEdits) ~= "function"
@@ -5822,7 +6325,7 @@ local function CaptureDeferredWonderSourceFlattenTarget(map, marker, wonder_clas
 	if type(entity) ~= "string" or entity == "" then
 		return false, "building template entity unavailable"
 	end
-	local shape = Global("GetEnclosedShape")(entity)
+	local shape = Engine.WonderFlattenShape(entity)
 	if type(shape) ~= "table" then
 		return false, "vanilla enclosed shape unavailable"
 	end
@@ -5955,7 +6458,7 @@ local function BootstrapPassagesAndDeferWonders(env)
 	if not ready then return false, reason end
 	local surface_map = Global("MainMap")
 	if type(surface_map) ~= "table" or surface_map == map
-		or type(surface_map.mapdata) ~= "table" or surface_map.mapdata.Environment ~= "Surface" then
+		or type(surface_map.mapdata) ~= "table" or Engine.MapDataEnvironment(surface_map.mapdata) ~= "Surface" then
 		return false, "surface map is unavailable"
 	end
 	local rhelpers = env.rhelpers
@@ -6122,38 +6625,12 @@ local function BootstrapPassagesAndDeferWonders(env)
 			return passage, shape
 		end
 	end
-	-- v966 first-access generation binds the stock artefact loop to two already-persisted Surface
-	-- capsules. The binder deliberately bypasses FindPassageSpawnPos: passage coordinates are the
-	-- private descriptor's domain, and deferred access must not consume the live Surface RNG. Marker
-	-- shuffle/order, underground marker creation, linkage, obstruction clearing, and every later UG
-	-- generator operation remain in this canonical bootstrap loop.
-	local lazy_binding = SuperBigMap.State.lazy_underground_passage_binding
-	if type(lazy_binding) == "table" and lazy_binding.surface == surface_map
-		and type(lazy_binding.wrapper) == "function" then
-		spawn_surface_anchor = lazy_binding.wrapper
-	end
 	local get_shape = Global("GetExtendedSpawnShape")
 	local for_each_hex = Global("HexShapeForEach")
 	local hex_to_world = Global("HexToWorld")
 	local world_to_hex = Global("WorldToHex")
 	local unbuildable_z = Global("buildUnbuildableZ")()
 	local done_object = Global("DoneObject")
-	local RestoreSurfaceBuildableBridge
-	if type(lazy_binding) == "table" then
-		-- The descriptor capsules were selected and flattened against the authoritative final Surface
-		-- before T1. They need neither the retained source buildable grid nor the temporary native-map
-		-- passability bridge. This is also the save/load-safe path: neither native grid is serialized.
-		RestoreSurfaceBuildableBridge = function()
-			ReleaseRetainedNativeSourceMap(surface_map,
-				"lazy passage capsules bypassed source selection")
-			local retained = surface_map.SuperBigMapPendingNativeSurfacePassageBuildable
-			if type(retained) == "table" and retained.grid then
-				SuperBigMap.FreeOwnedGrid(retained.grid)
-				retained.grid = nil
-			end
-			surface_map.SuperBigMapPendingNativeSurfacePassageBuildable = nil
-		end
-	else
 	local pending_surface_buildable =
 		surface_map.SuperBigMapPendingNativeSurfacePassageBuildable
 	if type(pending_surface_buildable) ~= "table"
@@ -6191,23 +6668,29 @@ local function BootstrapPassagesAndDeferWonders(env)
 		pcall(pause_ild, "SBMNativeSurfacePassageBuildableBridge")
 	end
 	local copy_ok, copy_error = pcall(function()
-		for y = 0, source_hex_h - 1 do
-			for x = 0, source_hex_w - 1 do
-				padded_surface_grid:set(x, y, pending_surface_buildable.grid:get(x, y))
-			end
+		-- Both are native U16 grids. Copy the exact source rectangle without
+		-- resampling/conversion or one Lua-to-native get/set pair per cell. The
+		-- destination's unbuildable padding remains untouched.
+		if type(padded_surface_grid.copyrect) ~= "function" then
+			error("native buildable-grid rectangle copy unavailable")
+			return false
 		end
+		padded_surface_grid:copyrect(pending_surface_buildable.grid,
+			Global("box")(0, 0, source_hex_w, source_hex_h), Global("point")(0, 0))
+		return true
 	end)
 	if type(resume_ild) == "function" then
 		pcall(resume_ild, "SBMNativeSurfacePassageBuildableBridge")
 	end
-	if not copy_ok then
+	if not copy_ok or copy_error ~= true then
 		SuperBigMap.FreeOwnedGrid(padded_surface_grid)
 		error("surface passage buildable bridge copy failed: " .. tostring(copy_error))
+		return false, "surface passage buildable bridge copy failed: " .. tostring(copy_error)
 	end
 	surface_map.buildable.z_grid = padded_surface_grid
 	local restore_fallback_radius
 	local restore_passability_bridge
-	RestoreSurfaceBuildableBridge = function()
+	local function RestoreSurfaceBuildableBridge()
 		if restore_fallback_radius then
 			restore_fallback_radius()
 			restore_fallback_radius = nil
@@ -6359,7 +6842,6 @@ local function BootstrapPassagesAndDeferWonders(env)
 			source_slot = tostring(retention.slot),
 		}, surface_map)
 	end
-	end
 	local successful = {}
 	map:SuspendPassEdits("SuperBigMap_PassageBootstrap")
 	local ok, err = pcall(function()
@@ -6379,8 +6861,9 @@ local function BootstrapPassagesAndDeferWonders(env)
 					SafeCall(provenance.RecordNativeSpawn, surface_anchor,
 						"native_spawn", "SpawnUndergroundPassage")
 				end
-				ArtefactClearObstructions(surface_anchor, surface_map.obj_prefab_marker,
-					surface_anchor:GetPos(), surface_shape)
+				if not SuperBigMap.PrepareProvisionalSurfacePassageBuildable(surface_anchor, surface_shape) then
+					return "provisional surface passage buildable repair did not complete"
+				end
 				local underground_anchor = ArtefactSpawnMarkerBuilding(marker, "SurfacePassage", map)
 				if provenance and type(provenance.RecordNativeSpawn) == "function" then
 					SafeCall(provenance.RecordNativeSpawn, underground_anchor,
@@ -6415,13 +6898,14 @@ local function BootstrapPassagesAndDeferWonders(env)
 			end
 		end
 		for _, marker in ipairs(passage_markers) do done_object(marker) end
+		return true
 	end)
 	local resume_ok, resume_err = pcall(map.ResumePassEdits, map, "SuperBigMap_PassageBootstrap")
 	RestoreSurfaceBuildableBridge()
-	if not ok or not resume_ok then
+	if not ok or err ~= true or not resume_ok then
 		for _, wonder in ipairs(native_wonders) do pcall(done_object, wonder) end
-		if not ok then error("passage-only artefact bootstrap failed: " .. tostring(err)) end
-		error("passage bootstrap ResumePassEdits failed: " .. tostring(resume_err))
+		return false, "passage-only artefact bootstrap failed: "
+			.. tostring(not resume_ok and resume_err or err)
 	end
 	-- Stock actual wonders remain live through the later PlaceAnomalies and PlaceObstructions
 	-- procedures. Keep these temporary source-domain objects until the ProcInvoke wrapper consumes
@@ -6430,10 +6914,7 @@ local function BootstrapPassagesAndDeferWonders(env)
 	if type(AlignPassagePairsToSharedHex) ~= "function" then
 		error("passage bootstrap common-hex planner is unavailable")
 	end
-	local plan_ok, plan_stats = AlignPassagePairsToSharedHex(map, {
-		source_bootstrap = true,
-		fixed_surface_capsules = type(lazy_binding) == "table",
-	})
+	local plan_ok, plan_stats = AlignPassagePairsToSharedHex(map, { source_bootstrap = true })
 	if plan_ok ~= true then
 		error("passage bootstrap common-hex planning failed: "
 			.. tostring(plan_stats and plan_stats.error or "unknown error"))
@@ -6520,7 +7001,7 @@ end
 -- affine anchors used during materialization, then every deposit placement query performs only a
 -- single hash lookup. Unioning the enclosed and outline shapes covers both the playable interior
 -- and the authored wall/crystal geometry without adding an artificial clearance ring.
-function WonderVerticalDiagnostics.ReserveDeferredUndergroundWonderFootprints(map, deposit_rules)
+function WonderVerticalDiagnostics.ReserveDeferredUndergroundWonderFootprints(map, deposit_rules, from_live_wonders)
 	if type(deposit_rules) ~= "table"
 		or type(deposit_rules.SetUndergroundWonderReservedHexes) ~= "function" then
 		return false, { error = "underground wonder reservation API is unavailable" }
@@ -6528,7 +7009,7 @@ function WonderVerticalDiagnostics.ReserveDeferredUndergroundWonderFootprints(ma
 	local ratios, ratio_error = DeferredWonderScaleRatios(map)
 	if not ratios then return false, { error = tostring(ratio_error) } end
 	local templates = Global("BuildingTemplates")
-	local get_enclosed = Global("GetEnclosedShape")
+	local get_enclosed = Engine.WonderFlattenShape
 	local get_outline = Global("GetEntityOutlineShape")
 	local point_fn = Global("point")
 	local world_to_hex = Global("WorldToHex")
@@ -6544,8 +7025,9 @@ function WonderVerticalDiagnostics.ReserveDeferredUndergroundWonderFootprints(ma
 
 	local reserved, classes = {}, {}
 	local wonders, source_shape_hexes, scaled_shape_hexes = 0, 0, 0
-	for _, marker in ipairs(ArtefactMapGet(map, "BuriedWonderMarker")) do
-		local class_name = marker and marker.SuperBigMapDeferredWonderClass
+	for _, marker in ipairs(ArtefactMapGet(map,
+		from_live_wonders and "UndergroundWonder" or "BuriedWonderMarker")) do
+		local class_name = marker and (from_live_wonders and marker.class or marker.SuperBigMapDeferredWonderClass)
 		if type(class_name) == "string" and class_name ~= "" then
 			local template = templates[class_name]
 			local entity = type(template) == "table" and template.entity or nil
@@ -6728,7 +7210,7 @@ function WonderVerticalDiagnostics.Snapshot(wonder, marker, map, ratios, flatten
 		end
 	end
 	local shape
-	local get_enclosed = Global("GetEnclosedShape")
+	local get_enclosed = Engine.WonderFlattenShape
 	local get_outline = Global("GetEntityOutlineShape")
 	local shrink = Global("ShrinkShape")
 	if type(entity) == "string" and type(get_enclosed) == "function" then
@@ -7128,7 +7610,7 @@ end
 
 function WonderVerticalDiagnostics.FlattenDeferredWonder(
 	wonder, marker, ratios, preserve_stock_invalid_z)
-	local get_enclosed = Global("GetEnclosedShape")
+	local get_enclosed = Engine.WonderFlattenShape
 	local shrink = Global("ShrinkShape")
 	local get_outline = Global("GetEntityOutlineShape")
 	local for_each_hex = Global("HexShapeForEach")
@@ -7181,7 +7663,7 @@ function WonderVerticalDiagnostics.FlattenDeferredWonder(
 	end
 	if buildable_z then
 		flatten(shape, wonder, map.buildable.z_grid, map.object_hex_grid,
-			Global("g_NCF_FlatInner"), Global("g_NCF_FlatOuter"), -1, buildable_z)
+			Global("g_NCF_FlatInner"), Engine.WonderFlattenOuter(), -1, buildable_z)
 		-- SpawnMarkerBuilding deliberately copied the vanilla marker's InvalidZ. Vanilla resolves it
 		-- immediately against this floor because the generated underground is already current; SBM's
 		-- destination is still off-screen here. Resolve it explicitly now so the later map activation
@@ -7226,7 +7708,7 @@ end
 -- the already-verified terrain footprint remains unchanged.
 function WonderVerticalDiagnostics.RestoreExpectedPositionsBeforeAnomalySpawn(map, reason)
 	if type(map) ~= "table" or type(map.mapdata) ~= "table"
-		or map.mapdata.Environment ~= "Underground" then
+		or Engine.MapDataEnvironment(map.mapdata) ~= "Underground" then
 		return false, { error = "target is not an underground map" }
 	end
 	local ratios, ratio_error = DeferredWonderScaleRatios(map)
@@ -7272,11 +7754,13 @@ function WonderVerticalDiagnostics.RestoreExpectedPositionsBeforeAnomalySpawn(ma
 	local correction_reason = "SuperBigMap_PreWonderAnomalyReseat"
 	local suspended = false
 	local ok, correction_error = pcall(function()
-		map:SuspendPassEdits(correction_reason)
-		suspended = true
 		for _, candidate in ipairs(candidates) do
 			local wonder = candidate.wonder
 			if candidate.wrong then
+				if not suspended then
+					map:SuspendPassEdits(correction_reason)
+					suspended = true
+				end
 				local had_grids = wonder.grids_applied == true
 				if had_grids then
 					if type(wonder.RemoveFromGrids) ~= "function"
@@ -7334,21 +7818,94 @@ end
 -- Vanilla leaves a newly spawned buried wonder at InvalidZ and flattens its terrain immediately.
 -- That is safe while vanilla generates the current underground map: the object resolves against
 -- the freshly flattened floor. SBM materializes the wonders while the underground is off-screen.
--- EngineSetCurrentMapSlot can then discard that off-screen flatten before resolving InvalidZ,
--- raising a wonder onto restored relief and allowing the relief to intersect its entity. Reapply
--- only the stored vanilla-derived footprint once the map is current, and make floor Z explicit.
+-- Legacy saves can lose that off-screen flatten before resolving InvalidZ. Fresh maps instead
+-- preserve vanilla clearance in the source height field before resampling; do not flatten again.
+-- The native terrain-hole raster is separate from both the height grid and the
+-- passability grid. Surfaces transformed on a non-current expanded map can retain
+-- a partial source imprint even after a full gameplay-grid rebuild. Publish their
+-- final registration on the current map before releasing the loading cover. No
+-- pose/scale/height writes, extra terrain scan, sleeps or additional rebuilds.
+function WonderVerticalDiagnostics.FinalizeTerrainSurfaces(map, reason, force)
+	if not map or map.SuperBigMapUndergroundStretchDone ~= true
+		or not map.mapdata or Engine.MapDataEnvironment(map.mapdata) ~= "Underground" then
+		return true, { skipped = true }
+	end
+	if Global("CurrentMap") ~= map then return false, "wonder surface publication requires the current map" end
+	local constants, surfaces = Global("const"), Global("EntitySurfaces")
+	local has_surfaces = Global("HasAnySurfaces")
+	if not constants or not constants.efApplyToGrids or not surfaces
+		or not surfaces.TerrainHole or not surfaces.Height or type(has_surfaces) ~= "function" then
+		return false, "native wonder surface helpers are unavailable"
+	end
+	local ready = WonderVerticalDiagnostics.TerrainSurfacesReady
+	if not ready then
+		ready = setmetatable({}, { __mode = "k" })
+		WonderVerticalDiagnostics.TerrainSurfacesReady = ready
+	end
+	local refreshed = 0
+	for _, wonder in ipairs(ArtefactMapGet(map, "UndergroundWonder")) do
+		if (force or not ready[wonder]) and wonder.SuperBigMapWonderFlattenZ ~= nil
+			and has_surfaces(wonder, surfaces.TerrainHole + surfaces.Height, true)
+			and wonder:GetEnumFlags(constants.efApplyToGrids) ~= 0 then
+			local ok, err = pcall(function()
+				wonder:ClearEnumFlags(constants.efApplyToGrids)
+				wonder:SetEnumFlags(constants.efApplyToGrids)
+			end)
+			if not ok then
+				pcall(wonder.SetEnumFlags, wonder, constants.efApplyToGrids)
+				return false, tostring(err)
+			end
+			ready[wonder] = true
+			refreshed = refreshed + 1
+		end
+	end
+	LoadingStep("underground wonder native surfaces published", {
+		reason = tostring(reason), refreshed = refreshed,
+	}, map)
+	return true, { refreshed = refreshed }
+end
+
 function WonderVerticalDiagnostics.ReseatAll(map, reason)
 	if type(map) ~= "table" or type(map.mapdata) ~= "table"
-		or map.mapdata.Environment ~= "Underground"
+		or Engine.MapDataEnvironment(map.mapdata) ~= "Underground"
 		or map.SuperBigMapUndergroundStretchDone ~= true then
 		return true, { skipped = true, reason = "not a completed expanded underground" }
 	end
 	if Global("CurrentMap") ~= map then
 		return false, "expanded underground wonder reseat requires the current map"
 	end
+	-- The native-source pipeline already performed vanilla's complete flatten/clear
+	-- transaction BEFORE resampling the terrain. Replaying a rounded expanded hex
+	-- footprint here is not the same transform: it shaves neighbouring cliffs and
+	-- creates shelves. Preserve the copied height field; only restore exact object
+	-- anchors and publish their native cutting surfaces on map activation.
+	if map.SuperBigMapDeferredUndergroundWondersSourceCleared == true then
+		local positions_ok, result =
+			WonderVerticalDiagnostics.RestoreExpectedPositionsBeforeAnomalySpawn(map, reason)
+		if not positions_ok and result and result.checked == 0 then
+			-- A wonder can be removed by later gameplay; no surviving stamped
+			-- objects is not a terrain failure (same behaviour as the legacy path).
+			return true, { skipped = true, reason = "no stretched underground wonders" }
+		end
+		if positions_ok then
+			local surfaces_ok, surfaces_result = WonderVerticalDiagnostics.FinalizeTerrainSurfaces(map, reason)
+			if not surfaces_ok then positions_ok, result = false, { error = tostring(surfaces_result) } end
+		end
+		if not positions_ok then
+			map.SuperBigMapWonderLifecycleReseatFailed = tostring(result and result.error)
+			return false, result
+		end
+		map.SuperBigMapWonderLifecycleReseatFailed = nil
+		map.SuperBigMapWonderLifecycleReseatDone = true
+		result.terrain_preserved = true
+		LoadingStep("underground source-cleared wonder lifecycle finalized", result, map)
+		return true, result
+	end
+	-- Legacy expanded saves without native-source clearance still need the older
+	-- footprint migration below. Never apply it to source-cleared generated maps.
 	local ratios, ratio_error = DeferredWonderScaleRatios(map)
 	if type(ratios) ~= "table" then return false, tostring(ratio_error) end
-	local get_enclosed = Global("GetEnclosedShape")
+	local get_enclosed = Engine.WonderFlattenShape
 	local get_outline = Global("GetEntityOutlineShape")
 	local shrink = Global("ShrinkShape")
 	local flatten = Global("FlattenTerrainInShape")
@@ -7404,7 +7961,7 @@ function WonderVerticalDiagnostics.ReseatAll(map, reason)
 
 	local correction_reason = "SuperBigMap_CurrentUndergroundWonderReseat"
 	local geometry_diagnostics_enabled = WonderGeometryDiagnosticsEnabled()
-	local flat_inner, flat_outer = Global("g_NCF_FlatInner"), Global("g_NCF_FlatOuter")
+	local flat_inner, flat_outer = Global("g_NCF_FlatInner"), Engine.WonderFlattenOuter()
 	local suspended = false
 	local corrected_terrain, corrected_xy, corrected_z = 0, 0, 0
 	local ok, err = pcall(function()
@@ -7545,6 +8102,11 @@ function WonderVerticalDiagnostics.ReseatAll(map, reason)
 		end
 		verified = verified + 1
 	end
+	local surfaces_ok, surfaces_result = WonderVerticalDiagnostics.FinalizeTerrainSurfaces(map, reason)
+	if not surfaces_ok then
+		map.SuperBigMapWonderLifecycleReseatFailed = tostring(surfaces_result)
+		return false, surfaces_result
+	end
 	map.SuperBigMapWonderLifecycleReseatFailed = nil
 	map.SuperBigMapWonderLifecycleReseatDone = true
 	LoadingStep("underground buried wonder lifecycle reseat", {
@@ -7640,13 +8202,17 @@ end
 
 local function SettleUndergroundSceneResources(map, reason)
 	local settled, result = WaitForUndergroundResourceRequests(map, reason, 15000)
-	if settled then return true, result end
+	if settled then
+		local surfaces_ok, surfaces_result = WonderVerticalDiagnostics.FinalizeTerrainSurfaces(map, reason, true)
+		return surfaces_ok, surfaces_ok and result or surfaces_result
+	end
 	-- A large texture can still be completing disk IO at the first timeout. Keep the existing
 	-- loading screen in front for one bounded retry instead of exposing a half-streamed scene.
 	local retry_settled, retry_result = WaitForUndergroundResourceRequests(
 		map, tostring(reason or "underground scene") .. " retry", 15000)
-	return retry_settled, retry_settled and retry_result
-		or (tostring(result) .. "; retry: " .. tostring(retry_result))
+	if not retry_settled then return false, tostring(result) .. "; retry: " .. tostring(retry_result) end
+	local surfaces_ok, surfaces_result = WonderVerticalDiagnostics.FinalizeTerrainSurfaces(map, reason, true)
+	return surfaces_ok, surfaces_ok and retry_result or surfaces_result
 end
 
 local function ReleaseSharedBuriedWonderTexturePins()
@@ -7793,7 +8359,7 @@ function WonderVerticalDiagnostics.MaterializeDeferredUndergroundWondersOnSource
 		return false, "deferred wonder plan is pending but no assigned BuriedWonderMarker survives"
 	end
 	local required = {
-		Global("PlaceBuildingIn"), Global("GetEnclosedShape"), Global("ShrinkShape"),
+		Global("PlaceBuildingIn"), Engine.WonderFlattenShape, Global("ShrinkShape"),
 		Global("GetEntityOutlineShape"), Global("HexShapeForEach"),
 		Global("FlattenTerrainInShape"), Global("buildUnbuildableZ"),
 	}
@@ -8263,7 +8829,7 @@ local function IsDeferredUndergroundTunnelSpawn(spawner)
 	if not spawner or type(spawner.GetMap) ~= "function" then return false end
 	local ok_map, map = pcall(spawner.GetMap, spawner)
 	if not ok_map or type(map) ~= "table" or type(map.mapdata) ~= "table"
-		or map.mapdata.Environment ~= "Underground" then
+		or Engine.MapDataEnvironment(map.mapdata) ~= "Underground" then
 		return false
 	end
 	local desired = map.SuperBigMapDesiredWidthTiles
@@ -8355,7 +8921,9 @@ end
 -- obstruction class and must not be used as an attachment test. The stretch may move an attached
 -- child independently from its carrier, so rebuild the vanilla entity attachments only after the
 -- passage reaches its committed final position. Once an Elevator is linked, retain vanilla behavior:
--- the passage carrier and its marker attachments stay hidden beneath the completed building.
+-- vanilla's LinkThroughPassage hides the passage CARRIER and rebuilds nothing here, so leave the
+-- linked passage exactly as vanilla left it. Its decal keeps vanilla's own visibility (see
+-- vanilla_passage_decal_entities); the hidden carrier is what suppresses the artwork on screen.
 local function RefreshVanillaUndergroundPassageIndicators(map)
 	local auto_attach = Global("AutoAttachObjects")
 	local point_fn = Global("point")
@@ -8367,14 +8935,15 @@ local function RefreshVanillaUndergroundPassageIndicators(map)
 	local expected_decal_entity = "ElevatorBuildIndicator_UndergroundPassageImprint"
 	local stats = {
 		passages = #passages, rebuilt = 0, decals = 0,
-		built_markers = 0, built_hidden = 0, unbuilt_markers = 0,
+		built_markers = 0, built_carriers_hidden = 0, unbuilt_markers = 0,
 	}
 	for index, passage in ipairs(passages) do
 		local built = TraversalObjectValid(passage.elevator)
 		if built then
 			stats.built_markers = stats.built_markers + 1
+			-- Carrier only, exactly as vanilla's LinkThroughPassage does. Never the attachments.
 			if type(passage.SetVisible) == "function" then pcall(passage.SetVisible, passage, false) end
-			stats.built_hidden = stats.built_hidden + 1
+			stats.built_carriers_hidden = stats.built_carriers_hidden + 1
 			stats.rebuilt = stats.rebuilt + 1
 		else
 			stats.unbuilt_markers = stats.unbuilt_markers + 1
@@ -8522,6 +9091,19 @@ end
 
 local function HideCompletedPassageVisual(obj, force_marker_visual)
 	local entity = PassageObjectEntity(obj)
+	-- Vanilla's ground imprint decal is NOT suppressed when an Elevator completes. ElevatorBase:
+	-- LinkThroughPassage (Lua/Buildings/Elevator.lua:603) hides the passage CARRIER with
+	-- SetVisible(false) and leaves every attachment's own efVisible flag alone; on the underground
+	-- side it then swaps the carrier entity for ElevatorBuildIndicator_UndergroundImprint without
+	-- destroying attaches. The unexpanded control run at 14N134W measured exactly that: both
+	-- ElevatorBuildIndicator_UndergroundPassageImprint objects read vis=true scale=100 after the
+	-- paired Elevator was built (_ralph/runs/rules-parity-14n134w-v2/artifacts/iter008_ug_control).
+	-- Clearing the decal's flag is a deviation from vanilla, not a reproduction of it, and keeping
+	-- it is visually inert: the hidden carrier suppresses its whole attachment hierarchy.
+	-- Inlined rather than kept in a lookup table because this chunk is at Lua's 200-local limit.
+	if tostring(entity) == "ElevatorBuildIndicator_UndergroundPassageImprint" then
+		return false, false, false, true
+	end
 	local marker_rock = completed_passage_rock_entities[tostring(entity)] == true
 	local marker_visual = force_marker_visual == true or marker_rock
 	if not marker_visual then return marker_rock, false, false end
@@ -8558,8 +9140,11 @@ local function AuditAndHidePassageVisualTree(
 		if TraversalObjectValid(attach) and not seen[attach] then
 			stats.attachments = stats.attachments + 1
 			local before = PassageObjectVisible(attach)
-			local marker_rock, marker_visual, hide_ok = HideCompletedPassageVisual(
+			local marker_rock, marker_visual, hide_ok, preserved = HideCompletedPassageVisual(
 				attach, force_marker_visual)
+			if preserved then
+				stats.vanilla_decals_preserved = (stats.vanilla_decals_preserved or 0) + 1
+			end
 			if marker_rock then
 				stats.marker_rocks = stats.marker_rocks + 1
 			end
@@ -8651,6 +9236,7 @@ local function HideCompletedPassageRocks(passage, reason)
 		hidden = 0, marker_rocks = 0, marker_visuals = 0,
 		attachments = 0, attach_failures = 0,
 		cobjects = 0, nearby = 0, standalone = 0,
+		vanilla_decals_preserved = 0,
 	}
 	for _, class_name in ipairs({ "SurfacePassageRocks", "UndergroundPassageRocks" }) do
 		for _, rocks in ipairs(ArtefactMapGet(map, class_name)) do
@@ -8692,6 +9278,7 @@ local function HideCompletedPassageRocks(passage, reason)
 		marker_visuals = stats.marker_visuals,
 		standalone = stats.standalone, attachments = stats.attachments,
 		attach_failures = stats.attach_failures, cobjects = stats.cobjects,
+		vanilla_decals_preserved = stats.vanilla_decals_preserved,
 		nearby = stats.nearby, map_scan_ok = tostring(map_scan_ok),
 		visuals = table.concat(details, " | "),
 	}, map)
@@ -8876,5106 +9463,6 @@ local function PatchPersistentBuiltUndergroundPassageMarker()
 	return true
 end
 
--- v965 LAZY UNDERGROUND SOURCE-GENERATION FEASIBILITY / v966-v968 IMPLEMENTATION (both default off).
---
--- GenerateAdditionalMaps does not allocate the underground itself while the Surface generator is
--- active; it publishes one GenerateNextMap parameter table that the outer GenerateRandomMap loop
--- consumes immediately afterwards. That is the only safe suppression boundary for a truly lazy
--- underground. Before changing that boundary, capture a saveable value-only descriptor and prove
--- that two Surface passage capsules can be selected from the already-published Surface grids by a
--- private deterministic stream. With only the feasibility flag, the probe deliberately leaves
--- GenerateNextMap, UndergroundMap, Maps[2], Cities, and every passage untouched. The separate v966
--- implementation flag commits suppression only after that value-only capture, then persists the
--- capsules and materializes the complete map synchronously at the first guarded access.
--- A config-on -> config-off hot reload reaches this boundary before RestoreVanillaBehavior. Restore
--- through the process-stable State callback first; otherwise clearing the helper table would strand
--- its construction wrappers or an in-flight engine-global transaction. If cleanup is incomplete,
--- retain both the old helper and callback so a later lifecycle teardown can retry exactly.
-do
-	local State = SuperBigMap.State
-	local previous = SuperBigMap.LazyUndergroundFeasibility
-	local restore = State.lazy_underground_runtime_restore
-	local restored = true
-	if type(restore) == "function" then
-		local call_ok, result = pcall(restore, "helper reload before table clear")
-		restored = call_ok and result == true
-	elseif type(previous) == "table" then
-		local construction_call, construction_result = true, true
-		if type(previous.RestoreConstructionRoutePatches) == "function" then
-			construction_call, construction_result =
-				pcall(previous.RestoreConstructionRoutePatches)
-		end
-		local binding_call, binding_result = true, true
-		if type(previous.RestoreTransientPassageBinding) == "function" then
-			binding_call, binding_result = pcall(previous.RestoreTransientPassageBinding)
-		end
-		local construction_ok = construction_call and construction_result == true
-		local binding_ok = binding_call and binding_result == true
-		restored = construction_ok and binding_ok
-	end
-	State.lazy_underground_reload_restore_ok = restored
-	if restored then
-		State.lazy_underground_runtime_restore = nil
-		State.lazy_underground_runtime_restore_error = nil
-		SuperBigMap.LazyUndergroundFeasibility = nil
-	else
-		State.lazy_underground_runtime_restore_error =
-			"lazy-underground runtime teardown remains retryable"
-	end
-end
-if SuperBigMap.State.lazy_underground_reload_restore_ok ~= false
-	and (cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-		or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false)) then
-	local Lazy = {
-		SCHEMA = 2,
-		DOMAIN = "SuperBigMap/v965/lazy-underground-surface-passage-capsules",
-		CALLBACK_TAG = "publish-generated-map-to-UndergroundMap",
-		CALLBACK_VERSION = 1,
-		IMPLEMENTATION = cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false),
-		BOUNDED_CAPSULE_PLANNER = cfg_bool(
-			"LAZY_UNDERGROUND_BOUNDED_CAPSULE_PLANNER", true),
-		FRESH_GRID_CAPSULE_PLANNING = cfg_bool(
-			"LAZY_UNDERGROUND_FRESH_GRID_CAPSULE_PLANNING", true),
-		POST_CANONICAL_STOCK_CAPSULE_SEARCH = cfg_bool(
-			"LAZY_UNDERGROUND_POST_CANONICAL_STOCK_CAPSULE_SEARCH", true),
-		-- Entrances go where the underground authors them, never in the outer ring. The ring stays
-		-- reserved for rocket landing clusters, resources, anomalies and deposits.
-		ORACLE_ENTRANCES = cfg_bool("LAZY_UNDERGROUND_ORACLE_ENTRANCES", true),
-		OUTER_PASSAGE_PADS = cfg_bool("LAZY_UNDERGROUND_OUTER_PASSAGE_PADS", true),
-		CAPSULE_PLANNER_VERSION = 7,
-		ENRICHMENT_SCHEMA = 1,
-		-- Process-local ownership, never saved state. Weak map keys disappear across reloads, letting
-		-- validation distinguish lifecycle re-entry from a genuinely interrupted saved game.
-		LIVE_SURFACE_GENERATION_TRANSACTIONS = setmetatable({}, { __mode = "k" }),
-		LIVE_MATERIALIZATION_TRANSACTIONS = setmetatable({}, { __mode = "k" }),
-		LIVE_ENRICHMENT_TRANSACTIONS = setmetatable({}, { __mode = "k" }),
-	}
-	local MATERIALIZATION_CAPABILITY_SCHEMA =
-		"SuperBigMap/v990/lazy-materialization-private-capability"
-
-	local function AppendMaterializationCapabilityDebug(debug, stage, fields)
-		if type(debug) ~= "table" or type(debug.records) ~= "table" then return end
-		local maximum = tonumber(debug.maximum_records) or 8
-		if #debug.records >= maximum then return end
-		local record = {
-			stage = tostring(stage or "unknown"),
-			sequence = #debug.records + 1,
-		}
-		if type(fields) == "table" then
-			for key, value in pairs(fields) do
-				local value_type = type(value)
-				if value_type == "nil" or value_type == "boolean"
-					or value_type == "number" or value_type == "string" then
-					local bounded_key = tostring(key):sub(1, 64)
-					record[bounded_key] = value_type == "string" and value:sub(1, 160) or value
-				end
-			end
-		end
-		debug.records[#debug.records + 1] = record
-	end
-
-function Lazy.Now()
-	local precise_ticks = Global("GetPreciseTicks")
-	if type(precise_ticks) ~= "function" then return 0 end
-	local call_ok, value = pcall(precise_ticks)
-	return call_ok and type(value) == "number" and value or 0
-end
-
-function Lazy.PrimitiveTree(value, seen)
-	local value_type = type(value)
-	if value_type == "nil" or value_type == "boolean" or value_type == "number"
-		or value_type == "string" then
-		return true
-	end
-	if value_type ~= "table" then return false end
-	seen = seen or {}
-	if seen[value] then return false end
-	seen[value] = true
-	for key, child in pairs(value) do
-		local key_type = type(key)
-		if key_type ~= "string" and key_type ~= "number" then
-			seen[value] = nil
-			return false
-		end
-		if not Lazy.PrimitiveTree(child, seen) then
-			seen[value] = nil
-			return false
-		end
-	end
-	seen[value] = nil
-	return true
-end
-
-function Lazy.CaptureScalarState(source, excluded)
-	local state, count, unsupported = {}, 0, {}
-	if type(source) ~= "table" then return state, count, { "<source-not-table>" } end
-	for key, value in pairs(source) do
-		if not (type(excluded) == "table" and excluded[key] == true) then
-			local key_type, value_type = type(key), type(value)
-			if (key_type == "string" or key_type == "number")
-				and (value_type == "boolean" or value_type == "number"
-					or value_type == "string") then
-				state[key] = value
-				count = count + 1
-			elseif value ~= nil then
-				unsupported[#unsupported + 1] = tostring(key) .. ":" .. value_type
-			end
-		end
-	end
-	table.sort(unsupported)
-	return state, count, unsupported
-end
-
-function Lazy.CompareScalarState(expected, actual)
-	if type(expected) ~= "table" or type(actual) ~= "table" then
-		return false, 0, "state-not-table"
-	end
-	local compared = 0
-	for key, value in pairs(expected) do
-		compared = compared + 1
-		if actual[key] ~= value or type(actual[key]) ~= type(value) then
-			return false, compared, tostring(key)
-		end
-	end
-	for key, value in pairs(actual) do
-		local value_type = type(value)
-		if value_type == "boolean" or value_type == "number" or value_type == "string" then
-			if expected[key] ~= value or type(expected[key]) ~= value_type then
-				return false, compared, "+" .. tostring(key)
-			end
-		end
-	end
-	return true, compared, ""
-end
-
-function Lazy.ReconstructRecipeValues(descriptor)
-	local recipe = type(descriptor) == "table" and descriptor.recipe or nil
-	if type(recipe) ~= "table" or recipe.schema ~= Lazy.SCHEMA
-		or type(recipe.parameters) ~= "table" or type(recipe.mapdata) ~= "table"
-		or type(recipe.generator_seed) ~= "table" or type(recipe.callback) ~= "table" then
-		return nil, "recipe schema is incomplete"
-	end
-	if recipe.callback.tag ~= Lazy.CALLBACK_TAG
-		or recipe.callback.version ~= Lazy.CALLBACK_VERSION
-		or recipe.callback.target_gamevar ~= "UndergroundMap"
-		or recipe.callback.value_semantics ~= "generated-map" then
-		return nil, "callback semantics tag is unsupported"
-	end
-	if recipe.parameters.map_slot ~= 2
-		or type(recipe.parameters.map_name) ~= "string" or recipe.parameters.map_name == ""
-		or type(recipe.parameters.map_preset) ~= "string"
-		or recipe.parameters.dont_gen_additional ~= true
-		or recipe.parameters.no_new_game ~= true then
-		return nil, "GenerateNextMap identity/recursion flags are incomplete"
-	end
-	if recipe.mapdata.map_randomizeseed ~= false
-		or recipe.mapdata.primitive_state.map_randomizeseed ~= false
-		or type(recipe.mapdata.Seed) ~= "number"
-		or recipe.mapdata.Seed ~= recipe.mapdata.seed_authority_value
-		or recipe.mapdata.primitive_state.Seed ~= recipe.mapdata.Seed
-		or recipe.mapdata.seed_authority ~= "UIColony.map_seed"
-		or type(recipe.generator_seed.value) ~= "number"
-		or recipe.generator_seed.injection
-			~= "RandomMapGenerator.FillParams.Seed-before-original-fill" then
-		return nil, "MapData/generator seed authority is incomplete"
-	end
-	local ui_colony = Global("UIColony")
-	if type(ui_colony) ~= "table" or tonumber(ui_colony.map_seed)
-		~= recipe.mapdata.seed_authority_value then
-		return nil, "live UIColony map seed no longer matches the captured authority"
-	end
-	local map_data_table = Global("MapData")
-	local preset = type(map_data_table) == "table" and map_data_table[recipe.mapdata.preset_id]
-	local create_instance = type(preset) == "table" and preset.CreateInstance
-	if type(create_instance) ~= "function" then
-		return nil, "MapData instance constructor is unavailable"
-	end
-	local instance_ok, instance = pcall(create_instance, preset)
-	if not instance_ok or type(instance) ~= "table" then
-		return nil, "MapData instance reconstruction failed: " .. tostring(instance)
-	end
-	local primitive_state = type(recipe.mapdata.primitive_state) == "table"
-		and recipe.mapdata.primitive_state or {}
-	for key, value in pairs(primitive_state) do
-		instance[key] = value
-	end
-	local params = {}
-	for key, value in pairs(recipe.parameters) do params[key] = value end
-	params.mapdata = instance
-	return {
-		params = params,
-		generator_seed = recipe.generator_seed.value,
-		seed_injection = recipe.generator_seed.injection,
-		callback_tag = recipe.callback.tag,
-		callback_version = recipe.callback.version,
-	}, nil
-end
-
-function Lazy.ObserveGenerateParameters(params)
-	local surface = Global("MainMap")
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	local recipe = type(descriptor) == "table" and descriptor.recipe or nil
-	if type(report) ~= "table" or type(recipe) ~= "table" or type(params) ~= "table"
-		or tonumber(params.map_slot) ~= 2 then return false end
-	local params_match, params_compared, params_first =
-		Lazy.CompareScalarState(recipe.parameters, params)
-	local mapdata_match, mapdata_compared, mapdata_first =
-		Lazy.CompareScalarState(recipe.mapdata.primitive_state, params.mapdata)
-	report.consumer_parameters_match = params_match
-	report.consumer_parameters_compared = params_compared
-	report.consumer_parameters_first_mismatch = params_first
-	report.consumer_mapdata_match = mapdata_match
-	report.consumer_mapdata_compared = mapdata_compared
-	report.consumer_mapdata_first_mismatch = mapdata_first
-	report.consumer_callback_function_present = type(params.on_map_generated) == "function"
-	report.consumer_recipe_match = params_match and mapdata_match
-		and report.consumer_callback_function_present
-	return report.consumer_recipe_match
-end
-
-function Lazy.ObservePublishedUnderground(map)
-	if type(map) ~= "table" or not map.mapdata or map.mapdata.Environment ~= "Underground" then
-		return false
-	end
-	local surface = Global("MainMap")
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(descriptor) ~= "table" or type(report) ~= "table" then return false end
-	local callback = type(descriptor.recipe) == "table" and descriptor.recipe.callback or nil
-	report.consumer_callback_tag_match = type(callback) == "table"
-		and callback.tag == Lazy.CALLBACK_TAG and callback.version == Lazy.CALLBACK_VERSION
-	report.consumer_callback_publication_match = Global("UndergroundMap") == map
-	return report.consumer_callback_tag_match and report.consumer_callback_publication_match
-end
-
-function Lazy.PrivateSeed(surface, pending, next_map)
-	local modulus = 2147483647
-	local generator = surface and surface.RandomMapGenObject
-	local surface_seed = type(generator) == "table" and tonumber(generator.Seed) or 0
-	local reserved_seed = type(pending) == "table" and tonumber(pending.seed) or 0
-	local state = (math.abs(math.floor(surface_seed or 0))
-		+ math.abs(math.floor(reserved_seed or 0))) % modulus
-	local material = table.concat({
-		Lazy.DOMAIN,
-		tostring(surface and surface.name or ""),
-		tostring(next_map and next_map.map_name or ""),
-		tostring(next_map and next_map.map_preset or ""),
-	}, "|")
-	for index = 1, #material do
-		state = (state * 48271 + string.byte(material, index) + 1) % modulus
-	end
-	if state == 0 then state = 1 end
-	return state, surface_seed, reserved_seed
-end
-
-function Lazy.BuildCapsulePlanMode(surface, pending, next_map, replay_only)
-	replay_only = replay_only == true
-	local report = {
-		schema = Lazy.SCHEMA,
-		planner_requested = true,
-		planner_used = false,
-		capsules_required = 2,
-		capsules_planned = 0,
-		attempts = 0,
-		planner_version = Lazy.CAPSULE_PLANNER_VERSION,
-		bounded_requested = Lazy.BOUNDED_CAPSULE_PLANNER == true,
-		bounded_used = false,
-		replay_only = replay_only,
-		bounded_max_depth = 0,
-		bounded_search_calls = 0,
-		bounded_search_successes = 0,
-		bounded_search_margin_rejections = 0,
-		bounded_search_spacing_rejections = 0,
-		bounded_search_max_returned_depth = -1,
-		bounded_search_ms = 0,
-		exact_center_shape_checks = 0,
-		exact_center_selection_check_cap = 512,
-		publication_validation_calls = 0,
-		publication_validation_exact_centers = 0,
-		publication_validation_depth = 0,
-		validation_z_certificates = 0,
-		validation_z_digest = 0,
-		full_search_calls = 0,
-		full_search_exact_centers = 0,
-		full_search_mismatches = 0,
-		full_search_cap = 0,
-		oracle_entrance_requested = Lazy.ORACLE_ENTRANCES == true,
-		oracle_entrance_used = false,
-		oracle_entrance_map = "",
-		oracle_entrance_reason = "",
-		oracle_entrance_searches = 0,
-		oracle_entrance_glued = 0,
-		oracle_entrance_relocated = 0,
-		oracle_entrance_max_offset = 0,
-		oracle_entrance_rings = 0,
-		oracle_entrance_shape_checks = 0,
-		oracle_entrance_trace = {},
-		stock_search_requested = Lazy.FRESH_GRID_CAPSULE_PLANNING == true
-			and Lazy.POST_CANONICAL_STOCK_CAPSULE_SEARCH == true
-			and Lazy.OUTER_PASSAGE_PADS ~= true
-			and Lazy.ORACLE_ENTRANCES ~= true,
-		stock_search_used = false,
-		stock_search_start_attempts = 0,
-		stock_search_selected = 0,
-		stock_search_replay_exact = false,
-		stock_search_after_canonical_grid = false,
-		stock_search_trace = {},
-		stock_search_pause_requested = false,
-		stock_search_pause_used = false,
-		stock_search_resume_ok = false,
-		outer_passage_pad_requested = Lazy.OUTER_PASSAGE_PADS == true
-			and Lazy.ORACLE_ENTRANCES ~= true,
-		outer_passage_pad_used = false,
-		outer_passage_pad_report_exact = false,
-		outer_passage_pad_direct_sampling = false,
-		outer_passage_pad_attempt_cap_per_site = 0,
-		outer_passage_pad_viable_target_per_site = 0,
-		outer_passage_pad_attempts = 0,
-		outer_passage_pad_viable = 0,
-		outer_passage_pad_replay_attempts = 0,
-		outer_passage_pad_replay_viable = 0,
-		outer_passage_pad_replay_exact = false,
-		outer_passage_pad_shape_checks = 0,
-		outer_passage_pad_plan_ms = 0,
-		outer_passage_pad_private_draws = 0,
-		outer_passage_pad_plan_digest = 0,
-		outer_passage_pad_terrain_modified_cells = 0,
-		outer_passage_pad_native_raster_cells = 0,
-		outer_passage_pad_native_fallback = false,
-		outer_passage_pad_finalization_dirty_digest = 0,
-		outer_passage_pad_finalization_dirty_regions = 0,
-		outer_passage_pad_finalization_dirty_provenance_exact = false,
-		publication_validation_ms = 0,
-		marker_scan_ms = 0,
-		marker_index_requested = Lazy.FRESH_GRID_CAPSULE_PLANNING == true
-			and Lazy.POST_CANONICAL_STOCK_CAPSULE_SEARCH ~= true
-			and Lazy.OUTER_PASSAGE_PADS ~= true,
-		marker_index_used = false,
-		marker_index_fallback = false,
-		marker_index_fallback_reason = "",
-		marker_index_bucket_size = 4096,
-		marker_index_markers = 0,
-		marker_index_bucket_entries = 0,
-		marker_index_queries = 0,
-		marker_index_candidate_checks = 0,
-		marker_index_literal_checks = 0,
-		marker_index_position_equivalence_checks = 0,
-		marker_index_position_equivalence_mismatches = 0,
-		marker_index_stream_comparisons = 0,
-		marker_index_stream_mismatches = 0,
-		marker_index_stream_complete = false,
-		marker_index_selection_equivalent = false,
-		marker_exclusion_exact = false,
-		marker_index_build_ms = 0,
-		full_search_ms = 0,
-		total_ms = 0,
-		full_validation_complete = false,
-		plan_safe_for_publication = false,
-		retryable_after_canonical_grid = false,
-		error = "",
-	}
-	local precise_ticks = Global("GetPreciseTicks")
-	local function now()
-		if type(precise_ticks) ~= "function" then return 0 end
-		local ok, value = pcall(precise_ticks)
-		return ok and type(value) == "number" and value or 0
-	end
-	local total_started = now()
-	local function finish_report()
-		report.private_draws = report.attempts * 3
-		report.exact_center_total_shape_checks = report.exact_center_shape_checks
-			+ report.publication_validation_calls
-		report.unbounded_search_calls = report.full_search_calls
-		if report.marker_index_requested == true then
-			report.marker_index_stream_complete = report.marker_index_used == true
-				and report.marker_index_stream_comparisons == report.marker_index_queries
-			report.marker_index_selection_equivalent = report.marker_index_stream_complete
-				and report.marker_index_stream_mismatches == 0
-				and report.marker_index_position_equivalence_mismatches == 0
-			report.marker_exclusion_exact = report.marker_index_selection_equivalent
-				or report.marker_index_fallback == true
-		else
-			-- The flag-off branch below is the literal v968 ordered full-marker filter.
-			report.marker_exclusion_exact = true
-		end
-		report.total_ms = math.max(0, now() - total_started)
-	end
-	local function fail(reason)
-		report.error = tostring(reason or "capsule planning failed")
-		finish_report()
-		return nil, report
-	end
-	if type(surface) ~= "table" or type(pending) ~= "table"
-		or type(pending.seed) ~= "number" or type(next_map) ~= "table"
-		or next_map.map_slot ~= 2 or type(next_map.map_name) ~= "string"
-		or next_map.map_name == "" or type(next_map.map_preset) ~= "string" then
-		return fail("stock underground seed/GenerateNextMap descriptor is incomplete")
-	end
-	local get_map_size = surface.GetMapSize
-	local point_fn = Global("point")
-	local snap_world = Global("SnapWorldToHex")
-	local find_buildable = Global("FindBuildableAreaAround")
-	local get_shape = Global("GetExtendedSpawnShape")
-	local world_to_hex = Global("WorldToHex")
-	local hex_to_world = Global("HexToWorld")
-	local const_tbl = Global("const")
-	local object_grid = surface.object_hex_grid
-	local buildable = surface.buildable
-	local minimum_distance = type(const_tbl) == "table"
-		and type(const_tbl.RandomMap) == "table"
-		and tonumber(const_tbl.RandomMap.UndergroundPassagesMinDistance) or nil
-	if type(get_map_size) ~= "function" or type(point_fn) ~= "function"
-		or type(snap_world) ~= "function"
-		or type(get_shape) ~= "function" or type(world_to_hex) ~= "function"
-		or type(hex_to_world) ~= "function" or not object_grid or not buildable
-		or type(minimum_distance) ~= "number" or minimum_distance <= 0
-		or (Lazy.BOUNDED_CAPSULE_PLANNER ~= true or report.stock_search_requested == true)
-			and type(find_buildable) ~= "function" then
-		return fail("surface capsule planning APIs are unavailable")
-	end
-	local size_ok, world_width, world_height = pcall(get_map_size, surface)
-	world_height = world_height or world_width
-	if not size_ok or type(world_width) ~= "number" or type(world_height) ~= "number"
-		or world_width <= 0 or world_height <= 0 then
-		return fail("expanded surface extent is unavailable")
-	end
-	local shape = get_shape("Elevator")
-	if type(shape) ~= "table" or #shape <= 0 then
-		return fail("Elevator passage footprint is unavailable")
-	end
-
-	-- Match the stock concrete/geyser exclusion without using FindPassageSpawnPos's random
-	-- passable-point fallback. The exact final distance predicates remain literal. A conservative
-	-- bucket index only removes markers whose radius bounding box cannot contain the queried shape
-	-- cell; any indexing uncertainty falls back to the original full ordered marker arrays.
-	local marker_scan_started = now()
-	local concrete_markers = {}
-	local geyser_markers = {}
-	if type(surface.MapGet) == "function" then
-		local concrete_ok, concrete = pcall(surface.MapGet, surface, "map",
-			"TerrainDepositMarker", function(marker) return marker.resource == "Concrete" end)
-		if concrete_ok and type(concrete) == "table" then concrete_markers = concrete end
-		local feature_presets = Global("PrefabFeaturePresets")
-		local char_presets = Global("PrefabFeatureCharPresets")
-		local is_kind_of = Global("IsKindOf")
-		local geyser_ok, geysers = pcall(surface.MapGet, surface, "map",
-			"PrefabFeatureMarker", function(marker)
-				local feature = type(feature_presets) == "table"
-					and feature_presets[marker.FeatureType] or nil
-				if type(feature) ~= "table" or type(feature.chars) ~= "table" then return false end
-				for _, char_name in ipairs(feature.chars) do
-					local preset = type(char_presets) == "table" and char_presets[char_name] or nil
-					if type(is_kind_of) == "function"
-						and is_kind_of(preset, "PrefabFeatureCharPreset_Geyser") then
-						return true
-					end
-				end
-				return false
-			end)
-		if geyser_ok and type(geysers) == "table" then geyser_markers = geysers end
-	end
-	report.marker_scan_ms = math.max(0, now() - marker_scan_started)
-	local deposit_filter
-	if report.marker_index_requested == true then
-		local marker_index_started = now()
-		local marker_index = { concrete = {}, geyser = {} }
-		local empty_markers = {}
-		local marker_index_ok = true
-		local marker_index_reason = ""
-		local marker_index_entries = 0
-		local safe_world_number = 2147483647
-		local safe_bucket_bound = 1048576
-		local function finite_safe(value, limit)
-			return type(value) == "number" and value == value
-				and value >= -limit and value <= limit
-		end
-		local function add_marker_to_index(index, marker, radius)
-			if not finite_safe(radius, safe_world_number) or radius < 0
-				or type(marker.GetPos) ~= "function" then
-				return false, "marker position/radius is not finite and safely bounded"
-			end
-			local position_ok, marker_position = pcall(marker.GetPos, marker)
-			if not position_ok or not marker_position then return false, "marker GetPos failed" end
-			local xy_ok, marker_x, marker_y = pcall(PointXY, marker_position)
-			if not xy_ok or not finite_safe(marker_x, safe_world_number)
-				or not finite_safe(marker_y, safe_world_number) then
-				return false, "marker position is not finite and safely bounded"
-			end
-			report.marker_index_position_equivalence_checks =
-				report.marker_index_position_equivalence_checks + 1
-			local distance_method = marker_position.Dist2D
-			local distance_ok, center_distance = false, nil
-			if type(distance_method) == "function" then
-				distance_ok, center_distance = pcall(distance_method, marker_position, marker)
-			end
-			if not distance_ok or center_distance ~= 0 then
-				report.marker_index_position_equivalence_mismatches =
-					report.marker_index_position_equivalence_mismatches + 1
-				return false, "marker GetPos does not match Dist2D object coercion"
-			end
-			local bucket_size = report.marker_index_bucket_size
-			-- One extra closed world unit makes boundary/rounding inclusion conservative. The
-			-- unchanged ordered Dist2D/radius predicate below remains authoritative.
-			local min_bx = math.floor((marker_x - radius - 1) / bucket_size)
-			local max_bx = math.floor((marker_x + radius + 1) / bucket_size)
-			local min_by = math.floor((marker_y - radius - 1) / bucket_size)
-			local max_by = math.floor((marker_y + radius + 1) / bucket_size)
-			if not finite_safe(min_bx, safe_bucket_bound)
-				or not finite_safe(max_bx, safe_bucket_bound)
-				or not finite_safe(min_by, safe_bucket_bound)
-				or not finite_safe(max_by, safe_bucket_bound)
-				or min_bx > max_bx or min_by > max_by then
-				return false, "marker index bounds are unsafe"
-			end
-			local span_x, span_y = max_bx - min_bx + 1, max_by - min_by + 1
-			if not finite_safe(span_x, 4096) or not finite_safe(span_y, 4096)
-				or span_x < 1 or span_y < 1
-				or span_x > 1 and min_bx + 1 == min_bx
-				or span_y > 1 and min_by + 1 == min_by then
-				return false, "marker index bounds are not safely incrementable"
-			end
-			local marker_entries = span_x * span_y
-			if marker_entries < 1 or marker_entries > 4096
-				or marker_index_entries + marker_entries > 65536 then
-				return false, "marker index extent exceeded conservative cap"
-			end
-			for bx = min_bx, max_bx do
-				local x_bucket = index[bx]
-				if not x_bucket then x_bucket = {}; index[bx] = x_bucket end
-				for by = min_by, max_by do
-					local bucket = x_bucket[by]
-					if not bucket then bucket = {}; x_bucket[by] = bucket end
-					bucket[#bucket + 1] = marker
-					marker_index_entries = marker_index_entries + 1
-				end
-			end
-			return true
-		end
-		for _, marker in ipairs(concrete_markers) do
-			if type(marker.GetObstructionRadius) == "function" then
-				local radius_ok, radius = pcall(marker.GetObstructionRadius, marker)
-				if not radius_ok or not finite_safe(radius, safe_world_number) then
-					marker_index_ok, marker_index_reason = false,
-						"concrete obstruction radius is unsafe"
-					break
-				end
-				local indexed, reason = add_marker_to_index(marker_index.concrete, marker, radius)
-				if not indexed then marker_index_ok, marker_index_reason = false, reason; break end
-			end
-		end
-		if marker_index_ok then
-			for _, marker in ipairs(geyser_markers) do
-				if type(marker.FeatureRadius) == "number" then
-					local indexed, reason = add_marker_to_index(
-						marker_index.geyser, marker, marker.FeatureRadius)
-					if not indexed then marker_index_ok, marker_index_reason = false, reason; break end
-				end
-			end
-		end
-		report.marker_index_build_ms = math.max(0, now() - marker_index_started)
-		report.marker_index_used = marker_index_ok
-		report.marker_index_fallback = not marker_index_ok
-		report.marker_index_fallback_reason = marker_index_reason
-		report.marker_index_markers = #concrete_markers + #geyser_markers
-		report.marker_index_bucket_entries = marker_index_ok and marker_index_entries or 0
-		local function first_rejecting_marker(position, concrete_candidates,
-			geyser_candidates, indexed)
-			for _, marker in ipairs(concrete_candidates) do
-				if indexed then
-					report.marker_index_candidate_checks =
-						report.marker_index_candidate_checks + 1
-				else
-					report.marker_index_literal_checks = report.marker_index_literal_checks + 1
-				end
-				if type(marker.GetObstructionRadius) == "function"
-					and position:Dist2D(marker) <= marker:GetObstructionRadius() then
-					return marker
-				end
-			end
-			for _, marker in ipairs(geyser_candidates) do
-				if indexed then
-					report.marker_index_candidate_checks =
-						report.marker_index_candidate_checks + 1
-				else
-					report.marker_index_literal_checks = report.marker_index_literal_checks + 1
-				end
-				if type(marker.FeatureRadius) == "number"
-					and position:Dist2D(marker) <= marker.FeatureRadius then
-					return marker
-				end
-			end
-			return nil
-		end
-		deposit_filter = function(q, r)
-			local wx, wy = hex_to_world(q, r)
-			local position = point_fn(wx, wy)
-			report.marker_index_queries = report.marker_index_queries + 1
-			if marker_index_ok and (not finite_safe(wx, safe_world_number)
-				or not finite_safe(wy, safe_world_number)) then
-				marker_index_ok = false
-				report.marker_index_used = false
-				report.marker_index_fallback = true
-				report.marker_index_fallback_reason = "query position is unsafe"
-			end
-			if marker_index_ok then
-				local bucket_size = report.marker_index_bucket_size
-				local bx, by = math.floor(wx / bucket_size), math.floor(wy / bucket_size)
-				local concrete_x = marker_index.concrete[bx]
-				local geyser_x = marker_index.geyser[bx]
-				local concrete_candidates = concrete_x and concrete_x[by] or empty_markers
-				local geyser_candidates = geyser_x and geyser_x[by] or empty_markers
-				local indexed_rejection = first_rejecting_marker(
-					position, concrete_candidates, geyser_candidates, true)
-				local literal_rejection = first_rejecting_marker(
-					position, concrete_markers, geyser_markers, false)
-				report.marker_index_stream_comparisons =
-					report.marker_index_stream_comparisons + 1
-				if indexed_rejection ~= literal_rejection then
-					report.marker_index_stream_mismatches =
-						report.marker_index_stream_mismatches + 1
-					marker_index_ok = false
-					report.marker_index_used = false
-					report.marker_index_fallback = true
-					report.marker_index_fallback_reason =
-						"indexed/literal ordered marker stream mismatch"
-				end
-				return literal_rejection == nil
-			end
-			return first_rejecting_marker(
-				position, concrete_markers, geyser_markers, false) == nil
-		end
-	elseif #concrete_markers > 0 or #geyser_markers > 0 then
-		-- Literal v968 flag-off behavior. Keep the original arrays, order, and predicates; no v969
-		-- index table/helper/query is constructed or consulted in this branch.
-		deposit_filter = function(q, r)
-			local wx, wy = hex_to_world(q, r)
-			local position = point_fn(wx, wy)
-			for _, marker in ipairs(concrete_markers) do
-				if type(marker.GetObstructionRadius) == "function"
-					and position:Dist2D(marker) <= marker:GetObstructionRadius() then
-					return false
-				end
-			end
-			for _, marker in ipairs(geyser_markers) do
-				if type(marker.FeatureRadius) == "number"
-					and position:Dist2D(marker) <= marker.FeatureRadius then
-					return false
-				end
-			end
-			return true
-		end
-	end
-
-	local private_seed, surface_seed, reserved_seed =
-		Lazy.PrivateSeed(surface, pending, next_map)
-	local private_state = private_seed
-	local modulus = 2147483647
-	local function next_private()
-		private_state = (private_state * 48271 + 1) % modulus
-		if private_state == 0 then private_state = 1 end
-		return private_state
-	end
-	local margin_x = math.floor(world_width / 10)
-	local margin_y = math.floor(world_height / 10)
-	local span_x = math.floor(world_width - 2 * margin_x)
-	local span_y = math.floor(world_height - 2 * margin_y)
-	if span_x <= 0 or span_y <= 0 then
-		return fail("expanded surface has no certified inner capsule domain")
-	end
-	local capsules = {}
-	local max_attempts = 512
-	if report.oracle_entrance_requested == true then
-		-- The two entrances are authored content of the blank underground map, so their position is
-		-- known without building anything (see sbm_underground_oracle).  Put each surface capsule on
-		-- its underground twin, stretched onto the expanded map, and only move it when that ground
-		-- cannot take the Elevator footprint -- uneven, unbuildable, or blocked.  In that case
-		-- FindBuildableAreaAround walks outward to the nearest tile that can, which is the same
-		-- engine call vanilla's own FindPassageSpawnPos uses.
-		--
-		-- No terrain is preconditioned here.  The outer-ring writer cannot serve these positions at
-		-- all: it treats the central 16x16 sectors as a hard no-write zone and restores that
-		-- rectangle from the snapshot after every raster pass, so an interior pad would be carved
-		-- and then reverted.  Flattening therefore stays where vanilla does it, at spawn time.
-		local oracle = SuperBigMap.UndergroundOracle
-		if type(oracle) ~= "table" or type(oracle.ExpandedEntrances) ~= "function" then
-			return fail("underground entrance oracle is unavailable")
-		end
-		-- Deliberately NOT FindBuildableAreaAround. That helper creates original_z once for the whole
-		-- search (Lua/Pathfinding.lua:30), so after the first probed hex every later candidate must
-		-- also sit at that one absolute height; on rough terrain it therefore reports "nowhere" and
-		-- vanilla falls back to a random passable spot far away. Measured here: the authored position
-		-- of entrance 1 returns nil from it outright. Walk the rings ourselves with a fresh
-		-- original_z per candidate, which is what "the nearest tile that can take it" actually means.
-		local validate_shape = Global("ValidateEachShapeHexPos")
-		local unbuildable_fn = Global("buildUnbuildableZ")
-		if type(validate_shape) ~= "function" or type(unbuildable_fn) ~= "function"
-			or type(buildable.GetZ) ~= "function"
-			or type(object_grid.GetBuildObstructions) ~= "function" then
-			return fail("entrance placement APIs are unavailable")
-		end
-		local sentinel_ok, unbuildable_z = pcall(unbuildable_fn)
-		if not sentinel_ok or type(unbuildable_z) ~= "number" then
-			return fail("entrance placement sentinel is unavailable")
-		end
-		local search_radius = math.max(1,
-			math.floor(cfg_number("LAZY_UNDERGROUND_ENTRANCE_SEARCH_RADIUS_HEXES", 256)))
-		local shape_budget = math.max(1,
-			math.floor(cfg_number("LAZY_UNDERGROUND_ENTRANCE_SHAPE_CHECK_BUDGET", 20000)))
-		local shape_checks = 0
-		local function footprint_fits(q, r, angle)
-			-- One cheap read rejects most candidates before the 127-hex footprint walk.
-			local center_z = buildable:GetZ(q, r)
-			if center_z == unbuildable_z then return false end
-			if shape_checks >= shape_budget then return nil end
-			shape_checks = shape_checks + 1
-			local original_z = false
-			local wx, wy = hex_to_world(q, r)
-			local validated = validate_shape(shape, point_fn(wx, wy), angle, function(hq, hr)
-				local z = buildable:GetZ(hq, hr)
-				original_z = original_z or z
-				if z == unbuildable_z or z ~= original_z then return false end
-				if #object_grid:GetBuildObstructions(hq, hr) > 0 then return false end
-				if deposit_filter and not deposit_filter(hq, hr) then return false end
-				return true
-			end)
-			return validated == true
-		end
-		local RING_DIRECTIONS = { { 1, 0 }, { 1, -1 }, { 0, -1 }, { -1, 0 }, { -1, 1 }, { 0, 1 } }
-		local function nearest_fitting_hex(q0, r0, angle)
-			if footprint_fits(q0, r0, angle) then return q0, r0, 0 end
-			for radius = 1, search_radius do
-				local q, r = q0 - radius, r0 + radius
-				for direction = 1, 6 do
-					local step = RING_DIRECTIONS[direction]
-					for _ = 1, radius do
-						local fits = footprint_fits(q, r, angle)
-						if fits == nil then return nil, nil, nil, "shape check budget exhausted" end
-						if fits then return q, r, radius end
-						q, r = q + step[1], r + step[2]
-					end
-				end
-			end
-			return nil, nil, nil, string.format("no fitting tile within %d hexes", search_radius)
-		end
-		local entrances, oracle_error = oracle.ExpandedEntrances(surface, surface)
-		if type(entrances) ~= "table" or #entrances < report.capsules_required then
-			report.oracle_entrance_reason = tostring(oracle_error
-				or string.format("oracle returned %d entrances, need %d",
-					type(entrances) == "table" and #entrances or -1, report.capsules_required))
-			return fail("underground entrance oracle did not yield two entrances: "
-				.. report.oracle_entrance_reason)
-		end
-		report.oracle_entrance_used = true
-		report.oracle_entrance_map = tostring(entrances.source_map_name or "")
-		local minimum_distance2 = minimum_distance * minimum_distance
-		for index = 1, report.capsules_required do
-			local entrance = entrances[index]
-			local angle = tonumber(entrance.angle) or 0
-			local center = snap_world(point_fn(entrance.x, entrance.y))
-			local wanted_x, wanted_y = PointXY(center)
-			report.oracle_entrance_searches = report.oracle_entrance_searches + 1
-			report.attempts = report.attempts + 1
-			local start_ok, q0, r0 = pcall(world_to_hex, center)
-			if not start_ok or type(q0) ~= "number" or type(r0) ~= "number" then
-				return fail(string.format("underground entrance %d has no start hex", index))
-			end
-			local found_ok, fq, fr, rings, search_error =
-				pcall(nearest_fitting_hex, q0, r0, angle)
-			if not found_ok then
-				return fail("entrance placement search raised: " .. tostring(fq))
-			end
-			if type(fq) ~= "number" or type(fr) ~= "number" then
-				return fail(string.format("underground entrance %d: %s (authored at %s,%s)",
-					index, tostring(search_error or "no fitting tile"),
-					tostring(wanted_x), tostring(wanted_y)))
-			end
-			local world_ok, x, y = pcall(hex_to_world, fq, fr)
-			if not world_ok or type(x) ~= "number" or type(y) ~= "number" then
-				return fail(string.format("underground entrance %d hex has no world position", index))
-			end
-			report.oracle_entrance_rings = math.max(
-				tonumber(report.oracle_entrance_rings) or 0, rings or 0)
-			-- Entrances belong in the playable interior. The same inner margin every other capsule
-			-- path uses is what keeps them out of the outer ring.
-			if x < margin_x or x > world_width - margin_x
-				or y < margin_y or y > world_height - margin_y then
-				return fail(string.format(
-					"underground entrance %d relocated outside the inner margin to (%d,%d)",
-					index, x, y))
-			end
-			for _, prior in ipairs(capsules) do
-				local dx, dy = x - prior.x, y - prior.y
-				if dx * dx + dy * dy < minimum_distance2 then
-					return fail(string.format(
-						"underground entrances %d and %d are closer than the stock minimum",
-						index, prior.index))
-				end
-			end
-			local q, r = fq, fr
-			local offset_x = x - (tonumber(wanted_x) or x)
-			local offset_y = y - (tonumber(wanted_y) or y)
-			local offset = math.floor(math.sqrt(offset_x * offset_x + offset_y * offset_y) + 0.5)
-			if offset == 0 then
-				report.oracle_entrance_glued = report.oracle_entrance_glued + 1
-			else
-				report.oracle_entrance_relocated = report.oracle_entrance_relocated + 1
-			end
-			report.oracle_entrance_max_offset = math.max(report.oracle_entrance_max_offset, offset)
-			report.oracle_entrance_trace[#report.oracle_entrance_trace + 1] = {
-				index = index, source_x = entrance.source_x, source_y = entrance.source_y,
-				wanted_x = wanted_x, wanted_y = wanted_y, x = x, y = y, q = q, r = r,
-				angle = angle, offset = offset,
-			}
-			capsules[index] = { index = index, x = x, y = y, z = 0,
-				q = q, r = r, angle = angle }
-		end
-		report.oracle_entrance_shape_checks = shape_checks
-		report.bounded_max_depth = 0
-		report.exact_center_shape_checks = report.attempts
-		-- Certify each chosen centre at depth zero, exactly as the paths this replaces do: the
-		-- footprint must sit on one buildable Z with no obstruction, and that Z is retained so a
-		-- later probe can reconstruct the committed footprint. Replay performs no validation.
-		if not replay_only then
-			for _, capsule in ipairs(capsules) do
-				report.publication_validation_calls = report.publication_validation_calls + 1
-				local original_z = false
-				local wx, wy = hex_to_world(capsule.q, capsule.r)
-				local validated = validate_shape(shape, point_fn(wx, wy), capsule.angle,
-					function(hq, hr)
-						local z = buildable:GetZ(hq, hr)
-						original_z = original_z or z
-						if z == unbuildable_z or z ~= original_z then return false end
-						if #object_grid:GetBuildObstructions(hq, hr) > 0 then return false end
-						if deposit_filter and not deposit_filter(hq, hr) then return false end
-						return true
-					end)
-				if validated ~= true or type(original_z) ~= "number" or original_z ~= original_z
-					or original_z < 0 or original_z >= 65535
-					or original_z ~= math.floor(original_z) then
-					report.full_search_mismatches = report.full_search_mismatches + 1
-					return fail(string.format(
-						"underground entrance %d failed exact depth-zero validation at (%d,%d)",
-						capsule.index, capsule.x, capsule.y))
-				end
-				capsule.validation_z = original_z
-				report.validation_z_certificates = report.validation_z_certificates + 1
-				report.publication_validation_exact_centers =
-					report.publication_validation_exact_centers + 1
-			end
-		end
-		report.full_validation_complete = #capsules == report.capsules_required
-		report.plan_safe_for_publication = report.full_validation_complete
-	elseif report.outer_passage_pad_requested == true then
-		-- v972: bounded direct-ring terrain planning has already selected and organically
-		-- preconditioned exactly two
-		-- dedicated Elevator pads in the physical outer ring. Consume that primitive journal verbatim.
-		-- Main performs the only two native depth-zero validations after the first canonical rebuild;
-		-- deterministic replay compares the immutable journal and performs no grid/search call.
-		local terrain_report = surface.SuperBigMapOuterPassageTerrainReport
-		local reserved = surface.SuperBigMapOuterPassagePads
-		local hex_find_buildable = Global("HexGridFindBuildable")
-		local validate_shape = Global("ValidateEachShapeHexPos")
-		local unbuildable_fn = Global("buildUnbuildableZ")
-		if type(terrain_report) ~= "table" or type(reserved) ~= "table" or #reserved ~= 2
-			or terrain_report.passage_only ~= true
-			or terrain_report.passage_pads_requested ~= true
-			or terrain_report.passage_pads_used ~= true
-			or tonumber(terrain_report.passage_pads) ~= 2
-			or terrain_report.passage_pad_direct_outer_sampling ~= true
-			or tonumber(terrain_report.passage_pad_attempt_cap_per_site) ~= 32
-			or tonumber(terrain_report.passage_pad_viable_target_per_site) ~= 4
-			or (tonumber(terrain_report.passage_pad_attempts) or 65) < 8
-			or (tonumber(terrain_report.passage_pad_attempts) or 65) > 64
-			or tonumber(terrain_report.passage_pad_viable) ~= 8
-			or tonumber(terrain_report.passage_pad_replay_attempts)
-				~= tonumber(terrain_report.passage_pad_attempts)
-			or tonumber(terrain_report.passage_pad_replay_viable) ~= 8
-			or (tonumber(terrain_report.passage_pad_plan_ms) or 2001) < 0
-			or (tonumber(terrain_report.passage_pad_plan_ms) or 2001) > 2000
-			or terrain_report.passage_pad_replay_exact ~= true
-			or terrain_report.passage_pad_inner_no_write ~= true
-			or terrain_report.passage_pad_all_changed_cells_outer ~= true
-			or terrain_report.native_raster_used ~= true
-			or terrain_report.native_raster_fallback == true
-			or tostring(terrain_report.error or "") ~= ""
-			or type(hex_find_buildable) ~= "function" or type(validate_shape) ~= "function"
-			or type(unbuildable_fn) ~= "function" or type(buildable.GetZ) ~= "function"
-			or not buildable.z_grid or type(object_grid.GetBuildObstructions) ~= "function" then
-			return fail("certified v972 outer passage-pad journal is unavailable")
-		end
-		local sentinel_ok, unbuildable_z = pcall(unbuildable_fn)
-		if not sentinel_ok or type(unbuildable_z) ~= "number" then
-			return fail("v972 outer passage-pad validation sentinel is unavailable")
-		end
-		local function validate_reserved_center(capsule)
-			local original_z = false
-			local function shape_pos_filter(q, r)
-				local z = buildable:GetZ(q, r)
-				original_z = original_z or z
-				if z == unbuildable_z or z ~= original_z then return false end
-				local obstructions = object_grid:GetBuildObstructions(q, r)
-				if #obstructions > 0 then return false end
-				if deposit_filter and not deposit_filter(q, r) then return false end
-				return true
-			end
-			local function continue_check(q, r)
-				local x, y = hex_to_world(q, r)
-				return validate_shape(shape, point_fn(x, y), capsule.angle,
-					shape_pos_filter) ~= true
-			end
-			local bq, br, depth = hex_find_buildable(capsule.q, capsule.r,
-				object_grid, buildable.z_grid, unbuildable_z, continue_check, 0)
-			if bq == nil and br == nil and depth == nil then return nil end
-			if bq ~= capsule.q or br ~= capsule.r or depth ~= 0
-				or type(original_z) ~= "number" then
-				error("v972 depth-zero passage-pad validator returned a contrary tuple")
-			end
-			return original_z
-		end
-		for index, site in ipairs(reserved) do
-			if type(site) ~= "table" or tonumber(site.index) ~= index
-				or type(site.x) ~= "number" or type(site.y) ~= "number"
-				or type(site.q) ~= "number" or type(site.r) ~= "number"
-				or type(site.angle) ~= "number" then
-				return fail("v972 outer passage-pad primitive site is malformed")
-			end
-			local world_ok, wx, wy = pcall(hex_to_world, site.q, site.r)
-			if not world_ok or wx ~= site.x or wy ~= site.y then
-				return fail("v972 outer passage-pad world/hex tuple mismatch")
-			end
-			capsules[index] = { index = index, x = site.x, y = site.y, z = 0,
-				q = site.q, r = site.r, angle = site.angle }
-		end
-		report.attempts = tonumber(terrain_report.passage_pad_attempts) or 0
-		report.bounded_used = true
-		report.bounded_max_depth = 0
-		report.outer_passage_pad_used = true
-		report.outer_passage_pad_report_exact = true
-		report.outer_passage_pad_direct_sampling =
-			terrain_report.passage_pad_direct_outer_sampling == true
-		report.outer_passage_pad_attempt_cap_per_site = tonumber(
-			terrain_report.passage_pad_attempt_cap_per_site) or 0
-		report.outer_passage_pad_viable_target_per_site = tonumber(
-			terrain_report.passage_pad_viable_target_per_site) or 0
-		report.outer_passage_pad_attempts = tonumber(
-			terrain_report.passage_pad_attempts) or 0
-		report.outer_passage_pad_viable = tonumber(terrain_report.passage_pad_viable) or 0
-		report.outer_passage_pad_replay_attempts = tonumber(
-			terrain_report.passage_pad_replay_attempts) or 0
-		report.outer_passage_pad_replay_viable = tonumber(
-			terrain_report.passage_pad_replay_viable) or 0
-		report.outer_passage_pad_replay_exact = terrain_report.passage_pad_replay_exact == true
-		report.outer_passage_pad_shape_checks = tonumber(
-			terrain_report.passage_pad_shape_checks) or 0
-		report.outer_passage_pad_plan_ms = tonumber(terrain_report.passage_pad_plan_ms) or 0
-		report.outer_passage_pad_private_draws = tonumber(
-			terrain_report.passage_pad_private_draws) or 0
-		report.outer_passage_pad_plan_digest = tonumber(
-			terrain_report.passage_pad_plan_digest) or 0
-		report.outer_passage_pad_terrain_modified_cells = tonumber(
-			terrain_report.modified_cells) or 0
-		report.outer_passage_pad_native_raster_cells = tonumber(
-			terrain_report.native_raster_cells) or 0
-		report.outer_passage_pad_native_fallback = terrain_report.native_raster_fallback == true
-		report.outer_passage_pad_finalization_dirty_digest = tonumber(
-			terrain_report.passage_pad_finalization_dirty_digest) or 0
-		report.outer_passage_pad_finalization_dirty_regions = tonumber(
-			terrain_report.passage_pad_finalization_dirty_regions) or 0
-		report.outer_passage_pad_finalization_dirty_provenance_exact =
-			terrain_report.passage_pad_finalization_dirty_provenance_exact == true
-		if not replay_only then
-			local validation_started = now()
-			for _, capsule in ipairs(capsules) do
-				report.publication_validation_calls = report.publication_validation_calls + 1
-				local validation_ok, z = pcall(validate_reserved_center, capsule)
-				if not validation_ok or type(z) ~= "number" or z ~= z
-					or z < 0 or z >= 65535 or z ~= math.floor(z) then
-					report.full_search_mismatches = report.full_search_mismatches + 1
-					report.publication_validation_ms = math.max(0, now() - validation_started)
-					return fail("v972 conditioned passage pad failed exact depth-zero validation")
-				end
-				-- Passage publication mutates the live buildable grid. Retain the exact
-				-- canonical prepublication Z as a distinct primitive validation_z certificate
-				-- (capsule.z later becomes the published terrain Z), so a detached
-				-- post-T1 probe can reconstruct only this committed footprint on a private
-				-- clone without weakening or mutating the live map.
-				capsule.validation_z = z
-				report.validation_z_certificates = report.validation_z_certificates + 1
-				report.publication_validation_exact_centers =
-					report.publication_validation_exact_centers + 1
-			end
-			report.publication_validation_ms = math.max(0, now() - validation_started)
-			report.full_validation_complete = report.publication_validation_calls == 2
-				and report.publication_validation_exact_centers == 2
-				and report.full_search_calls == 0 and report.full_search_mismatches == 0
-			report.plan_safe_for_publication = report.full_validation_complete
-		else
-			report.full_validation_complete = true
-			report.plan_safe_for_publication = true
-		end
-	elseif report.stock_search_requested == true then
-		-- v970: fresh canonical grids make stock nearest-buildable search sparse and cheap (the
-		-- iter200 corpus found both sites in three starts). Preserve the exact stock footprint/Z,
-		-- obstruction, and literal deposit/geyser predicates; only the private start/angle stream and
-		-- strict call cap are new. Main and replay run the same capped searches before publication.
-		local stock_search_cap = 8
-		local minimum_distance2 = minimum_distance * minimum_distance
-		local hex_find_buildable = Global("HexGridFindBuildable")
-		local validate_shape = Global("ValidateEachShapeHexPos")
-		local unbuildable_fn = Global("buildUnbuildableZ")
-		local pause_ild = Global("PauseInfiniteLoopDetection")
-		local resume_ild = Global("ResumeInfiniteLoopDetection")
-		if type(hex_find_buildable) ~= "function" or type(validate_shape) ~= "function"
-			or type(unbuildable_fn) ~= "function" or type(buildable.GetZ) ~= "function"
-			or not buildable.z_grid or type(object_grid.GetBuildObstructions) ~= "function"
-			or type(pause_ild) ~= "function" or type(resume_ild) ~= "function" then
-			return fail("capped stock capsule search/validation APIs are unavailable")
-		end
-		local sentinel_ok, unbuildable_z = pcall(unbuildable_fn)
-		if not sentinel_ok or type(unbuildable_z) ~= "number" then
-			return fail("capped stock capsule validation sentinel is unavailable")
-		end
-		local function validate_selected_center(capsule)
-			local original_z = false
-			local function shape_pos_filter(q, r)
-				local z = buildable:GetZ(q, r)
-				original_z = original_z or z
-				if z == unbuildable_z or z ~= original_z then return false end
-				local obstructions = object_grid:GetBuildObstructions(q, r)
-				if #obstructions > 0 then return false end
-				if deposit_filter and not deposit_filter(q, r) then return false end
-				return true
-			end
-			local function continue_check(q, r)
-				local x, y = hex_to_world(q, r)
-				local validated = validate_shape(
-					shape, point_fn(x, y), capsule.angle, shape_pos_filter)
-				return validated ~= true
-			end
-			local bq, br, depth = hex_find_buildable(capsule.q, capsule.r,
-				object_grid, buildable.z_grid, unbuildable_z, continue_check, 0)
-			if bq == capsule.q and br == capsule.r and depth == 0 then return original_z end
-			return nil
-		end
-		report.stock_search_used = true
-		report.full_search_cap = stock_search_cap
-		local full_started = now()
-		report.stock_search_pause_requested = true
-		local pause_ok, pause_error = pcall(pause_ild, "SBMV970CappedStockCapsuleSearch")
-		if not pause_ok then return fail("could not pause capped stock search: " .. tostring(pause_error)) end
-		report.stock_search_pause_used = true
-		local search_ok, search_error = pcall(function()
-			while #capsules < report.capsules_required and report.attempts < stock_search_cap do
-				report.attempts = report.attempts + 1
-				local candidate_x = margin_x + (next_private() % span_x)
-				local candidate_y = margin_y + (next_private() % span_y)
-				local angle = (next_private() % 6) * 3600
-				local center = snap_world(point_fn(candidate_x, candidate_y))
-				local center_x, center_y = PointXY(center)
-				if type(center_x) ~= "number" or type(center_y) ~= "number" then
-					error("private stock-search start did not snap to a numeric center")
-				end
-				local trace = { ordinal = report.attempts, candidate_x = candidate_x,
-					candidate_y = candidate_y, center_x = center_x, center_y = center_y,
-					angle = angle, result_x = false, result_y = false, result_z = false,
-					accepted = false, outcome = "no-result" }
-				report.stock_search_trace[#report.stock_search_trace + 1] = trace
-				report.full_search_calls = report.full_search_calls + 1
-				local find_ok, x, y, z = pcall(find_buildable, object_grid, buildable,
-					center, angle, shape, deposit_filter)
-				if not find_ok then error("stock-call-raised: " .. tostring(x)) end
-				local no_result = x == nil and y == nil and z == nil
-				local finite_result = type(x) == "number" and x == x
-					and x > -2147483648 and x < 2147483648
-					and type(y) == "number" and y == y
-					and y > -2147483648 and y < 2147483648
-					and type(z) == "number" and z == z
-					and z > -2147483648 and z < 2147483648
-				if not no_result and not finite_result then error("stock-call-returned-malformed-position") end
-				if not no_result then
-					trace.result_x, trace.result_y = x, y
-					trace.result_z = z
-					local accepted = x >= margin_x and x <= world_width - margin_x
-						and y >= margin_y and y <= world_height - margin_y
-					trace.outcome = accepted and "candidate" or "outside-inner-margin"
-					if accepted then
-						for _, prior in ipairs(capsules) do
-							local dx, dy = x - prior.x, y - prior.y
-							if dx * dx + dy * dy < minimum_distance2 then
-								report.bounded_search_spacing_rejections =
-									report.bounded_search_spacing_rejections + 1
-								accepted = false
-								trace.outcome = "minimum-distance-rejection"
-								break
-							end
-						end
-					end
-					if accepted then
-						local hex_ok, q, r = pcall(world_to_hex, point_fn(x, y))
-						local world_ok, world_x, world_y = false, nil, nil
-						if hex_ok and type(q) == "number" and type(r) == "number" then
-							world_ok, world_x, world_y = pcall(hex_to_world, q, r)
-						end
-						if not world_ok or world_x ~= x or world_y ~= y then
-							error("stock-call-returned-world-hex-mismatch")
-						end
-						trace.accepted, trace.outcome, trace.q, trace.r = true, "selected", q, r
-						capsules[#capsules + 1] = {
-							index = #capsules + 1,
-							x = x, y = y, z = z,
-							q = q, r = r, angle = angle,
-						}
-					end
-				end
-			end
-		end)
-		local resume_ok, resume_error = pcall(
-			resume_ild, "SBMV970CappedStockCapsuleSearch")
-		report.stock_search_resume_ok = resume_ok == true
-		report.full_search_ms = math.max(0, now() - full_started)
-		if not resume_ok then return fail("could not resume capped stock search: " .. tostring(resume_error)) end
-		if not search_ok then return fail("capped stock capsule search failed: " .. tostring(search_error)) end
-		report.stock_search_start_attempts = report.attempts
-		report.stock_search_selected = #capsules
-		if #capsules ~= report.capsules_required then
-			report.capsules_planned = #capsules
-			return fail("capped stock capsule search did not find exactly two valid inner sites")
-		end
-		if not replay_only then
-			local validation_started = now()
-			for _, capsule in ipairs(capsules) do
-				report.publication_validation_calls = report.publication_validation_calls + 1
-				local validate_ok, validation_z = pcall(validate_selected_center, capsule)
-				if not validate_ok or type(validation_z) ~= "number"
-					or validation_z ~= validation_z or validation_z < 0
-					or validation_z >= 65535 or validation_z ~= math.floor(validation_z) then
-					report.full_search_mismatches = report.full_search_mismatches + 1
-					report.publication_validation_ms = math.max(0, now() - validation_started)
-					return fail("stock-selected capsule failed fresh depth-zero validation")
-				end
-				capsule.validation_z = validation_z
-				report.validation_z_certificates = report.validation_z_certificates + 1
-				report.publication_validation_exact_centers =
-					report.publication_validation_exact_centers + 1
-			end
-			report.publication_validation_ms = math.max(0, now() - validation_started)
-			report.full_validation_complete = report.publication_validation_calls
-				== report.capsules_required and report.publication_validation_exact_centers
-				== report.capsules_required and report.full_search_mismatches == 0
-			report.plan_safe_for_publication = report.full_validation_complete
-		else
-			report.full_validation_complete = true
-			report.plan_safe_for_publication = true
-		end
-	elseif Lazy.BOUNDED_CAPSULE_PLANNER == true then
-		report.bounded_used = true
-		local hex_find_buildable = Global("HexGridFindBuildable")
-		local validate_shape = Global("ValidateEachShapeHexPos")
-		local unbuildable_fn = Global("buildUnbuildableZ")
-		if type(hex_find_buildable) ~= "function" or type(validate_shape) ~= "function"
-			or type(unbuildable_fn) ~= "function" or type(buildable.GetZ) ~= "function"
-			or not buildable.z_grid or type(object_grid.GetBuildObstructions) ~= "function" then
-			return fail("bounded stock-equivalent capsule search APIs are unavailable")
-		end
-		local sentinel_ok, unbuildable_z = pcall(unbuildable_fn)
-		if not sentinel_ok or type(unbuildable_z) ~= "number" then
-			return fail("bounded stock-equivalent capsule search sentinel is unavailable")
-		end
-		local minimum_distance2 = minimum_distance * minimum_distance
-		local function validate_exact_center(center, angle)
-			-- This is the stock FindBuildableAreaAround predicate with native max_depth fixed at zero.
-			-- Preserve its per-call original_z lifetime, shape/Z/obstruction/deposit order, and
-			-- `validated ~= true` continuation polarity. The returned cell must be the input cell.
-			local original_z = false
-			local function shape_pos_filter(q, r)
-				local z = buildable:GetZ(q, r)
-				original_z = original_z or z
-				if z == unbuildable_z or z ~= original_z then return false end
-				local obstructions = object_grid:GetBuildObstructions(q, r)
-				if #obstructions > 0 then return false end
-				if deposit_filter and not deposit_filter(q, r) then return false end
-				return true
-			end
-			local function continue_check(q, r)
-				local x, y = hex_to_world(q, r)
-				local validated = validate_shape(shape, point_fn(x, y), angle, shape_pos_filter)
-				return validated ~= true
-			end
-			local hex_ok, q, r = pcall(world_to_hex, center)
-			if not hex_ok or type(q) ~= "number" or type(r) ~= "number" then return nil end
-			local bq, br, depth = hex_find_buildable(q, r, object_grid, buildable.z_grid,
-				unbuildable_z, continue_check, report.bounded_max_depth)
-			if bq == nil and br == nil and depth == nil then return nil end
-			if type(bq) ~= "number" or type(br) ~= "number" or depth ~= 0
-				or bq ~= q or br ~= r then
-				error("depth-zero HexGridFindBuildable returned a contrary ABI tuple")
-			end
-			local x, y = hex_to_world(q, r)
-			return x, y, depth, q, r, original_z
-		end
-
-		local bounded_started = now()
-		while #capsules < report.capsules_required and report.attempts < max_attempts do
-			report.attempts = report.attempts + 1
-			local candidate_x = margin_x + (next_private() % span_x)
-			local candidate_y = margin_y + (next_private() % span_y)
-			local angle = (next_private() % 6) * 3600
-			local center = snap_world(point_fn(candidate_x, candidate_y))
-			report.bounded_search_calls = report.bounded_search_calls + 1
-			report.exact_center_shape_checks = report.exact_center_shape_checks + 1
-			local search_ok, x, y, depth, q, r = pcall(validate_exact_center, center, angle)
-			if not search_ok then
-				report.bounded_search_ms = math.max(0, now() - bounded_started)
-				return fail("depth-zero exact-center capsule validation raised: " .. tostring(x))
-			end
-			local accepted = type(x) == "number" and type(y) == "number"
-			if accepted then
-				report.bounded_search_successes = report.bounded_search_successes + 1
-				report.bounded_search_max_returned_depth = math.max(
-					report.bounded_search_max_returned_depth, depth)
-				if x < margin_x or x > world_width - margin_x
-					or y < margin_y or y > world_height - margin_y then
-					report.bounded_search_margin_rejections =
-						report.bounded_search_margin_rejections + 1
-					accepted = false
-				end
-			end
-			if accepted then
-				for _, prior in ipairs(capsules) do
-					local dx, dy = x - prior.x, y - prior.y
-					if dx * dx + dy * dy < minimum_distance2 then
-						report.bounded_search_spacing_rejections =
-							report.bounded_search_spacing_rejections + 1
-						accepted = false
-						break
-					end
-				end
-			end
-			if accepted then
-				capsules[#capsules + 1] = {
-					index = #capsules + 1,
-					x = x, y = y, z = depth, q = q, r = r, angle = angle,
-				}
-			end
-		end
-		report.bounded_search_ms = math.max(0, now() - bounded_started)
-		if #capsules ~= report.capsules_required then
-			report.capsules_planned = #capsules
-			report.retryable_after_canonical_grid = true
-			return fail("depth-zero exact-center planner did not find exactly two valid inner sites")
-		end
-
-		if not replay_only then
-			local full_started = now()
-			for _, capsule in ipairs(capsules) do
-				report.publication_validation_calls =
-					report.publication_validation_calls + 1
-				local validate_ok, x, y, depth, q, r, validation_z = pcall(validate_exact_center,
-					point_fn(capsule.x, capsule.y), capsule.angle)
-				if not validate_ok or x ~= capsule.x or y ~= capsule.y or depth ~= 0
-					or q ~= capsule.q or r ~= capsule.r or type(validation_z) ~= "number"
-					or validation_z ~= validation_z or validation_z < 0
-					or validation_z >= 65535 or validation_z ~= math.floor(validation_z) then
-					report.full_search_mismatches = report.full_search_mismatches + 1
-					report.full_search_ms = math.max(0, now() - full_started)
-					report.capsules_planned = #capsules
-					return fail("fresh depth-zero publication validation disagreed with selected center")
-				end
-				capsule.validation_z = validation_z
-				report.validation_z_certificates = report.validation_z_certificates + 1
-				report.publication_validation_exact_centers =
-					report.publication_validation_exact_centers + 1
-			end
-			report.full_search_ms = math.max(0, now() - full_started)
-			report.full_validation_complete = report.publication_validation_calls
-				== report.capsules_required and report.publication_validation_exact_centers
-				== report.capsules_required and report.full_search_calls == 0
-				and report.full_search_mismatches == 0
-			report.plan_safe_for_publication = report.full_validation_complete
-		end
-	else
-		-- Literal v966 diagnostic branch. It is available only when the bounded sub-flag is explicitly
-		-- disabled; the v968 flag-on path never falls back to this unbounded search after suppression.
-		report.full_search_cap = max_attempts
-		while #capsules < report.capsules_required and report.attempts < max_attempts do
-			report.attempts = report.attempts + 1
-			local candidate_x = margin_x + (next_private() % span_x)
-			local candidate_y = margin_y + (next_private() % span_y)
-			local angle = (next_private() % 6) * 3600
-			local center = snap_world(point_fn(candidate_x, candidate_y))
-			report.full_search_calls = report.full_search_calls + 1
-			local find_ok, x, y, z = pcall(find_buildable, object_grid, buildable,
-				center, angle, shape, deposit_filter)
-			local accepted = find_ok and type(x) == "number" and type(y) == "number"
-				and x >= margin_x and x <= world_width - margin_x
-				and y >= margin_y and y <= world_height - margin_y
-			if accepted then
-				for _, capsule in ipairs(capsules) do
-					local dx, dy = x - capsule.x, y - capsule.y
-					if dx * dx + dy * dy < minimum_distance * minimum_distance then
-						accepted = false
-						break
-					end
-				end
-			end
-			if accepted then
-				local hex_ok, q, r = pcall(world_to_hex, point_fn(x, y))
-				if hex_ok and type(q) == "number" and type(r) == "number" then
-					capsules[#capsules + 1] = {
-						index = #capsules + 1,
-						x = x, y = y, z = type(z) == "number" and z or 0,
-						q = q, r = r, angle = angle,
-					}
-				end
-			end
-		end
-		report.full_validation_complete = #capsules == report.capsules_required
-		report.plan_safe_for_publication = report.full_validation_complete
-	end
-	report.capsules_planned = #capsules
-	report.private_domain = report.outer_passage_pad_used
-		and "SuperBigMap/v972/direct-outer-passage-pad-reservation" or Lazy.DOMAIN
-	report.private_seed = report.outer_passage_pad_used
-		and (tonumber(surface.SuperBigMapOuterPassageTerrainReport
-			and surface.SuperBigMapOuterPassageTerrainReport.passage_pad_private_seed) or 0)
-		or private_seed
-	report.private_final_state = report.outer_passage_pad_used
-		and (tonumber(surface.SuperBigMapOuterPassageTerrainReport
-			and surface.SuperBigMapOuterPassageTerrainReport.passage_pad_private_final_state) or 0)
-		or private_state
-	report.surface_seed = surface_seed
-	report.reserved_underground_seed = reserved_seed
-	report.inner_margin_x = margin_x
-	report.inner_margin_y = margin_y
-	report.minimum_distance = minimum_distance
-	report.concrete_markers = #concrete_markers
-	report.geyser_markers = #geyser_markers
-	if #capsules ~= report.capsules_required then
-		return fail("private capsule planner did not find exactly two valid sites")
-	end
-	local digest = report.outer_passage_pad_used
-		and report.outer_passage_pad_plan_digest or private_seed
-	for _, capsule in ipairs(capsules) do
-		if not report.outer_passage_pad_used then
-			digest = (digest * 48271 + math.abs(math.floor(capsule.q)) + 1) % modulus
-			digest = (digest * 48271 + math.abs(math.floor(capsule.r)) + 1) % modulus
-			digest = (digest * 48271 + capsule.angle + 1) % modulus
-		end
-	end
-	report.plan_digest = digest
-	-- Keep the deterministic plan digest/replay contract unchanged: validation_z exists only on
-	-- the main plan after canonical depth-zero validation. Bind those two primitive values to the
-	-- unchanged plan digest with a separate certificate so later descriptor drift is detectable.
-	if not replay_only and report.validation_z_certificates == report.capsules_required then
-		local validation_digest = digest
-		for index, capsule in ipairs(capsules) do
-			validation_digest = (validation_digest * 48271
-				+ capsule.validation_z + index) % modulus
-		end
-		if validation_digest == 0 then validation_digest = 1 end
-		report.validation_z_digest = validation_digest
-	end
-	report.planner_used = true
-	finish_report()
-	return capsules, report
-end
-
-function Lazy.BuildCapsulePlan(surface, pending, next_map)
-	return Lazy.BuildCapsulePlanMode(surface, pending, next_map, false)
-end
-
-function Lazy.ReplayCapsulePlan(surface, pending, next_map)
-	return Lazy.BuildCapsulePlanMode(surface, pending, next_map, true)
-end
-
--- v966 functional helpers. They are constructed only when either lazy-underground flag was
--- compiled on; ordinary/default-off sessions retain the v964 closure and persistence footprint.
-function Lazy.StateSurface()
-	local surface = Global("MainMap")
-	if surface and surface.mapdata and surface.mapdata.Environment == "Surface" then return surface end
-	local maps = Global("Maps")
-	surface = type(maps) == "table" and maps[1] or nil
-	if surface and surface.mapdata and surface.mapdata.Environment == "Surface" then return surface end
-	return nil
-end
-
-function Lazy.TargetRead(record, name)
-	if type(record) ~= "table" then return nil, false end
-	if type(record.reader) == "function" then
-		local call_ok, value = pcall(record.reader, name)
-		return value, call_ok
-	end
-	if type(record.env) ~= "table" then return nil, false end
-	return rawget(record.env, name), true
-end
-
-function Lazy.TargetWrite(record, name, value)
-	if type(record) ~= "table" then return false, false end
-	local call_ok, acknowledged
-	if type(record.writer) == "function" then
-		call_ok, acknowledged = pcall(record.writer, name, value)
-	elseif type(record.env) == "table" then
-		call_ok, acknowledged = pcall(rawset, record.env, name, value)
-		acknowledged = call_ok and acknowledged == record.env
-	else
-		return false, false
-	end
-	local current, read_ok = Lazy.TargetRead(record, name)
-	return read_ok and current == value, call_ok and acknowledged == true
-end
-
--- Replace every engine environment that currently resolves one exact value. Multiple records may
--- bridge the same owner; after the first write the remaining aliases simply observe the replacement.
--- A failed transaction restores every attempted write before returning. Mutate-then-throw writers
--- are deliberately considered failed even when their live value changed; that record is tracked and
--- rolled back. An incomplete rollback is retained in process-stable State for exact later retry.
-function Lazy.RememberEngineRestoreToken(token)
-	if type(token) ~= "table" then return false end
-	local State = SuperBigMap.State
-	local pending = State.lazy_underground_engine_restore_tokens
-	if type(pending) ~= "table" then pending = {} end
-	for _, existing in ipairs(pending) do
-		if existing == token then return true end
-	end
-	pending[#pending + 1] = token
-	State.lazy_underground_engine_restore_tokens = pending
-	return true
-end
-
-function Lazy.ReplaceEngineGlobal(name, expected, replacement)
-	local records = SuperBigMap.State.additional_map_seed_patch_targets
-	local token = {
-		name = name, expected = expected, replacement = replacement, changed = {}, restored = false,
-	}
-	local observed = 0
-	for _, record in ipairs(type(records) == "table" and records or {}) do
-		local current, readable = Lazy.TargetRead(record, name)
-		if readable and current == expected then
-			observed = observed + 1
-			token.changed[#token.changed + 1] = record
-			local exact, acknowledged = Lazy.TargetWrite(record, name, replacement)
-			if not exact or not acknowledged then
-				local restored = Lazy.RestoreEngineGlobal(token)
-				if not restored then Lazy.RememberEngineRestoreToken(token) end
-				return nil, "engine-global writer rejected " .. tostring(name), restored
-			end
-		end
-	end
-	-- The mod sandbox can own a direct shadow in diagnostic builds. Include it only when it is the
-	-- exact expected object, never as a substitute for the shipped owner transaction above.
-	if rawget(_G, name) == expected then
-		observed = observed + 1
-		rawset(_G, name, replacement)
-		token.changed[#token.changed + 1] = { env = _G, direct_shadow = true }
-	end
-	if observed == 0 then return nil, "engine global was not observed: " .. tostring(name), true end
-	if Global(name) == expected then
-		local restored = Lazy.RestoreEngineGlobal(token)
-		if not restored then Lazy.RememberEngineRestoreToken(token) end
-		return nil, "engine global remained unchanged: " .. tostring(name), restored
-	end
-	return token, nil, true
-end
-
-function Lazy.RestoreEngineGlobal(token)
-	if type(token) ~= "table" or type(token.changed) ~= "table" then return false end
-	if token.restored == true then return true end
-	local exact = true
-	for index = #token.changed, 1, -1 do
-		local record = token.changed[index]
-		if record.direct_shadow then
-			local current = rawget(_G, token.name)
-			if current == token.expected then
-				-- A prior partial cleanup already restored this target; retry is idempotent.
-			elseif current == token.replacement then
-				rawset(_G, token.name, token.expected)
-				exact = rawget(_G, token.name) == token.expected and exact
-			else
-				exact = false
-			end
-		else
-			local current, readable = Lazy.TargetRead(record, token.name)
-			if readable and current == token.expected then
-				-- Already restored is success, not an ownership mismatch.
-			elseif readable and current == token.replacement then
-				local wrote = Lazy.TargetWrite(record, token.name, token.expected)
-				local verified, verify_ok = Lazy.TargetRead(record, token.name)
-				exact = wrote and verify_ok and verified == token.expected and exact
-			else
-				exact = false
-			end
-		end
-	end
-	if exact then token.restored = true end
-	return exact
-end
-
-function Lazy.RestorePendingEngineGlobals()
-	local State = SuperBigMap.State
-	local pending = State.lazy_underground_engine_restore_tokens
-	if type(pending) ~= "table" then return true end
-	local exact = true
-	for index = #pending, 1, -1 do
-		local token = pending[index]
-		if Lazy.RestoreEngineGlobal(token) then
-			table.remove(pending, index)
-		else
-			exact = false
-		end
-	end
-	if #pending == 0 then State.lazy_underground_engine_restore_tokens = nil end
-	return exact
-end
-
--- Post-T1 Ralph diagnostic failure publication. Ordinary production has no configured sink and
--- pays nothing outside an already-fatal lazy-underground path. A staged controller may arm the
--- exact process-local table only after T1. The bounded causal bundle is written first and the
--- terminal sentinel last, so observing the sentinel is an atomic publication handshake. Neither
--- object is persisted, and publication failure never changes gameplay failure semantics.
-function Lazy.PublishDiagnosticTerminalFailure(surface, reason)
-	local sink = DiagnosticHeartbeat.sink
-	if type(sink) ~= "table"
-		or sink.schema ~= "smr.ralph.lazy-terminal-failure-sink.v1"
-		or sink.diagnostic_only ~= true
-		or sink.acceptance_timing_eligible ~= false
-		or type(sink.nonce) ~= "string" or sink.nonce == "" or #sink.nonce > 128
-		or type(sink.manifest_sha256) ~= "string"
-		or not sink.manifest_sha256:match("^[0-9a-fA-F]+$")
-		or #sink.manifest_sha256 ~= 64
-		or type(sink.bundle_path) ~= "string" or sink.bundle_path == ""
-		or #sink.bundle_path > 1024
-		or type(sink.sentinel_path) ~= "string" or sink.sentinel_path == ""
-		or #sink.sentinel_path > 1024 then
-		return false
-	end
-	local write = DiagnosticHeartbeat.write_capability
-	if type(write) ~= "function" then return false end
-	local function bounded(value, limit)
-		value = tostring(value == nil and "" or value):gsub("[\r\n\t]+", " ")
-		limit = tonumber(limit) or 512
-		return #value <= limit and value or value:sub(1, limit)
-	end
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	local maps = Global("Maps")
-	local underground = type(maps) == "table" and maps[2] or nil
-	local relocation = underground and underground.SuperBigMapUndergroundEnrichmentRelocationDebug
-	local capability = type(report) == "table"
-		and type(report.materialization_capability_debug) == "table"
-		and report.materialization_capability_debug or nil
-	local phase_parts = {}
-	local capability_records = capability and capability.records
-	for i = 1, math.min(type(capability_records) == "table" and #capability_records or 0, 8) do
-		local record = capability_records[i]
-		phase_parts[#phase_parts + 1] = tostring(i) .. ":" .. bounded(
-			type(record) == "table" and record.phase or "invalid-record", 64)
-	end
-	local rows = {
-		"schema=smr.sbm.lazy-terminal-causal-bundle.v1",
-		"ok=false", "diagnostic_only=true", "acceptance_timing_eligible=false",
-		"nonce=" .. bounded(sink.nonce, 128),
-		"command_manifest_sha256=" .. sink.manifest_sha256:lower(),
-		"sentinel_reason=" .. bounded(reason, 768),
-		"descriptor_state=" .. bounded(descriptor and descriptor.state, 64),
-		"failure_sticky=" .. tostring(descriptor and descriptor.failure_sticky == true),
-		"report_access_blocked=" .. tostring(report and report.access_blocked == true),
-		"generation_count=" .. tostring(report and report.materialization_generation_count),
-		"target_z_count=" .. tostring(report and report.materialization_passage_pad_z_certificates),
-		"target_z_digest=" .. tostring(report and report.materialization_passage_pad_z_digest),
-		"validation_z_digest=" .. tostring(report and report.validation_z_digest),
-		"materialization_reentry_phase=" .. bounded(
-			report and report.persisted_state_materialization_reentry_phase, 96),
-		"materialization_reentry_sequence=" .. bounded(
-			report and report.persisted_state_materialization_reentry_phase_sequence, 256),
-		"capability_phase_timeline=" .. bounded(table.concat(phase_parts, ">"), 768),
-		"capability_record_count=" .. tostring(#phase_parts),
-		"branch_materialization_state=" .. bounded(descriptor and descriptor.state, 64),
-		"branch_materialization_complete=" .. tostring(
-			report and report.materialization_complete == true),
-		"branch_pair_certificate=" .. tostring(
-			descriptor and descriptor.materialization_passage_pair_ok == true),
-		"branch_enrichment_certificate=" .. tostring(
-			descriptor and descriptor.materialization_enrichment_reachability_ok == true),
-		"relocation_debug_schema=" .. tostring(relocation and relocation.schema),
-		"relocation_invalid=" .. tostring(relocation and relocation.invalid),
-		"relocation_moved=" .. tostring(relocation and relocation.moved),
-		"relocation_unresolved=" .. tostring(relocation and relocation.unresolved),
-		"relocation_candidates_reused=" .. tostring(relocation and relocation.candidates_reused),
-		"relocation_candidates_built=" .. tostring(relocation and relocation.candidates_built),
-		"relocation_candidate_corpus_count=" .. tostring(
-			relocation and relocation.candidate_corpus_count),
-		"relocation_candidate_corpus_digest=" .. tostring(
-			relocation and relocation.candidate_corpus_digest),
-		"relocation_neighbourhood_samples=" .. tostring(
-			relocation and relocation.neighbourhood_samples),
-		"relocation_neighbourhood_accepted=" .. tostring(
-			relocation and relocation.neighbourhood_accepted),
-		"relocation_deadline_exceeded=" .. tostring(
-			relocation and relocation.deadline_exceeded == true),
-		"relocation_deadline_phase=" .. bounded(
-			relocation and relocation.deadline_phase, 96),
-		"relocation_maximum_candidates=" .. tostring(
-			relocation and relocation.maximum_candidates),
-		"relocation_global_samples=" .. tostring(relocation and relocation.global_samples),
-		"live_before_hash=" .. tostring(relocation and relocation.live_before_hash),
-		"live_after_hash=" .. tostring(relocation and relocation.live_after_hash),
-		"private_clone_before_hash=not-run-production",
-		"private_clone_after_hash=not-run-production",
-		"live_state_mutated_by_diagnostic=false",
-	}
-	local histogram = type(relocation) == "table"
-		and relocation.rejection_histogram or nil
-	if type(histogram) == "table" then
-		local keys = {}
-		for key in pairs(histogram) do keys[#keys + 1] = tostring(key) end
-		table.sort(keys)
-		for i = 1, math.min(#keys, 16) do
-			rows[#rows + 1] = "rejection_" .. bounded(keys[i], 48) .. "="
-				.. tostring(histogram[keys[i]])
-		end
-	end
-	local examples = type(relocation) == "table" and relocation.rejection_examples or nil
-	for i = 1, math.min(type(examples) == "table" and #examples or 0, 24) do
-		rows[#rows + 1] = "rejection_example_" .. tostring(i) .. "="
-			.. bounded(examples[i], 512)
-	end
-	local records = type(relocation) == "table" and relocation.records or nil
-	for i = 1, math.min(type(records) == "table" and #records or 0, 8) do
-		local record = records[i]
-		rows[#rows + 1] = "marker_" .. tostring(i) .. "=" .. table.concat({
-			"class:" .. bounded(record.class, 64), "resource:" .. bounded(record.resource, 64),
-			"original:" .. tostring(record.original_x) .. "," .. tostring(record.original_y),
-			"result:" .. bounded(record.result, 48),
-			"attempts:" .. tostring(record.attempt_count),
-			"failure:" .. bounded(record.failure, 256),
-			"diagnostic:" .. bounded(record.diagnostic, 512),
-		}, ";")
-	end
-	local payload = table.concat(rows, "\n") .. "\n"
-	if #payload > 65536 then return false end
-	local protected_write = Global("sprocall") or pcall
-	local bundle_ok, bundle_error = protected_write(write, sink.bundle_path, payload)
-	if not bundle_ok or bundle_error then return false end
-	local xxhash = Global("xxhash")
-	local digest = #payload
-	if type(xxhash) == "function" then
-		local hash_ok, hash_result = pcall(xxhash, payload)
-		if hash_ok and type(hash_result) == "number" then digest = hash_result end
-	end
-	local sentinel = table.concat({
-		"schema=smr.sbm.lazy-terminal-failure.v1", "ok=false",
-		"diagnostic_only=true", "acceptance_timing_eligible=false",
-		"nonce=" .. bounded(sink.nonce, 128),
-		"command_manifest_sha256=" .. sink.manifest_sha256:lower(),
-		"bundle_path=" .. bounded(sink.bundle_path, 1024),
-		"bundle_bytes=" .. tostring(#payload), "bundle_digest=" .. tostring(digest),
-		"reason=" .. bounded(reason, 768),
-	}, "\n") .. "\n"
-	local sentinel_ok, sentinel_error = protected_write(write, sink.sentinel_path, sentinel)
-	return sentinel_ok and not sentinel_error
-end
-
-function Lazy.MarkBlocked(surface, reason)
-	-- Every block reason in order, capped. descriptor.failure keeps only the first (failure_sticky),
-	-- which hides later, more specific causes: the first block here is often a generic
-	-- "persisted incomplete lazy state" from the lifecycle hook while the real fault is the block
-	-- that follows it.
-	local block_trace = SuperBigMap.State.lazy_block_trace
-	if type(block_trace) ~= "table" then
-		block_trace = {}
-		SuperBigMap.State.lazy_block_trace = block_trace
-	end
-	if #block_trace < 8 then block_trace[#block_trace + 1] = tostring(reason) end
-	SuperBigMap.OptimizationTrace.Error("lazy underground fail-closed block", surface, reason)
-	if surface ~= nil then
-		Lazy.LIVE_SURFACE_GENERATION_TRANSACTIONS[surface] = nil
-		Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] = nil
-		Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface] = nil
-	end
-	local ready_target = SuperBigMap.State.lazy_diagnostic_ready_target
-	if type(ready_target) == "table" and ready_target.surface == surface then
-		SuperBigMap.State.lazy_diagnostic_ready_target = nil
-	end
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(descriptor) == "table" then
-		if descriptor.state == "blocked" and descriptor.failure_sticky == true
-			and tostring(descriptor.failure or "") ~= "" then
-			reason = descriptor.failure
-		else
-			descriptor.state = "blocked"
-			descriptor.failure = tostring(reason or "unknown lazy-underground failure")
-			descriptor.failure_sticky = true
-		end
-		if descriptor.enrichment_state == "pending" then
-			descriptor.enrichment_failure = descriptor.failure
-			descriptor.enrichment_state = "failed"
-			local maps = Global("Maps")
-			local underground = type(maps) == "table" and maps[descriptor.map_slot] or nil
-			if underground then
-				underground.SuperBigMapUndergroundEnrichmentState = "failed"
-			end
-		end
-	end
-	if type(report) == "table" then
-		report.enablement_ready = false
-		report.access_blocked = true
-		report.failure_sticky = true
-		report.materialization_running = false
-		report.persisted_state_live_reentry_allowed = false
-		report.persisted_state_materialization_reentry_allowed = false
-		report.persisted_state_enrichment_reentry_allowed = false
-		report.error = tostring(reason or "unknown lazy-underground failure")
-	end
-	LoadingStep("lazy underground access blocked", { error = tostring(reason) }, surface)
-	Lazy.PublishDiagnosticTerminalFailure(surface, reason)
-	return false, tostring(reason)
-end
-
-function Lazy.SuppressGenerateNextMap(surface, next_map)
-	if Lazy.IMPLEMENTATION ~= true then return false, "functional implementation is disabled" end
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(descriptor) ~= "table" or type(report) ~= "table"
-		or descriptor.state ~= "captured-before-underground-allocation"
-		or report.recipe_capture_complete ~= true then
-		return false, "captured primitive recipe is not suppression-ready"
-	end
-	local token, reason, rollback_complete =
-		Lazy.ReplaceEngineGlobal("GenerateNextMap", next_map, false)
-	if not token then
-		if rollback_complete == false then
-			descriptor.suppression_rollback_incomplete = true
-			descriptor.suppression_state_uncertain = true
-			descriptor.suppression_committed = true
-			descriptor.literal_v964_continues = false
-			report.suppression_rollback_incomplete = true
-			report.suppression_state_uncertain = true
-			report.suppression_committed = true
-			report.literal_v964_continues = false
-			return Lazy.MarkBlocked(surface,
-				"GenerateNextMap suppression rollback incomplete: " .. tostring(reason))
-		end
-		return false, reason
-	end
-	descriptor.state = "suppressed-awaiting-surface-capsules"
-	descriptor.suppression_used = true
-	descriptor.literal_v964_continues = false
-	descriptor.suppression_committed = true
-	report.shadow_only = false
-	report.literal_v964_continues = false
-	report.suppression_used = true
-	report.suppression_committed = true
-	report.enablement_blocker = "surface capsules and final-grid certificate are pending"
-	-- This is the only creation point for live incomplete-state ownership. Do not persist the token
-	-- on the map, descriptor, report, or shared State: a reload must be unable to recreate it.
-	Lazy.LIVE_SURFACE_GENERATION_TRANSACTIONS[surface] = {
-		descriptor = descriptor,
-		report = report,
-		map_slot = descriptor.map_slot,
-		reserved_seed = descriptor.reserved_seed,
-	}
-	SuperBigMap.State.pending_vanilla_underground_seed = nil
-	SuperBigMap.State.underground_seed_reservation_trace = nil
-	LoadingStep("lazy underground stock source generation suppressed", {
-		map_slot = descriptor.map_slot, map_name = descriptor.map_name,
-		reserved_seed = tostring(descriptor.reserved_seed),
-	}, surface)
-	return true
-end
-
-function Lazy.FindSurfaceCapsules(surface, descriptor)
-	if type(surface) ~= "table" or type(descriptor) ~= "table"
-		or type(descriptor.capsules) ~= "table" then
-		return nil, "surface descriptor/capsules are unavailable"
-	end
-	local found, counts = {}, {}
-	if type(surface.MapForEach) ~= "function" then return nil, "surface object scan is unavailable" end
-	local scan_ok = pcall(surface.MapForEach, surface, "map", "UndergroundPassageBase", function(obj)
-		local index = tonumber(obj and obj.SuperBigMapLazyUndergroundCapsuleIndex)
-		if not index and obj and type(obj.GetPos) == "function" then
-			local x, y = PointXY(SafeCall(obj.GetPos, obj))
-			local angle = type(obj.GetAngle) == "function" and SafeCall(obj.GetAngle, obj) or nil
-			for candidate_index, capsule in ipairs(descriptor.capsules) do
-				if x == capsule.x and y == capsule.y and angle == capsule.angle then
-					index = candidate_index
-					obj.SuperBigMapLazyUndergroundCapsuleIndex = candidate_index
-					break
-				end
-			end
-		end
-		if index and descriptor.capsules[index] then
-			counts[index] = (counts[index] or 0) + 1
-			if counts[index] == 1 then found[index] = obj end
-		end
-	end)
-	if not scan_ok then return nil, "surface capsule scan raised" end
-	local result = {}
-	for index = 1, #descriptor.capsules do
-		local object = found[index]
-		if counts[index] ~= 1 or not object then
-			return nil, "surface capsule " .. tostring(index) .. " is absent/duplicate"
-		end
-		local position = type(object.GetPos) == "function" and SafeCall(object.GetPos, object) or nil
-		local x, y = PointXY(position)
-		local angle = type(object.GetAngle) == "function"
-			and SafeCall(object.GetAngle, object) or nil
-		local expected = descriptor.capsules[index]
-		if x ~= expected.x or y ~= expected.y then
-			return nil, "surface capsule " .. tostring(index) .. " moved"
-		end
-		if angle ~= expected.angle then
-			return nil, "surface capsule " .. tostring(index) .. " angle changed"
-		end
-		result[index] = object
-	end
-	return result, nil
-end
-
-function Lazy.PublishSurfaceCapsules(surface, descriptor, single_flush_transaction)
-	local place = Global("PlaceBuildingIn")
-	local point_fn = Global("point")
-	local get_shape = Global("GetExtendedSpawnShape")
-	local flatten = Global("FlattenTerrainInBuildShape")
-	local clear = Global("ClearObstructions")
-	local done = Global("DoneObject")
-	local is_valid = Global("IsValid")
-	local const_tbl = Global("const")
-	if type(place) ~= "function" or type(point_fn) ~= "function"
-		or type(get_shape) ~= "function" or type(flatten) ~= "function"
-		or type(clear) ~= "function" or type(done) ~= "function"
-		or type(is_valid) ~= "function" or type(surface.MapForEach) ~= "function"
-		or type(const_tbl) ~= "table" then
-		return nil, "surface capsule publication APIs are unavailable"
-	end
-	local shape = get_shape("Elevator")
-	if type(shape) ~= "table" or #shape == 0 then return nil, "Elevator shape is unavailable" end
-	local publication_classes = {
-		"UndergroundPassage", "UndergroundTunnelMarker", "SurfaceUndergroundTunnelSign" }
-	local baseline = { UndergroundPassage = {}, UndergroundTunnelMarker = {},
-		SurfaceUndergroundTunnelSign = {} }
-	for _, class_name in ipairs(publication_classes) do
-		local objects = baseline[class_name]
-		local baseline_ok = pcall(surface.MapForEach, surface, "map", class_name,
-			function(object) objects[object] = true end)
-		if not baseline_ok then
-			return nil, "could not capture pre-publication " .. class_name .. " baseline"
-		end
-	end
-	local created = {}
-	local function rollback(reason)
-		SuperBigMap.OptimizationTrace.Before("lazy capsule publication rollback cleanup",
-			surface)
-		local new_objects = { UndergroundPassage = {}, UndergroundTunnelMarker = {},
-			SurfaceUndergroundTunnelSign = {} }
-		local scan_ok = true
-		for _, class_name in ipairs(publication_classes) do
-			local objects = new_objects[class_name]
-			local class_ok = pcall(surface.MapForEach, surface, "map", class_name,
-				function(object)
-					if not baseline[class_name][object] then objects[#objects + 1] = object end
-				end)
-			scan_ok = scan_ok and class_ok
-		end
-		local cleanup_calls_ok = scan_ok == true
-		for index = #new_objects.SurfaceUndergroundTunnelSign, 1, -1 do
-			cleanup_calls_ok = pcall(done,
-				new_objects.SurfaceUndergroundTunnelSign[index]) and cleanup_calls_ok
-		end
-		for index = #new_objects.UndergroundTunnelMarker, 1, -1 do
-			cleanup_calls_ok = pcall(done,
-				new_objects.UndergroundTunnelMarker[index]) and cleanup_calls_ok
-		end
-		for index = #new_objects.UndergroundPassage, 1, -1 do
-			cleanup_calls_ok = pcall(done,
-				new_objects.UndergroundPassage[index]) and cleanup_calls_ok
-		end
-		local cleanup_verified = cleanup_calls_ok
-		for _, class_name in ipairs(publication_classes) do
-			local objects = new_objects[class_name]
-			for _, object in ipairs(objects) do
-				local valid_ok, valid = pcall(is_valid, object)
-				if not valid_ok or valid == true then cleanup_verified = false end
-			end
-		end
-		local residual_ok, residual_count = pcall(function()
-			local count = 0
-			for _, class_name in ipairs(publication_classes) do
-				local original = baseline[class_name]
-				surface:MapForEach("map", class_name, function(object)
-					if not original[object] then count = count + 1 end
-				end)
-			end
-			return count
-		end)
-		cleanup_verified = cleanup_verified and residual_ok and residual_count == 0
-		if not cleanup_verified then
-			SuperBigMap.OptimizationTrace.Error(
-				"lazy capsule publication rollback cleanup", surface,
-				"rollback could not prove zero residual objects")
-			return nil, tostring(reason) .. " | capsule object rollback could not prove zero passages/markers/signs"
-		end
-		SuperBigMap.OptimizationTrace.After("lazy capsule publication rollback cleanup",
-			surface, { residuals = residual_count })
-		return nil, reason
-	end
-	for index, capsule in ipairs(descriptor.capsules or {}) do
-		local call_ok, passage = pcall(place, "UndergroundPassage", surface)
-		if not call_ok or not passage then return rollback("could not create surface capsule " .. index) end
-		created[#created + 1] = passage
-		local position = point_fn(capsule.x, capsule.y, capsule.z)
-		if type(surface.SnapToTerrain) == "function" then
-			local snapped = SafeCall(surface.SnapToTerrain, surface, position)
-			if snapped then position = snapped end
-		end
-		if type(passage.SetPos) ~= "function" or not pcall(passage.SetPos, passage, position)
-			or type(passage.SetAngle) ~= "function"
-			or not pcall(passage.SetAngle, passage, capsule.angle) then
-			return rollback("could not position surface capsule " .. index)
-		end
-		if type(passage.SetGameFlags) == "function" and const_tbl.gofPermanent then
-			pcall(passage.SetGameFlags, passage, const_tbl.gofPermanent)
-		end
-		passage.SuperBigMapLazyUndergroundCapsuleIndex = index
-		local flatten_ok, flatten_result = pcall(
-			flatten, shape, passage, "flatten unbuildable")
-		local flatten_certificate_ok, flatten_certificate_reason = true, nil
-		if flatten_ok and single_flush_transaction ~= nil then
-			local record = SuperBigMap.GenerationGrids
-				and SuperBigMap.GenerationGrids.RecordSurfaceSingleFlushPublication
-			if type(record) ~= "function" then
-				flatten_certificate_ok = false
-				flatten_certificate_reason = "surface publication footprint recorder is unavailable"
-			else
-				flatten_certificate_ok, flatten_certificate_reason = record(
-					single_flush_transaction, surface, index, passage, shape, flatten_result)
-			end
-		end
-		local clear_ok = pcall(clear, surface, passage:GetPos(), passage:GetAngle(),
-			surface.obj_prefab_marker, passage:GetPos(), shape)
-		if not flatten_ok or not flatten_certificate_ok or not clear_ok then
-			return rollback("surface capsule terrain/obstruction preparation failed at " .. index
-				.. (flatten_certificate_reason and (": " .. tostring(flatten_certificate_reason)) or ""))
-		end
-		-- CityInitialized already ran for the Surface. Reproduce only this new object's canonical
-		-- SpawnsOnCityInit effect so its tunnel marker and sign exist before T1.
-		if type(passage.Spawn) ~= "function" or not pcall(passage.Spawn, passage) then
-			return rollback("surface capsule tunnel marker spawn failed at " .. index)
-		end
-		local actual = passage:GetPos()
-		capsule.x, capsule.y = PointXY(actual)
-		capsule.z = type(actual.z) == "function" and actual:z() or capsule.z
-		capsule.published = true
-	end
-	return created, nil
-end
-
-function Lazy.PrepareImplementationCapsules(surface, after_canonical_grid, single_flush_transaction)
-	after_canonical_grid = after_canonical_grid == true
-	if Lazy.IMPLEMENTATION ~= true then return true, "implementation disabled" end
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(descriptor) ~= "table" or type(report) ~= "table" then
-		return true, "no eligible lazy-underground descriptor"
-	end
-	if descriptor.state == "fallback-eager-after-precommit-failure"
-		or report.literal_v964_continues == true and report.suppression_used ~= true then
-		return true, "literal eager fallback remained authoritative"
-	end
-	if descriptor.state == "surface-capsules-published-awaiting-final-grid" then return true end
-	if descriptor.state == "ready-for-first-access" or descriptor.state == "complete" then return true end
-	if descriptor.state == "blocked" then return false, descriptor.failure end
-	if descriptor.state ~= "suppressed-awaiting-surface-capsules" then
-		return Lazy.MarkBlocked(surface, "unexpected pre-final lazy state: " .. tostring(descriptor.state))
-	end
-	local maps = Global("Maps")
-	if Global("UndergroundMap") or type(maps) == "table" and maps[descriptor.map_slot] then
-		return Lazy.MarkBlocked(surface, "underground allocation exists after suppression")
-	end
-	local pending = { seed = descriptor.reserved_seed, boundary = descriptor.reservation_boundary,
-		authority_tag = descriptor.authority_tag }
-	local next_map = { map_name = descriptor.map_name, map_slot = descriptor.map_slot,
-		map_preset = descriptor.map_preset }
-	local oracle_entrance_active = Lazy.ORACLE_ENTRANCES == true
-	local stock_search_active = Lazy.FRESH_GRID_CAPSULE_PLANNING == true
-		and Lazy.POST_CANONICAL_STOCK_CAPSULE_SEARCH == true
-		and Lazy.OUTER_PASSAGE_PADS ~= true
-		and not oracle_entrance_active
-	local outer_passage_active = Lazy.FRESH_GRID_CAPSULE_PLANNING == true
-		and Lazy.OUTER_PASSAGE_PADS == true
-		and not oracle_entrance_active
-	-- No pre-canonical guard for entrance placement. The healthy path calls this before the canonical
-	-- rebuild and treats anything but success as fatal, and the ring journal it replaced read the
-	-- buildable grid at this same stage; refusing here stalled the whole stretch pipeline. Grid drift
-	-- between here and the final rebuild is what the replay and final revalidation already cover.
-	if stock_search_active and not after_canonical_grid then
-		return Lazy.MarkBlocked(surface,
-			"v970 stock capsule search was invoked before canonical Surface grids")
-	end
-	if report.fresh_grid_architecture_used == true then
-		report.fresh_grid_main_plan_invocations =
-			(tonumber(report.fresh_grid_main_plan_invocations) or 0) + 1
-	end
-	local main_plan_started = Lazy.Now()
-	SuperBigMap.OptimizationTrace.Before("lazy capsule main plan", surface, {
-		after_canonical_grid = tostring(after_canonical_grid),
-	})
-	local capsules, plan_report = Lazy.BuildCapsulePlan(surface, pending, next_map)
-	local main_plan_ms = math.max(0, Lazy.Now() - main_plan_started)
-	SuperBigMap.OptimizationTrace.After("lazy capsule main plan", surface, plan_report)
-	if type(plan_report) == "table" then
-		plan_report.stock_search_after_canonical_grid = after_canonical_grid
-	end
-	if not capsules then
-		for key, value in pairs(plan_report or {}) do report[key] = value end
-		report.fresh_grid_main_plan_ms = main_plan_ms
-		if plan_report and plan_report.retryable_after_canonical_grid == true
-			and not after_canonical_grid and Lazy.BOUNDED_CAPSULE_PLANNER == true then
-			report.pre_final_retry_requested = true
-			report.pre_final_plan_error = tostring(plan_report.error)
-			report.pre_final_attempts = tonumber(plan_report.attempts) or 0
-			report.pre_final_bounded_search_calls =
-				tonumber(plan_report.bounded_search_calls) or 0
-			report.pre_final_bounded_search_ms = tonumber(plan_report.bounded_search_ms) or 0
-			report.capsule_plan_retry_pending = true
-			LoadingStep("lazy underground capsule plan deferred to canonical grids", {
-				attempts = report.pre_final_attempts,
-				bounded_calls = report.pre_final_bounded_search_calls,
-				bounded_ms = report.pre_final_bounded_search_ms,
-				max_depth = plan_report.bounded_max_depth,
-			}, surface)
-			return false, "retry-after-canonical-grid", true
-		end
-		return Lazy.MarkBlocked(surface,
-			"capsule plan failed: " .. tostring(plan_report and plan_report.error))
-	end
-	if report.fresh_grid_architecture_used == true then
-		report.fresh_grid_replay_invocations =
-			(tonumber(report.fresh_grid_replay_invocations) or 0) + 1
-	end
-	local replay_started = Lazy.Now()
-	SuperBigMap.OptimizationTrace.Before("lazy capsule deterministic replay", surface)
-	local twins, twin_report = Lazy.ReplayCapsulePlan(surface, pending, next_map)
-	local replay_ms = math.max(0, Lazy.Now() - replay_started)
-	SuperBigMap.OptimizationTrace.After("lazy capsule deterministic replay", surface,
-		twin_report)
-	if type(twin_report) == "table" then
-		twin_report.stock_search_after_canonical_grid = after_canonical_grid
-	end
-	local validation_contract = plan_report.plan_safe_for_publication == true
-	if oracle_entrance_active then
-		-- The ring-specific counters have no meaning here: nothing is sampled and no terrain is
-		-- written.  What must hold instead is that both entrances came from the authored underground
-		-- markers, that each one is either glued to its twin or was moved by the stock search, and
-		-- that main and replay agree.
-		local function oracle_plan_contract(candidate)
-			return type(candidate) == "table"
-				and candidate.oracle_entrance_used == true
-				and tostring(candidate.oracle_entrance_map or "") ~= ""
-				and candidate.oracle_entrance_searches == candidate.capsules_required
-				and candidate.oracle_entrance_glued + candidate.oracle_entrance_relocated
-					== candidate.capsules_required
-				and candidate.capsules_planned == candidate.capsules_required
-				and candidate.outer_passage_pad_used == false
-				and candidate.bounded_max_depth == 0
-		end
-		if not oracle_plan_contract(plan_report) then
-			return Lazy.MarkBlocked(surface, string.format(
-				"underground entrance plan contract failed: used=%s map=%s searches=%s glued=%s"
-					.. " relocated=%s planned=%s reason=%s",
-				tostring(plan_report.oracle_entrance_used),
-				tostring(plan_report.oracle_entrance_map),
-				tostring(plan_report.oracle_entrance_searches),
-				tostring(plan_report.oracle_entrance_glued),
-				tostring(plan_report.oracle_entrance_relocated),
-				tostring(plan_report.capsules_planned),
-				tostring(plan_report.oracle_entrance_reason)))
-		end
-		if not oracle_plan_contract(twin_report) then
-			return Lazy.MarkBlocked(surface,
-				"underground entrance replay did not reproduce the plan contract")
-		end
-		validation_contract = validation_contract
-			and twin_report.plan_safe_for_publication == true
-	end
-	if outer_passage_active then
-		local function outer_plan_contract(candidate, publication_calls)
-			return type(candidate) == "table"
-				and candidate.outer_passage_pad_used == true
-				and candidate.outer_passage_pad_report_exact == true
-				and candidate.outer_passage_pad_direct_sampling == true
-				and candidate.outer_passage_pad_attempt_cap_per_site == 32
-				and candidate.outer_passage_pad_viable_target_per_site == 4
-				and candidate.attempts >= 8 and candidate.attempts <= 64
-				and candidate.outer_passage_pad_attempts == candidate.attempts
-				and candidate.outer_passage_pad_viable == 8
-				and candidate.outer_passage_pad_replay_attempts == candidate.attempts
-				and candidate.outer_passage_pad_replay_viable == 8
-				and candidate.outer_passage_pad_replay_exact == true
-				and candidate.outer_passage_pad_shape_checks >= 8
-				and candidate.outer_passage_pad_shape_checks <= candidate.attempts
-				and candidate.outer_passage_pad_plan_ms >= 0
-				and candidate.outer_passage_pad_plan_ms <= 2000
-				and candidate.outer_passage_pad_private_draws == candidate.attempts * 3
-				and candidate.private_draws == candidate.outer_passage_pad_private_draws
-				and candidate.outer_passage_pad_native_fallback == false
-				and candidate.outer_passage_pad_plan_digest > 0
-				and candidate.bounded_max_depth == 0
-				and candidate.bounded_search_calls == 0
-				and candidate.publication_validation_calls == publication_calls
-				and candidate.publication_validation_exact_centers == publication_calls
-				and candidate.validation_z_certificates == publication_calls
-				and (publication_calls == 0 and candidate.validation_z_digest == 0
-					or publication_calls == 2 and candidate.validation_z_digest > 0)
-				and candidate.full_search_calls == 0
-				and candidate.full_search_mismatches == 0
-		end
-		validation_contract = validation_contract and after_canonical_grid == true
-			and outer_plan_contract(plan_report, 2)
-			and outer_plan_contract(twin_report, 0)
-			and twin_report.plan_safe_for_publication == true
-			and twin_report.replay_only == true
-			and twin_report.outer_passage_pad_plan_digest
-				== plan_report.outer_passage_pad_plan_digest
-			and twin_report.outer_passage_pad_finalization_dirty_digest
-				== plan_report.outer_passage_pad_finalization_dirty_digest
-			and twin_report.attempts == plan_report.attempts
-			and twin_report.private_draws == plan_report.private_draws
-	elseif oracle_entrance_active then
-		-- Same shape as the bounded contract -- both entrances certified at depth zero before
-		-- publication, replay doing no validation of its own -- but stated in terms of what entrance
-		-- placement actually produces. The ring counters it replaced are meaningless here.
-		validation_contract = validation_contract
-			and plan_report.oracle_entrance_used == true
-			and plan_report.capsules_planned == 2
-			and plan_report.bounded_max_depth == 0
-			and plan_report.publication_validation_calls == 2
-			and plan_report.publication_validation_exact_centers == 2
-			and plan_report.validation_z_certificates == 2
-			and plan_report.validation_z_digest > 0
-			and plan_report.publication_validation_depth == 0
-			and plan_report.full_search_calls == 0
-			and plan_report.full_search_mismatches == 0
-			and twin_report.replay_only == true
-			and twin_report.oracle_entrance_used == true
-			and twin_report.capsules_planned == 2
-			and twin_report.publication_validation_calls == 0
-			and twin_report.validation_z_certificates == 0
-			and twin_report.validation_z_digest == 0
-			and twin_report.full_search_calls == 0
-	elseif stock_search_active then
-		validation_contract = validation_contract and plan_report.stock_search_used == true
-			and plan_report.stock_search_after_canonical_grid == true
-			and plan_report.full_search_cap == 8
-			and plan_report.attempts >= 2 and plan_report.attempts <= 8
-			and plan_report.full_search_calls == plan_report.attempts
-			and plan_report.unbounded_search_calls == plan_report.full_search_calls
-			and plan_report.private_draws == plan_report.attempts * 3
-			and plan_report.stock_search_selected == 2
-			and plan_report.stock_search_pause_used == true
-			and plan_report.stock_search_resume_ok == true
-			and #plan_report.stock_search_trace == plan_report.attempts
-			and plan_report.marker_index_requested == false
-			and plan_report.marker_index_used == false
-			and plan_report.marker_exclusion_exact == true
-			and plan_report.publication_validation_calls == 2
-			and plan_report.publication_validation_exact_centers == 2
-			and plan_report.validation_z_certificates == 2
-			and plan_report.validation_z_digest > 0
-			and plan_report.full_search_mismatches == 0
-			and twin_report and twin_report.plan_safe_for_publication == true
-			and twin_report.replay_only == true and twin_report.stock_search_used == true
-			and twin_report.stock_search_after_canonical_grid == true
-			and twin_report.full_search_cap == 8
-			and twin_report.attempts >= 2 and twin_report.attempts <= 8
-			and twin_report.full_search_calls == twin_report.attempts
-			and twin_report.unbounded_search_calls == twin_report.full_search_calls
-			and twin_report.private_draws == twin_report.attempts * 3
-			and twin_report.stock_search_selected == 2
-			and twin_report.stock_search_pause_used == true
-			and twin_report.stock_search_resume_ok == true
-			and #twin_report.stock_search_trace == twin_report.attempts
-			and twin_report.marker_index_requested == false
-			and twin_report.marker_index_used == false
-			and twin_report.marker_exclusion_exact == true
-			and twin_report.publication_validation_calls == 0
-			and twin_report.validation_z_certificates == 0
-			and twin_report.validation_z_digest == 0
-			and twin_report.full_search_mismatches == 0
-	elseif Lazy.BOUNDED_CAPSULE_PLANNER == true then
-		validation_contract = validation_contract and plan_report.bounded_max_depth == 0
-			and plan_report.exact_center_shape_checks == plan_report.attempts
-			and plan_report.marker_exclusion_exact == true
-			and plan_report.publication_validation_calls == 2
-			and plan_report.publication_validation_exact_centers == 2
-			and plan_report.validation_z_certificates == 2
-			and plan_report.validation_z_digest > 0
-			and plan_report.publication_validation_depth == 0
-			and plan_report.full_search_calls == 0
-			and plan_report.full_search_mismatches == 0
-			and twin_report.replay_only == true
-			and twin_report.exact_center_shape_checks == twin_report.attempts
-			and twin_report.marker_exclusion_exact == true
-			and twin_report.publication_validation_calls == 0
-			and twin_report.validation_z_certificates == 0
-			and twin_report.validation_z_digest == 0
-			and twin_report.full_search_calls == 0
-	else
-		validation_contract = validation_contract and twin_report.plan_safe_for_publication == true
-	end
-	local trace_exact = true
-	if stock_search_active then
-		trace_exact = type(plan_report.stock_search_trace) == "table"
-			and type(twin_report.stock_search_trace) == "table"
-			and #plan_report.stock_search_trace == #twin_report.stock_search_trace
-		local trace_fields = { "ordinal", "candidate_x", "candidate_y", "center_x", "center_y",
-			"angle", "result_x", "result_y", "result_z", "accepted", "outcome", "q", "r" }
-		if trace_exact then
-			for index, trace in ipairs(plan_report.stock_search_trace) do
-				local twin_trace = twin_report.stock_search_trace[index]
-				if type(twin_trace) ~= "table" then trace_exact = false; break end
-				for _, field in ipairs(trace_fields) do
-					if trace[field] ~= twin_trace[field] then trace_exact = false; break end
-				end
-				if not trace_exact then break end
-			end
-		end
-	end
-	local repeat_exact = capsules and twins and plan_report.plan_digest == twin_report.plan_digest
-		and plan_report.private_final_state == twin_report.private_final_state
-		and plan_report.attempts == twin_report.attempts
-		and plan_report.full_search_calls == twin_report.full_search_calls
-		and trace_exact and #capsules == 2 and #twins == 2 and validation_contract
-	if repeat_exact then
-		for index, capsule in ipairs(capsules) do
-			local twin = twins[index]
-			if not twin or capsule.x ~= twin.x or capsule.y ~= twin.y or capsule.z ~= twin.z
-				or capsule.q ~= twin.q or capsule.r ~= twin.r or capsule.angle ~= twin.angle then
-				repeat_exact = false
-				break
-			end
-		end
-	end
-	for key, value in pairs(plan_report or {}) do report[key] = value end
-	report.fresh_grid_main_plan_ms = main_plan_ms
-	report.fresh_grid_replay_ms = replay_ms
-	report.repeat_attempts = twin_report and twin_report.attempts or 0
-	report.repeat_bounded_search_calls = twin_report and twin_report.bounded_search_calls or 0
-	report.repeat_bounded_search_ms = twin_report and twin_report.bounded_search_ms or 0
-	report.repeat_full_search_calls = twin_report and twin_report.full_search_calls or -1
-	report.repeat_full_search_ms = twin_report and twin_report.full_search_ms or -1
-	report.repeat_full_search_cap = twin_report and twin_report.full_search_cap or -1
-	report.repeat_stock_search_used = twin_report and twin_report.stock_search_used == true
-	report.repeat_stock_search_selected = twin_report and twin_report.stock_search_selected or 0
-	report.repeat_private_final_state = twin_report and twin_report.private_final_state or -1
-	report.stock_search_trace_exact = trace_exact
-	report.repeat_marker_index_used = twin_report and twin_report.marker_index_used == true
-	report.repeat_marker_index_fallback = twin_report and twin_report.marker_index_fallback == true
-	report.repeat_marker_index_stream_comparisons =
-		twin_report and twin_report.marker_index_stream_comparisons or 0
-	report.repeat_marker_index_stream_mismatches =
-		twin_report and twin_report.marker_index_stream_mismatches or -1
-	report.repeat_marker_index_stream_complete =
-		twin_report and twin_report.marker_index_stream_complete == true
-	report.repeat_marker_exclusion_exact =
-		twin_report and twin_report.marker_exclusion_exact == true
-	report.repeat_plan_safe_for_publication =
-		twin_report and twin_report.plan_safe_for_publication == true
-	report.repeat_full_validation_complete =
-		twin_report and twin_report.full_validation_complete == true
-	report.repeat_publication_validation_calls =
-		twin_report and twin_report.publication_validation_calls or -1
-	report.repeat_publication_validation_exact_centers =
-		twin_report and twin_report.publication_validation_exact_centers or -1
-	report.repeat_publication_validation_depth =
-		twin_report and twin_report.publication_validation_depth or -1
-	report.capsule_validation_contract_exact = validation_contract == true
-	report.main_depth_zero_validation_exact = validation_contract == true
-		and plan_report.plan_safe_for_publication == true
-		and plan_report.full_validation_complete == true
-		and plan_report.publication_validation_calls == 2
-		and plan_report.publication_validation_exact_centers == 2
-		and plan_report.publication_validation_depth == 0
-		and plan_report.full_search_mismatches == 0
-	report.replay_depth_zero_validation_exact = validation_contract == true
-		and type(twin_report) == "table"
-		and twin_report.plan_safe_for_publication == true
-		and twin_report.full_validation_complete == true
-		and twin_report.publication_validation_calls == 0
-		and twin_report.publication_validation_exact_centers == 0
-		and twin_report.publication_validation_depth == 0
-		and twin_report.full_search_mismatches == 0
-	report.stock_search_replay_exact = stock_search_active and repeat_exact == true
-	report.outer_passage_pad_capsule_repeat_exact =
-		outer_passage_active and repeat_exact == true
-	if not repeat_exact then return Lazy.MarkBlocked(surface, "capsule plan did not repeat exactly") end
-	descriptor.capsules = capsules
-	descriptor.plan_digest = plan_report.plan_digest
-	descriptor.validation_z_digest = plan_report.validation_z_digest
-	descriptor.capsule_planner_version = Lazy.CAPSULE_PLANNER_VERSION
-	descriptor.capsule_planner_bounded = Lazy.BOUNDED_CAPSULE_PLANNER == true
-	descriptor.capsule_planner_max_depth = plan_report.bounded_max_depth
-	descriptor.capsule_planner_stock_search = stock_search_active
-	descriptor.capsule_planner_outer_passage_pads = outer_passage_active
-	descriptor.capsule_planner_oracle_entrances = oracle_entrance_active
-	descriptor.capsule_planner_oracle_map = plan_report.oracle_entrance_map
-	descriptor.capsule_planner_oracle_relocated = plan_report.oracle_entrance_relocated
-	descriptor.capsule_planner_oracle_max_offset = plan_report.oracle_entrance_max_offset
-	descriptor.capsule_planner_stock_search_cap = plan_report.full_search_cap
-	descriptor.private_rng.final_state = plan_report.private_final_state
-	local publication_started = Lazy.Now()
-	SuperBigMap.OptimizationTrace.Before("lazy capsule object publication", surface, {
-		capsules = #capsules,
-	})
-	local created, publish_reason = Lazy.PublishSurfaceCapsules(
-		surface, descriptor, single_flush_transaction)
-	report.fresh_grid_publication_ms = math.max(0, Lazy.Now() - publication_started)
-	if created then
-		SuperBigMap.OptimizationTrace.After("lazy capsule object publication", surface, {
-			created = #created, publication_ms = report.fresh_grid_publication_ms,
-		})
-	else
-		SuperBigMap.OptimizationTrace.Error("lazy capsule object publication", surface,
-			publish_reason)
-	end
-	if not created or #created ~= 2 then return Lazy.MarkBlocked(surface, publish_reason) end
-	-- Publish the complete closing-rebuild contract before releasing the retained source. The
-	-- engine unload can synchronously re-enter PatchDeferredUndergroundAccess; once the two
-	-- capsule objects are observable, that callback must see the matching descriptor/report state
-	-- rather than the earlier empty suppressed contract. This block contains no yielding or engine
-	-- calls, so the object publication and its persisted contract become one Lua transaction.
-	descriptor.state = "surface-capsules-published-awaiting-final-grid"
-	report.capsules_published = #created
-	report.deterministic_repeat = true
-	report.selection_grid_current = after_canonical_grid
-	report.final_grid_revalidation = false
-	report.plan_boundary = after_canonical_grid
-		and "after-first-canonical-grid-rebuild-before-capsule-closing-rebuild"
-		or "immediately-before-canonical-final-surface-grid-rebuild"
-	report.capsule_plan_retry_pending = false
-	report.capsule_plan_retry_used = after_canonical_grid
-		and report.fresh_grid_architecture_used ~= true
-	report.fresh_grid_plan_used = after_canonical_grid
-		and report.fresh_grid_architecture_used == true
-	report.surface_markers_spawned = true
-	report.surface_capsule_objects_persisted = true
-	-- This certificate is deliberately false until the re-entrant unload has returned successfully.
-	report.native_source_retention_released_before_t1 = false
-	report.descriptor_primitive = Lazy.PrimitiveTree(descriptor)
-	if not report.descriptor_primitive then
-		return Lazy.MarkBlocked(surface, "published descriptor is not primitive")
-	end
-	-- Capsule publication permanently removes the only consumer of the retained native Surface view.
-	-- Release its non-serializable map/grid now, before T1 and before an immediate save can occur.
-	-- Do not assign descriptor publication state after this call: ChangeMapInSlot can re-enter and
-	-- sticky-block this same transaction, and no later write may regress or conceal that failure.
-	SuperBigMap.OptimizationTrace.Before("lazy release retained native source", surface)
-	local release_ok = ReleaseRetainedNativeSourceMap(surface, outer_passage_active
-		and "v972 bounded direct-ring passage capsules published"
-		or "v970 capped-stock capsules published")
-	if release_ok then
-		SuperBigMap.OptimizationTrace.After("lazy release retained native source", surface)
-	else
-		SuperBigMap.OptimizationTrace.Error("lazy release retained native source", surface,
-			surface.SuperBigMapRetainedNativeSourceUnloadFailed
-				or "retained source release returned false")
-	end
-	local retained_buildable = surface.SuperBigMapPendingNativeSurfacePassageBuildable
-	if type(retained_buildable) == "table" and retained_buildable.grid then
-		SuperBigMap.OptimizationTrace.Before("lazy free retained native buildable grid", surface)
-		SuperBigMap.FreeOwnedGrid(retained_buildable.grid)
-		retained_buildable.grid = nil
-		SuperBigMap.OptimizationTrace.After("lazy free retained native buildable grid", surface)
-	end
-	surface.SuperBigMapPendingNativeSurfacePassageBuildable = nil
-	-- A synchronous callback may have sticky-blocked the descriptor. Preserve that exact failure and
-	-- never certify retention or overwrite state even if the engine unload itself returned success.
-	if descriptor.state == "blocked" or descriptor.failure_sticky == true then
-		return false, tostring(descriptor.failure or report.error
-			or "retained source release callback blocked capsule publication")
-	end
-	if not release_ok then
-		return Lazy.MarkBlocked(surface, "retained native source release failed: "
-			.. tostring(surface.SuperBigMapRetainedNativeSourceUnloadFailed or "returned false"))
-	end
-	if descriptor.state ~= "surface-capsules-published-awaiting-final-grid" then
-		return Lazy.MarkBlocked(surface,
-			"capsule publication state changed during retained native source release")
-	end
-	report.native_source_retention_released_before_t1 = true
-	LoadingStep(outer_passage_active and "conditioned outer lazy underground capsule plan published"
-		or "capped-stock lazy underground capsule plan published", {
-		attempts = report.attempts, bounded_calls = report.bounded_search_calls,
-		bounded_ms = report.bounded_search_ms, max_depth = report.bounded_max_depth,
-		max_returned_depth = report.bounded_search_max_returned_depth,
-		exact_center_checks = report.exact_center_shape_checks,
-		publication_validations = report.publication_validation_calls,
-		publication_validation_ms = report.publication_validation_ms,
-		stock_used = tostring(report.stock_search_used == true),
-		stock_cap = report.full_search_cap, unbounded_calls = report.full_search_calls,
-		stock_search_ms = report.full_search_ms,
-		repeat_calls = report.repeat_full_search_calls,
-		repeat_search_ms = report.repeat_full_search_ms,
-		retry_used = tostring(report.capsule_plan_retry_used == true),
-		total_ms = report.total_ms,
-	}, surface)
-	return true
-end
-
-function Lazy.PrepareImplementationCapsulesSafe(surface, after_canonical_grid, single_flush_transaction)
-	local call_ok, used, reason, retry = pcall(
-		Lazy.PrepareImplementationCapsules, surface, after_canonical_grid,
-		single_flush_transaction)
-	if call_ok then return used == true, reason, retry == true end
-	return Lazy.MarkBlocked(surface, "pre-final capsule publication raised: " .. tostring(used))
-end
-
-function Lazy.PrepareImplementationCapsulesAroundRebuild(surface, rebuild, reason, retry_rebuild)
-	if type(rebuild) ~= "function" then
-		return Lazy.MarkBlocked(surface, "canonical surface rebuild callback is unavailable")
-	end
-	local rebuild_count = 0
-	local fallback_count = 0
-	local function canonical_rebuild(label)
-		rebuild_count = rebuild_count + 1
-		SuperBigMap.OptimizationTrace.Before("lazy canonical RebuildFinal", surface, {
-			label = label, ordinal = rebuild_count,
-		})
-		local ok, err = rebuild(label)
-		if ok == true then
-			SuperBigMap.OptimizationTrace.After("lazy canonical RebuildFinal", surface, {
-				label = label, ordinal = rebuild_count,
-			})
-		else
-			SuperBigMap.OptimizationTrace.Error("lazy canonical RebuildFinal", surface, err, {
-				label = label, ordinal = rebuild_count,
-			})
-		end
-		if ok ~= true and retry_rebuild == true then
-			fallback_count = fallback_count + 1
-			rebuild_count = rebuild_count + 1
-			SuperBigMap.OptimizationTrace.Before(
-				"lazy canonical RebuildFinal fallback", surface, {
-					label = label, ordinal = rebuild_count,
-				})
-			local fallback_ok, fallback_err = rebuild(label .. " failure fallback")
-			if fallback_ok == true then
-				SuperBigMap.OptimizationTrace.After(
-					"lazy canonical RebuildFinal fallback", surface, {
-						label = label, ordinal = rebuild_count,
-					})
-				return true, nil
-			end
-			SuperBigMap.OptimizationTrace.Error(
-				"lazy canonical RebuildFinal fallback", surface, fallback_err, {
-					label = label, ordinal = rebuild_count,
-				})
-			return false, tostring(err) .. " | fallback failed: " .. tostring(fallback_err)
-		end
-		return ok == true, err
-	end
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local fresh_grid_architecture = Lazy.IMPLEMENTATION == true
-		and Lazy.BOUNDED_CAPSULE_PLANNER == true
-		and Lazy.FRESH_GRID_CAPSULE_PLANNING == true
-		and type(report) == "table" and type(descriptor) == "table"
-		and descriptor.state == "suppressed-awaiting-surface-capsules"
-	if type(report) == "table" then
-		report.fresh_grid_architecture_requested = Lazy.FRESH_GRID_CAPSULE_PLANNING == true
-		report.fresh_grid_architecture_used = fresh_grid_architecture
-	end
-	if fresh_grid_architecture then
-		-- v969+: the pre-final pass/buildable grids are known stale. Do not even invoke the planner
-		-- against them. Publish canonical grids, run one fresh plan and deterministic replay (v970's
-		-- common path uses capped stock searches), publish both capsules transactionally, then close.
-		local orchestration_started = Lazy.Now()
-		report.stale_plan_skipped = true
-		report.pre_final_retry_requested = false
-		report.pre_final_attempts = 0
-		report.pre_final_bounded_search_calls = 0
-		report.pre_final_bounded_search_ms = 0
-		report.capsule_plan_retry_pending = false
-		report.capsule_plan_retry_used = false
-		report.fresh_grid_main_plan_invocations = 0
-		report.fresh_grid_replay_invocations = 0
-		local outer_passage_active = Lazy.OUTER_PASSAGE_PADS == true
-		local single_flush_requested = outer_passage_active
-			and cfg_bool("OPTIMIZE_SURFACE_SINGLE_FLUSH_FINALIZATION", true)
-		report.surface_single_flush_requested = single_flush_requested
-		report.surface_single_flush_used = false
-		report.surface_single_flush_fallback = false
-		report.surface_single_flush_fallback_reason = ""
-		report.surface_single_flush_local_passability_calls = 0
-		report.surface_single_flush_buildable_calls = 0
-		report.surface_single_flush_height_snapshots = 0
-		report.surface_single_flush_height_mismatches = -1
-		report.surface_single_flush_height_mismatches_outside_publication = -1
-		report.surface_single_flush_height_changes_certified = false
-		report.surface_single_flush_publication_flatten_calls = 0
-		report.surface_single_flush_publication_bbox_digest = 0
-		report.surface_single_flush_publication_bbox_exact = false
-		report.surface_single_flush_object_family_count = 0
-		report.surface_single_flush_object_association_failures = -1
-		report.surface_single_flush_dirty_digest = 0
-		report.surface_single_flush_dirty_regions = 0
-		report.surface_single_flush_coverage_permille = 0
-		report.surface_single_flush_closing_complete = false
-			report.surface_single_flush_provenance_exact = false
-			report.surface_single_flush_cleanup_complete = false
-			report.surface_single_flush_coalesced_grid_reused = false
-		report.fresh_grid_expected_rebuilds = single_flush_requested and 0 or 2
-		report.fresh_grid_first_rebuild_ms = 0
-		report.fresh_grid_main_plan_ms = 0
-		report.fresh_grid_replay_ms = 0
-		report.fresh_grid_publication_ms = 0
-		report.fresh_grid_plan_replay_publication_ms = 0
-		report.fresh_grid_closing_rebuild_ms = 0
-		report.fresh_grid_orchestration_total_ms = 0
-		report.fresh_grid_phase_order = single_flush_requested
-			and "local-dirty-grid-publication>fresh-plan-replay>capsule-publication>local-dirty-closing"
-			or "canonical-grid-publication>fresh-plan-replay>capsule-publication>closing-rebuild"
-
-		local first_rebuild_started = Lazy.Now()
-		local first_ok, first_err, single_flush_transaction
-		if single_flush_requested then
-			SuperBigMap.OptimizationTrace.Before(
-				"surface single-flush preplan local rebuild", surface)
-			local local_call_ok, local_used, local_report, local_transaction = pcall(
-				SuperBigMap.GenerationGrids.RebuildSurfaceSingleFlush,
-				surface, "preplan", nil)
-			if local_call_ok and local_used == true then
-				first_ok, first_err = true, nil
-				single_flush_transaction = local_transaction
-				report.surface_single_flush_used = true
-				report.surface_single_flush_local_passability_calls =
-					tonumber(local_report and local_report.passability_calls) or 0
-				report.surface_single_flush_buildable_calls =
-					tonumber(local_report and local_report.buildable_calls) or 0
-				report.surface_single_flush_height_snapshots =
-					tonumber(local_report and local_report.height_snapshots) or 0
-				report.surface_single_flush_provenance_exact =
-					local_report and local_report.provenance_exact == true or false
-				report.surface_single_flush_dirty_digest =
-					tonumber(local_report and local_report.dirty_digest) or 0
-				report.surface_single_flush_dirty_regions =
-					tonumber(local_report and local_report.regions) or 0
-					report.surface_single_flush_coverage_permille =
-						tonumber(local_report and local_report.coverage_permille) or 0
-					report.surface_single_flush_coalesced_grid_reused =
-						local_report and local_report.coalesced_grid_reused == true or false
-				SuperBigMap.OptimizationTrace.After(
-					"surface single-flush preplan local rebuild", surface, local_report)
-			else
-				local failure = local_call_ok
-					and tostring(local_report and local_report.error or "returned false")
-					or tostring(local_used)
-				report.surface_single_flush_used = false
-				report.surface_single_flush_fallback = true
-				report.surface_single_flush_fallback_reason = failure
-				report.fresh_grid_phase_order =
-					"canonical-grid-publication>fresh-plan-replay>capsule-publication>closing-rebuild"
-				SuperBigMap.OptimizationTrace.Error(
-					"surface single-flush preplan local rebuild", surface, failure,
-					local_report)
-				first_ok, first_err = canonical_rebuild(
-					reason .. " before fresh-grid capsule planning")
-			end
-		else
-			first_ok, first_err = canonical_rebuild(
-				reason .. " before fresh-grid capsule planning")
-		end
-		report.fresh_grid_first_rebuild_ms = math.max(0, Lazy.Now() - first_rebuild_started)
-		report.fresh_grid_first_rebuild_complete = first_ok == true
-		if first_ok ~= true then
-			report.canonical_rebuilds_during_capsule_prepare = rebuild_count
-			report.canonical_rebuild_fallbacks_during_capsule_prepare = fallback_count
-			report.fresh_grid_rebuild_shape_exact = false
-			report.fresh_grid_orchestration_total_ms =
-				math.max(0, Lazy.Now() - orchestration_started)
-			Lazy.MarkBlocked(surface,
-				"first canonical Surface grid rebuild failed: " .. tostring(first_err))
-			return false, first_err
-		end
-
-		local plan_started = Lazy.Now()
-		local capsule_ok, capsule_err = Lazy.PrepareImplementationCapsulesSafe(
-			surface, true, single_flush_transaction)
-		report.fresh_grid_plan_replay_publication_ms = math.max(0, Lazy.Now() - plan_started)
-		if capsule_ok ~= true then
-			if single_flush_transaction then
-				local cleanup = SuperBigMap.GenerationGrids.ReleaseSurfaceSingleFlushTransaction
-				report.surface_single_flush_cleanup_complete =
-					type(cleanup) == "function" and cleanup(single_flush_transaction) == true
-				single_flush_transaction = nil
-			end
-			report.canonical_rebuilds_during_capsule_prepare = rebuild_count
-			report.canonical_rebuild_fallbacks_during_capsule_prepare = fallback_count
-			report.fresh_grid_rebuild_shape_exact = false
-			report.fresh_grid_orchestration_total_ms =
-				math.max(0, Lazy.Now() - orchestration_started)
-			return false, "lazy underground fresh-grid capsule publication failed: "
-				.. tostring(capsule_err)
-		end
-
-		local closing_rebuild_started = Lazy.Now()
-		local closing_ok, closing_err
-		if single_flush_transaction then
-			SuperBigMap.OptimizationTrace.Before(
-				"surface single-flush closing local rebuild", surface)
-			local closing_transaction = single_flush_transaction
-			local local_call_ok, local_used, local_report = pcall(
-				SuperBigMap.GenerationGrids.RebuildSurfaceSingleFlush,
-				surface, "closing", closing_transaction)
-			single_flush_transaction = nil
-			if local_call_ok and local_used == true then
-				closing_ok, closing_err = true, nil
-				report.surface_single_flush_local_passability_calls =
-					report.surface_single_flush_local_passability_calls
-					+ (tonumber(local_report and local_report.passability_calls) or 0)
-				report.surface_single_flush_buildable_calls =
-					report.surface_single_flush_buildable_calls
-					+ (tonumber(local_report and local_report.buildable_calls) or 0)
-				report.surface_single_flush_height_snapshots =
-					tonumber(local_report and local_report.height_snapshots) or 0
-				report.surface_single_flush_height_mismatches =
-					tonumber(local_report and local_report.height_mismatches) or -1
-				report.surface_single_flush_height_mismatches_outside_publication =
-					tonumber(local_report
-						and local_report.height_mismatches_outside_publication) or -1
-				report.surface_single_flush_height_changes_certified =
-					local_report and local_report.height_changes_certified == true or false
-				report.surface_single_flush_publication_flatten_calls =
-					tonumber(local_report and local_report.publication_flatten_calls) or 0
-				report.surface_single_flush_publication_bbox_digest =
-					tonumber(local_report and local_report.publication_bbox_digest) or 0
-				report.surface_single_flush_publication_bbox_exact =
-					local_report and local_report.publication_bbox_exact == true or false
-				report.surface_single_flush_object_family_count =
-					tonumber(local_report and local_report.object_family_count) or 0
-				report.surface_single_flush_object_association_failures =
-					tonumber(local_report and local_report.object_association_failures) or -1
-				report.surface_single_flush_cleanup_complete =
-					local_report and local_report.cleanup_complete == true or false
-				report.surface_single_flush_closing_complete =
-					local_report and local_report.closing_complete == true or false
-				SuperBigMap.OptimizationTrace.After(
-					"surface single-flush closing local rebuild", surface, local_report)
-			else
-				local cleanup = SuperBigMap.GenerationGrids.ReleaseSurfaceSingleFlushTransaction
-				if type(cleanup) == "function" then pcall(cleanup, closing_transaction) end
-				local failure = local_call_ok
-					and tostring(local_report and local_report.error or "returned false")
-					or tostring(local_used)
-				report.surface_single_flush_used = false
-				report.surface_single_flush_fallback = true
-				report.surface_single_flush_fallback_reason = failure
-				report.fresh_grid_phase_order =
-					"local-dirty-grid-publication>fresh-plan-replay>capsule-publication>closing-rebuild"
-				SuperBigMap.OptimizationTrace.Error(
-					"surface single-flush closing local rebuild", surface, failure,
-					local_report)
-				closing_ok, closing_err = canonical_rebuild(
-					reason .. " after fresh-grid capsule publication")
-			end
-		else
-			closing_ok, closing_err = canonical_rebuild(
-				reason .. " after fresh-grid capsule publication")
-		end
-		report.fresh_grid_closing_rebuild_ms =
-			math.max(0, Lazy.Now() - closing_rebuild_started)
-		report.fresh_grid_closing_rebuild_complete = closing_ok == true
-		report.canonical_rebuilds_during_capsule_prepare = rebuild_count
-		report.canonical_rebuild_fallbacks_during_capsule_prepare = fallback_count
-		-- Publish the rebuild cardinality actually required by the completed branch.  In
-		-- particular, a rejected local certificate must never leave the optimistic zero
-		-- from the requested branch in persisted telemetry after canonical fallback.
-		report.fresh_grid_expected_rebuilds = report.surface_single_flush_used == true
-			and 0 or rebuild_count
-		report.fresh_grid_rebuild_shape_exact = closing_ok == true and (
-			report.surface_single_flush_used == true
-				and report.surface_single_flush_fallback ~= true
-				and rebuild_count == 0 and fallback_count == 0
-				and report.surface_single_flush_provenance_exact == true
-					and (report.surface_single_flush_coalesced_grid_reused == true
-						and report.surface_single_flush_local_passability_calls == 2
-						and report.surface_single_flush_buildable_calls == 1
-						or report.surface_single_flush_coalesced_grid_reused ~= true
-							and report.surface_single_flush_local_passability_calls == 4
-							and report.surface_single_flush_buildable_calls == 2)
-				and report.surface_single_flush_height_snapshots == 2
-				and report.surface_single_flush_height_mismatches >= 0
-				and report.surface_single_flush_height_mismatches_outside_publication == 0
-				and report.surface_single_flush_height_changes_certified == true
-				and report.surface_single_flush_publication_flatten_calls == 2
-				and report.surface_single_flush_publication_bbox_digest > 0
-				and report.surface_single_flush_publication_bbox_exact == true
-				and report.surface_single_flush_object_family_count == 6
-				and report.surface_single_flush_object_association_failures == 0
-				and report.surface_single_flush_dirty_digest
-					== report.outer_passage_pad_finalization_dirty_digest
-				and report.surface_single_flush_dirty_regions == 2
-				and report.surface_single_flush_coverage_permille > 0
-				and report.surface_single_flush_coverage_permille <= 150
-				and report.surface_single_flush_closing_complete == true
-				and report.surface_single_flush_cleanup_complete == true
-			or report.surface_single_flush_used ~= true
-				and rebuild_count >= 1 and fallback_count == 0)
-		report.fresh_grid_orchestration_total_ms =
-			math.max(0, Lazy.Now() - orchestration_started)
-		if closing_ok ~= true then
-			Lazy.MarkBlocked(surface,
-				"closing canonical Surface grid rebuild failed: " .. tostring(closing_err))
-			return false, closing_err
-		end
-		LoadingStep("fresh-grid lazy underground capsules closed", {
-			stale_attempts = report.pre_final_attempts,
-			first_rebuild_ms = report.fresh_grid_first_rebuild_ms,
-			main_plan_ms = report.fresh_grid_main_plan_ms,
-			replay_ms = report.fresh_grid_replay_ms,
-			publication_ms = report.fresh_grid_publication_ms,
-			closing_rebuild_ms = report.fresh_grid_closing_rebuild_ms,
-			total_ms = report.fresh_grid_orchestration_total_ms,
-			rebuilds = rebuild_count, rebuild_fallbacks = fallback_count,
-			single_flush = tostring(report.surface_single_flush_used == true),
-			single_flush_fallback = tostring(report.surface_single_flush_fallback == true),
-				local_passability_calls = report.surface_single_flush_local_passability_calls,
-				local_buildable_calls = report.surface_single_flush_buildable_calls,
-				coalesced_grid_reused = tostring(
-					report.surface_single_flush_coalesced_grid_reused == true),
-			height_mismatches = report.surface_single_flush_height_mismatches,
-			height_mismatches_outside_publication =
-				report.surface_single_flush_height_mismatches_outside_publication,
-			height_changes_certified = tostring(
-				report.surface_single_flush_height_changes_certified == true),
-			publication_flatten_calls = report.surface_single_flush_publication_flatten_calls,
-			publication_bbox_digest = report.surface_single_flush_publication_bbox_digest,
-			publication_bbox_exact = tostring(
-				report.surface_single_flush_publication_bbox_exact == true),
-			object_association_failures =
-				report.surface_single_flush_object_association_failures,
-			dirty_digest = report.surface_single_flush_dirty_digest,
-			dirty_regions = report.surface_single_flush_dirty_regions,
-			coverage_permille = report.surface_single_flush_coverage_permille,
-			closing_complete = tostring(report.surface_single_flush_closing_complete == true),
-			marker_index_used = tostring(report.marker_index_used == true),
-			marker_stream_mismatches = report.marker_index_stream_mismatches,
-			repeat_marker_stream_mismatches = report.repeat_marker_index_stream_mismatches,
-		}, surface)
-		return true, nil
-	end
-
-	-- Literal v968 ordering remains available behind the fresh-grid sub-flag and for eager fallback
-	-- ownership states. It is never entered by the healthy v969 suppressed implementation path.
-	local capsule_ok, capsule_err, retry_after_grid =
-		Lazy.PrepareImplementationCapsulesSafe(surface, false)
-	local rebuild_ok, rebuild_err = canonical_rebuild(reason)
-	if rebuild_ok and retry_after_grid then
-		capsule_ok, capsule_err = Lazy.PrepareImplementationCapsulesSafe(surface, true)
-		if capsule_ok then
-			rebuild_ok, rebuild_err = canonical_rebuild(
-				reason .. " after fresh-grid capsule publication")
-		end
-	end
-	if type(report) == "table" then
-		report.canonical_rebuilds_during_capsule_prepare = rebuild_count
-		report.canonical_rebuild_fallbacks_during_capsule_prepare = fallback_count
-		report.capsule_plan_retry_used = retry_after_grid == true and capsule_ok == true
-	end
-	if rebuild_ok ~= true then
-		Lazy.MarkBlocked(surface, "canonical Surface grid rebuild failed: " .. tostring(rebuild_err))
-		return false, rebuild_err
-	end
-	if capsule_ok ~= true then
-		return false, "lazy underground capsule publication failed: " .. tostring(capsule_err)
-	end
-	return true, nil
-end
-
-function Lazy.ValidatePublishedCapsuleCertificate(surface, descriptor, report)
-	if type(surface) ~= "table" or type(descriptor) ~= "table" or type(report) ~= "table" then
-		return false, "published capsule certificate inputs are unavailable"
-	end
-	if descriptor.state ~= "surface-capsules-published-awaiting-final-grid"
-		and descriptor.state ~= "ready-for-first-access" then
-		return false, "published capsule descriptor state is invalid: "
-			.. tostring(descriptor.state)
-	end
-	if type(descriptor.capsules) ~= "table" or #descriptor.capsules ~= 2
-		or (tonumber(descriptor.plan_digest) or 0) <= 0
-		or type(descriptor.validation_z_digest) ~= "number"
-		or descriptor.validation_z_digest <= 0
-		or tonumber(descriptor.capsule_planner_version) ~= Lazy.CAPSULE_PLANNER_VERSION then
-		return false, "published capsule descriptor count/digest certificate is invalid"
-	end
-	for index, capsule in ipairs(descriptor.capsules) do
-		if type(capsule) ~= "table"
-			or capsule.index ~= nil and tonumber(capsule.index) ~= index
-			or type(capsule.x) ~= "number" or type(capsule.y) ~= "number"
-			or type(capsule.angle) ~= "number"
-			or type(capsule.validation_z) ~= "number"
-			or capsule.published ~= true then
-			return false, "published capsule descriptor entry is invalid: " .. tostring(index)
-		end
-	end
-	local validation_z_digest = tonumber(descriptor.plan_digest) or 0
-	for index, capsule in ipairs(descriptor.capsules) do
-		local validation_z = capsule.validation_z
-		if validation_z ~= validation_z or validation_z < 0 or validation_z >= 65535
-			or validation_z ~= math.floor(validation_z) then
-			return false, "published capsule validation-Z range is invalid: " .. tostring(index)
-		end
-		validation_z_digest = (validation_z_digest * 48271
-			+ validation_z + index) % 2147483647
-	end
-	if validation_z_digest == 0 then validation_z_digest = 1 end
-	if descriptor.validation_z_digest ~= validation_z_digest
-		or type(report.validation_z_digest) ~= "number"
-		or report.validation_z_digest ~= validation_z_digest then
-		return false, "published capsule validation-Z digest is invalid"
-	end
-	local publication_exact = tonumber(report.capsules_published) == 2
-		and report.surface_capsule_objects_persisted == true
-		and report.native_source_retention_released_before_t1 == true
-		and report.deterministic_repeat == true
-		and report.capsule_validation_contract_exact == true
-		and tonumber(report.plan_digest) == tonumber(descriptor.plan_digest)
-	if not publication_exact then
-		return false, "published capsule object/plan certificate is incomplete"
-	end
-	local main_exact = report.main_depth_zero_validation_exact == true
-		and report.plan_safe_for_publication == true
-		and report.full_validation_complete == true
-		and tonumber(report.publication_validation_calls) == 2
-		and tonumber(report.publication_validation_exact_centers) == 2
-		and tonumber(report.validation_z_certificates) == 2
-		and tonumber(report.publication_validation_depth) == 0
-		and tonumber(report.full_search_mismatches) == 0
-	local replay_exact = report.replay_depth_zero_validation_exact == true
-		and report.repeat_plan_safe_for_publication == true
-		and report.repeat_full_validation_complete == true
-		and tonumber(report.repeat_publication_validation_calls) == 0
-		and tonumber(report.repeat_publication_validation_exact_centers) == 0
-		and tonumber(report.repeat_publication_validation_depth) == 0
-	if not main_exact or not replay_exact then
-		return false, "published capsule main/replay depth-zero certificate is incomplete"
-	end
-	local local_single_flush_exact = report.surface_single_flush_requested == true
-		and report.surface_single_flush_used == true
-		and report.surface_single_flush_fallback ~= true
-		and report.surface_single_flush_provenance_exact == true
-		and (report.surface_single_flush_coalesced_grid_reused == true
-			and tonumber(report.surface_single_flush_local_passability_calls) == 2
-			and tonumber(report.surface_single_flush_buildable_calls) == 1
-			or report.surface_single_flush_coalesced_grid_reused ~= true
-				and tonumber(report.surface_single_flush_local_passability_calls) == 4
-				and tonumber(report.surface_single_flush_buildable_calls) == 2)
-		and tonumber(report.surface_single_flush_height_snapshots) == 2
-		and (tonumber(report.surface_single_flush_height_mismatches) or -1) >= 0
-		and tonumber(report.surface_single_flush_height_mismatches_outside_publication) == 0
-		and report.surface_single_flush_height_changes_certified == true
-		and tonumber(report.surface_single_flush_publication_flatten_calls) == 2
-		and (tonumber(report.surface_single_flush_publication_bbox_digest) or 0) > 0
-		and report.surface_single_flush_publication_bbox_exact == true
-		and tonumber(report.surface_single_flush_object_family_count) == 6
-		and tonumber(report.surface_single_flush_object_association_failures) == 0
-		and tonumber(report.surface_single_flush_dirty_digest)
-			== tonumber(report.outer_passage_pad_finalization_dirty_digest)
-		and tonumber(report.surface_single_flush_dirty_regions) == 2
-		and (tonumber(report.surface_single_flush_coverage_permille) or 0) > 0
-		and (tonumber(report.surface_single_flush_coverage_permille) or 151) <= 150
-		and report.surface_single_flush_closing_complete == true
-		and report.surface_single_flush_cleanup_complete == true
-		and tonumber(report.canonical_rebuilds_during_capsule_prepare) == 0
-	local canonical_rebuild_count = tonumber(
-		report.canonical_rebuilds_during_capsule_prepare) or -1
-	local canonical_exact = report.surface_single_flush_used ~= true
-		and canonical_rebuild_count >= 1 and canonical_rebuild_count <= 2
-	local closing_exact = report.fresh_grid_architecture_used == true
-		and report.fresh_grid_first_rebuild_complete == true
-		and report.fresh_grid_closing_rebuild_complete == true
-		and report.fresh_grid_rebuild_shape_exact == true
-		and tonumber(report.canonical_rebuild_fallbacks_during_capsule_prepare) == 0
-		and (local_single_flush_exact or canonical_exact)
-	if not closing_exact then
-		return false, "published capsule closing rebuild certificate is incomplete"
-	end
-	return true
-end
-
-function Lazy.ValidatePublishedCapsules(surface, descriptor)
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	local certified, certificate_reason =
-		Lazy.ValidatePublishedCapsuleCertificate(surface, descriptor, report)
-	if not certified then return false, certificate_reason end
-	local objects, reason = Lazy.FindSurfaceCapsules(surface, descriptor)
-	if not objects then return false, reason end
-	local is_valid = Global("IsValid")
-	if type(is_valid) ~= "function" or type(surface.MapForEach) ~= "function" then
-		return false, "published capsule object validation APIs are unavailable"
-	end
-	local function engine_valid(object)
-		local call_ok, valid = pcall(is_valid, object)
-		return call_ok and valid == true
-	end
-	local markers_by_passage = {}
-	for index, passage in ipairs(objects) do
-		if passage.other then return false, "surface capsule linked before first access: " .. index end
-		if not engine_valid(passage) then
-			return false, "surface capsule engine object is invalid: " .. index
-		end
-		if type(passage.GetMap) ~= "function" or SafeCall(passage.GetMap, passage) ~= surface then
-			return false, "surface capsule map ownership is invalid: " .. index
-		end
-		markers_by_passage[passage] = {}
-	end
-	local marker_scan_ok = pcall(surface.MapForEach, surface, "map",
-		"UndergroundTunnelMarker", function(marker)
-			local passage = marker and marker.spawner
-			local markers = passage and markers_by_passage[passage]
-			if markers then markers[#markers + 1] = marker end
-		end)
-	if not marker_scan_ok then return false, "surface capsule marker scan raised" end
-	local signs_by_marker = {}
-	local sign_scan_ok = pcall(surface.MapForEach, surface, "map",
-		"SurfaceUndergroundTunnelSign", function(sign)
-			local marker = sign and sign.tunnel_marker
-			if marker then
-				local signs = signs_by_marker[marker]
-				if not signs then signs = {}; signs_by_marker[marker] = signs end
-				signs[#signs + 1] = sign
-			end
-		end)
-	if not sign_scan_ok then return false, "surface capsule sign scan raised" end
-	local marker_count, sign_count = 0, 0
-	for index, passage in ipairs(objects) do
-		local markers = markers_by_passage[passage]
-		if #markers ~= 1 then
-			return false, "surface capsule marker count mismatch at " .. tostring(index)
-		end
-		local marker = markers[1]
-		if not engine_valid(marker) or marker.spawner ~= passage then
-			return false, "surface capsule marker association is invalid at " .. tostring(index)
-		end
-		local signs = signs_by_marker[marker] or {}
-		if #signs ~= 1 then
-			return false, "surface capsule sign count mismatch at " .. tostring(index)
-		end
-		local sign = signs[1]
-		if not engine_valid(sign) or marker.tunnel_sign ~= sign or sign.tunnel_marker ~= marker then
-			return false, "surface capsule sign association is invalid at " .. tostring(index)
-		end
-		marker_count, sign_count = marker_count + 1, sign_count + 1
-	end
-	if marker_count ~= 2 or sign_count ~= 2 then
-		return false, "surface capsule marker/sign total mismatch: "
-			.. marker_count .. "/" .. sign_count
-	end
-	return true
-end
-
-function Lazy.Capture(surface, pending, next_map)
-	-- This boundary precedes GenerateRandomMapsFinishing/CityInitialized, which is what schedules
-	-- RunSurfaceStretchIfEnabled. Capture values only here; the source-layout buildable grid is not a
-	-- valid capsule oracle. Final-domain planning is performed by
-	-- Lazy.FinalizePlan only after the scheduled canonical closing rebuild has
-	-- succeeded and before the Surface completion/loading gate is published.
-	local private_seed, surface_seed, reserved_seed =
-		Lazy.PrivateSeed(surface, pending, next_map)
-	local params_state, params_count, params_unsupported = Lazy.CaptureScalarState(next_map, {
-		mapdata = true,
-		on_map_generated = true,
-	})
-	local mapdata = type(next_map) == "table" and next_map.mapdata or nil
-	local mapdata_state, mapdata_count, mapdata_nonprimitive =
-		Lazy.CaptureScalarState(mapdata)
-	local ui_colony = Global("UIColony")
-	local ui_map_seed = type(ui_colony) == "table" and tonumber(ui_colony.map_seed) or nil
-	local recipe_flags_exact = type(next_map) == "table"
-		and next_map.dont_gen_additional == true and next_map.no_new_game == true
-	local mapdata_seed_exact = type(mapdata) == "table"
-		and mapdata.map_randomizeseed == false and type(mapdata.Seed) == "number"
-		and type(ui_map_seed) == "number" and mapdata.Seed == ui_map_seed
-	local callback_present = type(next_map) == "table"
-		and type(next_map.on_map_generated) == "function"
-	local implementation_prerequisites = Lazy.IMPLEMENTATION ~= true
-		or (cfg_bool("STRETCH_UNDERGROUND", false)
-			and cfg_bool("DEFER_UNDERGROUND_EXPANSION_UNTIL_FIRST_ACCESS", false)
-			and cfg_bool("EXPANSION_STEP_02_STRETCH_AND_TRANSFORM_VANILLA_SOURCE", false))
-	local recipe_identity_exact = type(next_map) == "table" and next_map.map_slot == 2
-		and type(next_map.map_name) == "string" and next_map.map_name ~= ""
-		and type(next_map.map_preset) == "string"
-	local recipe_capture_complete = #params_unsupported == 0 and recipe_identity_exact
-		and recipe_flags_exact
-		and mapdata_seed_exact and callback_present and implementation_prerequisites
-	local report = {
-		schema = Lazy.SCHEMA,
-		requested = true, used = false, shadow_only = Lazy.IMPLEMENTATION ~= true,
-		literal_v964_continues = true, suppression_used = false,
-		descriptor_captured = true, capsule_plan_pending = true,
-		capsules_required = 2, capsules_planned = 0,
-		private_domain = Lazy.DOMAIN,
-		private_seed = private_seed,
-		surface_seed = surface_seed,
-		reserved_underground_seed = reserved_seed,
-		error = "",
-	}
-	report.recipe_capture_complete = recipe_capture_complete
-	report.recipe_parameters_count = params_count
-	report.recipe_parameters_unsupported = #params_unsupported
-	report.recipe_parameters_unsupported_first = params_unsupported[1] or ""
-	report.recipe_mapdata_primitive_count = mapdata_count
-	report.recipe_mapdata_nonprimitive_count = #mapdata_nonprimitive
-	report.recipe_mapdata_nonprimitive_first = mapdata_nonprimitive[1] or ""
-	report.recipe_nonprimitive_defaults_source = "same-MapData-preset-constructor"
-	report.recipe_nonprimitive_equivalence_proven = false
-	report.recipe_full_state_reconstruction_proven = false
-	report.recipe_reconstruction_exact_scope = "primitive-own-fields-only"
-	report.recipe_flags_exact = recipe_flags_exact
-	report.recipe_identity_exact = recipe_identity_exact
-	report.recipe_map_randomizeseed_false = type(mapdata) == "table"
-		and mapdata.map_randomizeseed == false
-	report.recipe_map_seed_matches_ui_colony = mapdata_seed_exact
-	report.recipe_callback_present = callback_present
-	report.implementation_requested = Lazy.IMPLEMENTATION == true
-	report.implementation_prerequisites = implementation_prerequisites
-	report.enablement_ready = false
-	report.enablement_blocker =
-		"route execution coverage, final-domain capsule, save-load, access, and RNG proof are incomplete"
-	local construction_controller = Engine.ClassTable and Engine.ClassTable("ConstructionController")
-	local elevator_base = Engine.ClassTable and Engine.ClassTable("ElevatorBase")
-	local unit_class = Engine.ClassTable and Engine.ClassTable("Unit")
-	local hud_class = Engine.ClassTable and Engine.ClassTable("HUDButtonMapSwitch")
-	report.route_change_current_map_slot_api_present = type(Global("ChangeCurrentMapSlot")) == "function"
-	report.route_construction_activate_api_present = type(construction_controller) == "table"
-		and type(construction_controller.Activate) == "function"
-	report.route_elevator_place_construction_api_present = type(elevator_base) == "table"
-		and type(elevator_base.PlaceConstructionSite) == "function"
-	report.route_unit_use_elevator_api_present = type(unit_class) == "table"
-		and type(unit_class.UseElevator) == "function"
-	report.route_hud_map_switch_api_present = type(hud_class) == "table"
-		and type(hud_class.Init) == "function"
-	report.route_presence_complete = report.route_change_current_map_slot_api_present
-		and report.route_construction_activate_api_present
-		and report.route_elevator_place_construction_api_present
-		and report.route_unit_use_elevator_api_present
-		and report.route_hud_map_switch_api_present
-	-- v965 only inventories entry-point APIs. No route has been executed through a lazy state
-	-- machine, so presence must never be reported as behavioral coverage.
-	report.route_execution_coverage_proven = false
-	report.access_gate_installed = false
-	report.shared_rng_isolation_proven = false
-	report.persisted_state_live_reentry_allowed = false
-	report.persisted_state_live_reentry_phase = ""
-	report.persisted_state_live_reentry_count = 0
-	report.persisted_state_live_reentry_phase_sequence = ""
-	report.persisted_state_materialization_reentry_allowed = false
-	report.persisted_state_materialization_reentry_phase = ""
-	report.persisted_state_materialization_reentry_count = 0
-	report.persisted_state_materialization_reentry_phase_sequence = ""
-	report.persisted_state_enrichment_reentry_allowed = false
-	report.persisted_state_enrichment_reentry_phase = ""
-	report.persisted_state_enrichment_reentry_count = 0
-	report.materialization_passage_pair_ok = false
-	report.materialization_enrichment_reachability_ok = false
-
-	local descriptor = {
-		schema = Lazy.SCHEMA,
-		state = Lazy.IMPLEMENTATION == true and "captured-before-underground-allocation"
-			or "shadow-descriptor-captured-before-underground-allocation",
-		implementation = Lazy.IMPLEMENTATION == true,
-		surface_name = tostring(surface and surface.name or ""),
-		map_name = tostring(next_map and next_map.map_name or ""),
-		map_slot = tonumber(next_map and next_map.map_slot) or 0,
-		map_preset = tostring(next_map and next_map.map_preset or ""),
-		reserved_seed = type(pending) == "table" and tonumber(pending.seed) or 0,
-		reservation_boundary = tostring(type(pending) == "table" and pending.boundary or ""),
-		authority_tag = tostring(type(pending) == "table" and pending.authority_tag or "production"),
-		recipe = {
-			schema = Lazy.SCHEMA,
-			parameters = params_state,
-			parameters_primitive_count = params_count,
-			mapdata = {
-				constructor_tag = "MapData[preset_id]:CreateInstance",
-				preset_id = tostring(next_map and next_map.map_name or ""),
-				primitive_state = mapdata_state,
-				primitive_count = mapdata_count,
-				primitive_mutable_overrides_exact = true,
-				nonprimitive_defaults_source = "same-MapData-preset-constructor",
-				nonprimitive_defaults_captured = false,
-				map_randomizeseed = false,
-				Seed = type(mapdata) == "table" and tonumber(mapdata.Seed) or 0,
-				seed_authority = "UIColony.map_seed",
-				seed_authority_value = tonumber(ui_map_seed) or 0,
-			},
-			generator_seed = {
-				value = type(pending) == "table" and tonumber(pending.seed) or 0,
-				authority = "reserved-vanilla-underground-seed",
-				injection = "RandomMapGenerator.FillParams.Seed-before-original-fill",
-			},
-			callback = {
-				tag = Lazy.CALLBACK_TAG,
-				version = Lazy.CALLBACK_VERSION,
-				target_gamevar = "UndergroundMap",
-				value_semantics = "generated-map",
-			},
-			capture_complete = recipe_capture_complete,
-		},
-		private_rng = {
-			domain = Lazy.DOMAIN,
-			algorithm = "lcg-48271-mod-2147483647",
-			seed = private_seed,
-			final_state = private_seed,
-		},
-		capsules = {},
-		plan_digest = 0,
-		validation_z_digest = 0,
-		literal_v964_continues = true,
-		suppression_used = false,
-		suppression_committed = false,
-		materialization_attempts = 0,
-		generation_count = 0,
-		enrichment_schema = Lazy.ENRICHMENT_SCHEMA,
-		enrichment_state = "not-materialized",
-		enrichment_plan_id = "",
-		enrichment_private_seed = 0,
-		enrichment_first_trigger_kind = "",
-		enrichment_trigger_calls = 0,
-		enrichment_transaction_attempts = 0,
-		enrichment_completion_count = 0,
-		enrichment_failure = "",
-		failure = "",
-		failure_sticky = false,
-	}
-	-- Do not instantiate a second MapData at this pre-underground boundary. Reconstruction is
-	-- deliberately deferred to FinalizePlan, after the eager v964 lifecycle and the canonical final
-	-- Surface grid publication, so the diagnostic cannot perturb pre-object allocation ordering.
-	report.recipe_reconstruction_pending = true
-	report.recipe_reconstruction_exact = false
-	report.descriptor_primitive = Lazy.PrimitiveTree(descriptor)
-	if report.descriptor_primitive ~= true then
-		report.used = false
-		report.error = report.error ~= "" and report.error
-			or "descriptor contains a non-primitive/cyclic value"
-		descriptor = false
-	elseif report.recipe_capture_complete ~= true then
-		report.used = false
-		report.error = report.error ~= "" and report.error
-			or "GenerateNextMap primitive recipe capture is incomplete"
-	end
-	if surface then
-		surface.SuperBigMapLazyUndergroundDescriptor = descriptor
-		surface.SuperBigMapLazyUndergroundFeasibilityReport = report
-	end
-	LoadingStep("lazy underground source-generation feasibility captured", {
-		descriptor_captured = tostring(report.descriptor_captured == true),
-		capsule_plan_pending = tostring(report.capsule_plan_pending == true),
-		descriptor_primitive = tostring(report.descriptor_primitive == true),
-		recipe_capture_complete = tostring(report.recipe_capture_complete == true),
-		recipe_reconstruction_pending = "true",
-		route_presence_complete = tostring(report.route_presence_complete == true),
-		route_execution_coverage_proven = "false",
-		implementation_requested = tostring(Lazy.IMPLEMENTATION == true),
-		suppression_used = "false", error = tostring(report.error),
-	}, surface)
-	return report.descriptor_primitive == true and report.recipe_capture_complete == true, report
-end
-
-function Lazy.FinalizeImplementation(surface)
-	SuperBigMap.OptimizationTrace.Before("lazy capsule finalization", surface)
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(descriptor) ~= "table" or type(report) ~= "table" then
-		SuperBigMap.OptimizationTrace.EarlyReturn("lazy capsule finalization", surface,
-			"no eligible descriptor/report")
-		return true, report
-	end
-	if descriptor.state == "fallback-eager-after-precommit-failure"
-		or report.literal_v964_continues == true and report.suppression_used ~= true then
-		report.enablement_ready = false
-		report.used = false
-		report.fallback_eager_completed = true
-		SuperBigMap.OptimizationTrace.EarlyReturn("lazy capsule finalization", surface,
-			"literal eager fallback authoritative")
-		return true, report
-	end
-	if descriptor.state == "blocked" then
-		SuperBigMap.OptimizationTrace.Error("lazy capsule finalization", surface,
-			descriptor.failure)
-		return false, descriptor.failure
-	end
-	if descriptor.state ~= "surface-capsules-published-awaiting-final-grid" then
-		return Lazy.MarkBlocked(surface, "unexpected post-final lazy state: " .. tostring(descriptor.state))
-	end
-	SuperBigMap.OptimizationTrace.Before("lazy validate published capsules", surface)
-	local valid, reason = Lazy.ValidatePublishedCapsules(surface, descriptor)
-	if valid then
-		SuperBigMap.OptimizationTrace.After("lazy validate published capsules", surface)
-	else
-		SuperBigMap.OptimizationTrace.Error("lazy validate published capsules", surface, reason)
-	end
-	if not valid then return Lazy.MarkBlocked(surface, reason) end
-	report.capsule_plan_pending = false
-	report.final_grid_revalidation = true
-	report.selection_grid_current = true
-	report.shadow_contains_eager_passage_obstructions = false
-	report.recipe_reconstruction_pending = true
-	report.recipe_reconstruction_exact = false
-	report.recipe_consumer_exact = false
-	report.shared_rng_isolation_designed = true
-	report.shared_rng_isolation_proven = false
-	report.route_map_slot_gate_installed =
-		SuperBigMap.State.change_current_map_slot_wrapper ~= nil
-	report.route_hud_gate_installed = SuperBigMap.State.underground_hud_init_wrapper ~= nil
-	report.route_unit_gate_installed =
-		type(SuperBigMap.State.deferred_elevator_access_patches) == "table"
-		and #SuperBigMap.State.deferred_elevator_access_patches > 0
-	report.route_construction_gates_installed =
-		type(SuperBigMap.State.lazy_underground_construction_patches) == "table"
-		and #SuperBigMap.State.lazy_underground_construction_patches == 2
-	report.access_gate_installed = report.route_map_slot_gate_installed
-		and report.route_hud_gate_installed and report.route_unit_gate_installed
-		and report.route_construction_gates_installed
-	report.route_execution_coverage_proven = false
-	report.enablement_ready = report.route_presence_complete == true
-		and report.access_gate_installed == true and report.capsules_published == 2
-	report.enablement_blocker = report.enablement_ready and ""
-		or "required access-route API/gate is unavailable"
-	report.used = report.enablement_ready
-	descriptor.state = report.enablement_ready and "ready-for-first-access" or "blocked"
-	descriptor.failure = report.enablement_ready and "" or report.enablement_blocker
-	descriptor.failure_sticky = not report.enablement_ready
-	-- Final-grid validation ends the only legitimate incomplete live transaction. Ready/blocked state
-	-- is persisted normally from here; neither may inherit the process-local prepublication owner.
-	Lazy.LIVE_SURFACE_GENERATION_TRANSACTIONS[surface] = nil
-	report.descriptor_primitive = Lazy.PrimitiveTree(descriptor)
-	if not report.descriptor_primitive then
-		return Lazy.MarkBlocked(surface, "ready descriptor is not primitive")
-	end
-	-- Process-local, non-persistent identity bridge for an explicitly staged post-T1 diagnostic
-	-- installer. A loaded ready descriptor cannot recreate this record and therefore cannot arm a
-	-- same-session heartbeat. The record is consumed when materialization starts or any block wins.
-	SuperBigMap.State.lazy_diagnostic_ready_target = {
-		surface = surface,
-		descriptor = descriptor,
-		report = report,
-	}
-	LoadingStep("lazy underground surface capsules ready for first access", {
-		ready = tostring(report.enablement_ready == true), capsules = report.capsules_published,
-		digest = descriptor.plan_digest, final_grid_revalidation = "true",
-		access_gate_installed = tostring(report.access_gate_installed == true),
-	}, surface)
-	SuperBigMap.OptimizationTrace.After("lazy capsule finalization", surface, report)
-	return report.enablement_ready == true, report
-end
-
-function Lazy.FinalizePlan(surface)
-	if Lazy.IMPLEMENTATION == true then return Lazy.FinalizeImplementation(surface) end
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(descriptor) ~= "table" or type(report) ~= "table"
-		or descriptor.state ~= "shadow-descriptor-captured-before-underground-allocation" then
-		return false, "captured lazy underground descriptor is unavailable"
-	end
-	local pending = {
-		seed = descriptor.reserved_seed,
-		boundary = descriptor.reservation_boundary,
-		authority_tag = descriptor.authority_tag,
-	}
-	local next_map = {
-		map_name = descriptor.map_name,
-		map_slot = descriptor.map_slot,
-		map_preset = descriptor.map_preset,
-	}
-	-- This is the first descriptor reconstruction. It is intentionally post-underground-generation
-	-- and post-canonical-Surface-finalization in the v965 shadow path.
-	local reconstructed, reconstruct_error = Lazy.ReconstructRecipeValues(descriptor)
-	report.recipe_reconstruction_pending = false
-	report.recipe_reconstruction_available = type(reconstructed) == "table"
-	report.recipe_reconstruction_error = tostring(reconstruct_error or "")
-	local reconstructed_params_match, reconstructed_params_count = false, 0
-	local reconstructed_mapdata_match, reconstructed_mapdata_count = false, 0
-	if type(reconstructed) == "table" then
-		reconstructed_params_match, reconstructed_params_count =
-			Lazy.CompareScalarState(descriptor.recipe.parameters, reconstructed.params)
-		reconstructed_mapdata_match, reconstructed_mapdata_count = Lazy.CompareScalarState(
-			descriptor.recipe.mapdata.primitive_state, reconstructed.params.mapdata)
-	end
-	report.recipe_reconstruction_parameters_match = reconstructed_params_match
-	report.recipe_reconstruction_parameters_compared = reconstructed_params_count
-	report.recipe_reconstruction_mapdata_match = reconstructed_mapdata_match
-	report.recipe_reconstruction_mapdata_compared = reconstructed_mapdata_count
-	report.recipe_reconstruction_exact = report.recipe_capture_complete == true
-		and reconstructed_params_match and reconstructed_mapdata_match
-		and type(reconstructed) == "table"
-		and reconstructed.generator_seed == descriptor.reserved_seed
-		and reconstructed.callback_tag == Lazy.CALLBACK_TAG
-		and reconstructed.callback_version == Lazy.CALLBACK_VERSION
-	local capsules, plan_report = Lazy.BuildCapsulePlan(surface, pending, next_map)
-	local repeat_capsules, repeat_report = Lazy.ReplayCapsulePlan(
-		surface, pending, next_map)
-	local repeat_exact = capsules ~= nil and repeat_capsules ~= nil
-		and plan_report.plan_digest == repeat_report.plan_digest
-		and #capsules == #repeat_capsules
-	if repeat_exact then
-		for index, capsule in ipairs(capsules) do
-			local twin = repeat_capsules[index]
-			if not twin or capsule.x ~= twin.x or capsule.y ~= twin.y
-				or capsule.z ~= twin.z or capsule.q ~= twin.q or capsule.r ~= twin.r
-				or capsule.angle ~= twin.angle then
-				repeat_exact = false
-				break
-			end
-		end
-	end
-	for key, value in pairs(plan_report) do report[key] = value end
-	report.descriptor_captured = true
-	report.capsule_plan_pending = false
-	report.deterministic_repeat = repeat_exact
-	report.repeat_attempts = repeat_report and repeat_report.attempts or 0
-	report.repeat_bounded_search_calls = repeat_report and repeat_report.bounded_search_calls or 0
-	report.repeat_bounded_search_ms = repeat_report and repeat_report.bounded_search_ms or 0
-	report.repeat_full_search_calls = repeat_report and repeat_report.full_search_calls or -1
-	report.plan_boundary = "after-canonical-final-grid-rebuild-before-surface-publication"
-	report.selection_grid_current = surface.SuperBigMapSurfacePostPipelineRevalidationComplete == true
-	report.final_grid_revalidation = report.selection_grid_current
-	-- The shadow run intentionally retains v964's eager passage pair, so its object-grid obstruction
-	-- set is a conservative superset of the future absent-underground run. A phase-2 probe must prove
-	-- the same planner on the no-eager-passage branch before these sites may be published.
-	report.shadow_contains_eager_passage_obstructions = true
-	report.recipe_consumer_exact = report.recipe_reconstruction_exact == true
-		and report.consumer_recipe_match == true
-		and report.consumer_fill_randomize_forced == true
-		and report.consumer_generator_seed_recipe_match == true
-		and report.consumer_seed_match == true and report.consumer_map_match == true
-		and report.consumer_callback_tag_match == true
-		and report.consumer_callback_publication_match == true
-	report.used = plan_report.planner_used == true and report.recipe_consumer_exact == true
-	report.enablement_ready = false
-	if report.recipe_consumer_exact ~= true then
-		report.enablement_blocker =
-			"captured GenerateNextMap recipe did not match every eager consumer/publication boundary"
-	elseif not repeat_exact or capsules == nil then
-		report.enablement_blocker = "final-domain capsule plan did not repeat exactly"
-	else
-		report.enablement_blocker =
-			"nonprimitive constructor equivalence, route execution coverage, suppression, access, save-load, and RNG isolation are not implemented"
-	end
-	report.access_gate_installed = false
-	report.shared_rng_isolation_proven = false
-	descriptor.capsules = capsules or {}
-	descriptor.plan_digest = tonumber(plan_report.plan_digest) or 0
-	descriptor.private_rng.final_state = tonumber(plan_report.private_final_state)
-		or descriptor.private_rng.seed
-	descriptor.state = capsules and repeat_exact
-		and "shadow-final-domain-capsules-planned" or "shadow-final-domain-capsule-plan-failed"
-	report.descriptor_primitive = Lazy.PrimitiveTree(descriptor)
-	if report.descriptor_primitive ~= true then
-		report.used = false
-		report.error = report.error ~= "" and report.error
-			or "final descriptor contains a non-primitive/cyclic value"
-		descriptor.capsules = {}
-		descriptor.plan_digest = 0
-		descriptor.state = "shadow-final-domain-capsule-plan-failed"
-	end
-	LoadingStep("lazy underground final-domain capsule feasibility planned", {
-		used = tostring(report.used == true), capsules = report.capsules_planned,
-		digest = tostring(report.plan_digest), repeat_exact = tostring(repeat_exact),
-		selection_grid_current = tostring(report.selection_grid_current == true),
-		final_grid_revalidation = tostring(report.final_grid_revalidation == true),
-		descriptor_primitive = tostring(report.descriptor_primitive == true),
-		shadow_eager_passage_obstructions = "true", suppression_used = "false",
-		error = tostring(report.error),
-	}, surface)
-	return report.used == true and repeat_exact == true
-		and report.selection_grid_current == true and report.final_grid_revalidation == true
-		and report.descriptor_primitive == true, report
-end
-
-function Lazy.FinalizePlanSafe(surface)
-	local call_ok, used, report = pcall(Lazy.FinalizePlan, surface)
-	if call_ok then return used == true, report end
-	if Lazy.IMPLEMENTATION == true then
-		return Lazy.MarkBlocked(surface, "final-domain lazy plan raised: " .. tostring(used))
-	end
-	report = type(surface.SuperBigMapLazyUndergroundFeasibilityReport) == "table"
-		and surface.SuperBigMapLazyUndergroundFeasibilityReport or {}
-	report.schema = Lazy.SCHEMA
-	report.requested = true
-	report.used = false
-	report.literal_v964_continues = true
-	report.suppression_used = false
-	report.enablement_ready = false
-	report.error = "final-domain feasibility plan raised: " .. tostring(used)
-	surface.SuperBigMapLazyUndergroundFeasibilityReport = report
-	return false, report
-end
-
-function Lazy.PendingForSlot(map_slot)
-	if Lazy.IMPLEMENTATION ~= true or tonumber(map_slot) ~= 2 then return false, nil end
-	local surface = Lazy.StateSurface()
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	if type(descriptor) ~= "table" or descriptor.implementation ~= true
-		or tonumber(descriptor.map_slot) ~= tonumber(map_slot) then
-		return false, nil
-	end
-	if descriptor.state == "blocked" then return true, surface end
-	if descriptor.state == "ready-for-first-access" or descriptor.state == "generating"
-		or descriptor.state == "surface-capsules-published-awaiting-final-grid"
-		or descriptor.state == "suppressed-awaiting-surface-capsules" then
-		return true, surface
-	end
-	if descriptor.state == "complete" and descriptor.enrichment_state ~= "complete" then
-		return true, surface
-	end
-	return false, surface
-end
-
-function Lazy.PendingForElevator(elevator)
-	if Lazy.IMPLEMENTATION ~= true or not elevator then return false, nil end
-	local index = tonumber(elevator.SuperBigMapLazyUndergroundCapsuleIndex)
-	if not index then return false, nil end
-	local surface = Lazy.StateSurface()
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	if type(descriptor) ~= "table" or type(descriptor.capsules) ~= "table"
-		or not descriptor.capsules[index] then return false, nil end
-	return descriptor.state ~= "complete" or descriptor.enrichment_state ~= "complete", surface
-end
-
-function Lazy.OwnedSurfaceGenerationInFlight(surface, descriptor, report)
-	local function failed(invariant, actual)
-		return false, nil, tostring(invariant) .. "=" .. tostring(actual)
-	end
-	if type(surface) ~= "table" then return failed("surface_table", type(surface)) end
-	if type(descriptor) ~= "table" then
-		return failed("descriptor_table", type(descriptor))
-	end
-	if type(report) ~= "table" then return failed("report_table", type(report)) end
-	local owner = Lazy.LIVE_SURFACE_GENERATION_TRANSACTIONS[surface]
-	if type(owner) ~= "table" then return failed("process_local_owner", type(owner)) end
-	if owner.descriptor ~= descriptor then return failed("owner_descriptor_identity", false) end
-	if owner.report ~= report then return failed("owner_report_identity", false) end
-	if owner.map_slot ~= descriptor.map_slot then return failed("owner_map_slot", owner.map_slot) end
-	if owner.reserved_seed ~= descriptor.reserved_seed then
-		return failed("owner_reserved_seed", owner.reserved_seed)
-	end
-	if Lazy.StateSurface() ~= surface then return failed("state_surface_identity", false) end
-	if type(surface.mapdata) ~= "table" then
-		return failed("surface_mapdata", type(surface.mapdata))
-	end
-	if surface.mapdata.Environment ~= "Surface" then
-		return failed("surface_environment", surface.mapdata.Environment)
-	end
-	if tonumber(descriptor.map_slot) ~= 2 then
-		return failed("descriptor_map_slot", descriptor.map_slot)
-	end
-	if descriptor.implementation ~= true then
-		return failed("descriptor_implementation", descriptor.implementation)
-	end
-	if descriptor.suppression_committed ~= true then
-		return failed("descriptor_suppression_committed", descriptor.suppression_committed)
-	end
-	if descriptor.suppression_used ~= true then
-		return failed("descriptor_suppression_used", descriptor.suppression_used)
-	end
-	if descriptor.literal_v964_continues ~= false then
-		return failed("descriptor_literal_v964_continues", descriptor.literal_v964_continues)
-	end
-	if descriptor.failure_sticky == true then
-		return failed("descriptor_failure_sticky", descriptor.failure_sticky)
-	end
-	if tostring(descriptor.failure or "") ~= "" then
-		return failed("descriptor_failure", descriptor.failure)
-	end
-	if report.suppression_committed ~= true then
-		return failed("report_suppression_committed", report.suppression_committed)
-	end
-	if report.suppression_used ~= true then
-		return failed("report_suppression_used", report.suppression_used)
-	end
-	if report.literal_v964_continues ~= false then
-		return failed("report_literal_v964_continues", report.literal_v964_continues)
-	end
-	if report.shadow_only ~= false then return failed("report_shadow_only", report.shadow_only) end
-	if report.materialization_running == true then
-		return failed("report_materialization_running", report.materialization_running)
-	end
-	if tonumber(descriptor.materialization_attempts) ~= 0 then
-		return failed("descriptor_materialization_attempts", descriptor.materialization_attempts)
-	end
-	if tonumber(descriptor.generation_count) ~= 0 then
-		return failed("descriptor_generation_count", descriptor.generation_count)
-	end
-	local maps = Global("Maps")
-	-- The engine uses literal false as its unloaded-map sentinel. Match the authoritative
-	-- ValidatePersistedState truthiness check: only a real map value means allocation occurred.
-	if Global("UndergroundMap") then return failed("underground_map_absent", false) end
-	if type(maps) == "table" and maps[descriptor.map_slot] then
-		return failed("maps_slot_absent", false)
-	end
-	local pending_restore = SuperBigMap.State.lazy_underground_engine_restore_tokens
-	if type(pending_restore) == "table" and #pending_restore > 0 then
-		return failed("pending_engine_restore_tokens", #pending_restore)
-	end
-	if surface.SuperBigMapSurfaceStretchDone == true then
-		return failed("surface_stretch_done", surface.SuperBigMapSurfaceStretchDone)
-	end
-	if surface.SuperBigMapSurfacePostPipelineRevalidationComplete == true then
-		return failed("post_pipeline_revalidation_complete",
-			surface.SuperBigMapSurfacePostPipelineRevalidationComplete)
-	end
-	if surface.SuperBigMapSurfacePostPipelineRevalidationError ~= nil then
-		return failed("post_pipeline_revalidation_error",
-			surface.SuperBigMapSurfacePostPipelineRevalidationError)
-	end
-	local function canonical_loading_cover(phase)
-		if surface_loading_ref_maps[surface] ~= true then
-			return failed("canonical_loading_cover", false)
-		end
-		local visible = SuperBigMap.ExpansionLoadingVisible
-		if type(visible) ~= "function" then
-			return failed("canonical_loading_visible_function", type(visible))
-		end
-		local visible_ok, visible_now = pcall(visible)
-		if not visible_ok then return failed("canonical_loading_visible_call", false) end
-		if visible_now ~= true then
-			return failed("canonical_loading_visible", visible_now)
-		end
-		return true, phase
-	end
-	if descriptor.state == "suppressed-awaiting-surface-capsules" then
-		local exact = type(descriptor.capsules) == "table" and #descriptor.capsules == 0
-			and (tonumber(descriptor.plan_digest) or 0) == 0
-			and report.capsule_plan_pending == true
-			and (tonumber(report.capsules_published) or 0) == 0
-		if not exact then return failed("suppressed_capsule_contract", false) end
-		-- The first readiness probe has marked the pipeline pending and returned awaiting readiness,
-		-- but the ready probe has not established the Surface loading ref or scheduled either rebuild.
-		-- The weak transaction owner above cannot survive save/load, so it is the exact nonpersistent
-		-- proof for this 100 pre-cover state. The overall NewGame loading screen may already be visible
-		-- and is deliberately irrelevant until the canonical phases.
-		local pipeline_pending = surface.SuperBigMapStretchPipelinePending == true
-		local stretch_scheduled = surface.SuperBigMapSurfaceStretchScheduled == true
-		local post_scheduled =
-			surface.SuperBigMapSurfacePostPipelineRevalidationScheduled == true
-		if pipeline_pending and not stretch_scheduled and not post_scheduled then
-			if surface.SuperBigMapSurfaceStretchAwaitingReadiness ~= true then
-				return failed("pre_surface_awaiting_readiness",
-					surface.SuperBigMapSurfaceStretchAwaitingReadiness)
-			end
-			if surface_loading_ref_maps[surface] == true then
-				return failed("pre_surface_loading_cover", true)
-			end
-			return true, "pre-surface-pipeline"
-		end
-		if pipeline_pending and stretch_scheduled and post_scheduled then
-			return canonical_loading_cover("first-canonical-rebuild")
-		end
-		return failed("suppressed_phase_markers",
-			tostring(pipeline_pending) .. "/" .. tostring(stretch_scheduled)
-				.. "/" .. tostring(post_scheduled))
-	end
-	if descriptor.state == "surface-capsules-published-awaiting-final-grid" then
-		if surface.SuperBigMapStretchPipelinePending ~= true
-			or surface.SuperBigMapSurfaceStretchScheduled ~= true
-			or surface.SuperBigMapSurfacePostPipelineRevalidationScheduled ~= true then
-			return failed("closing_phase_markers", false)
-		end
-		local exact = type(descriptor.capsules) == "table" and #descriptor.capsules == 2
-			and (tonumber(descriptor.plan_digest) or 0) > 0
-			and type(descriptor.validation_z_digest) == "number"
-			and descriptor.validation_z_digest > 0
-			and tonumber(descriptor.capsule_planner_version) == Lazy.CAPSULE_PLANNER_VERSION
-			and tonumber(report.capsules_published) == 2
-			and tonumber(report.validation_z_certificates) == 2
-			and type(report.validation_z_digest) == "number"
-			and report.validation_z_digest == descriptor.validation_z_digest
-			and report.deterministic_repeat == true
-			and report.final_grid_revalidation ~= true
-		for _, capsule in ipairs(descriptor.capsules or {}) do
-			exact = exact and type(capsule.validation_z) == "number"
-		end
-		if not exact then return failed("closing_capsule_contract", false) end
-		return canonical_loading_cover("closing-canonical-rebuild")
-	end
-	return failed("descriptor_state", descriptor.state)
-end
-
-function Lazy.OwnedMaterializationInFlight(surface, descriptor, report)
-	local function failed(invariant, actual)
-		return false, nil, tostring(invariant) .. "=" .. tostring(actual)
-	end
-	if type(surface) ~= "table" then return failed("surface_table", type(surface)) end
-	if type(descriptor) ~= "table" then
-		return failed("descriptor_table", type(descriptor))
-	end
-	if type(report) ~= "table" then return failed("report_table", type(report)) end
-	local owner = Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface]
-	if type(owner) ~= "table" then return failed("process_local_owner", type(owner)) end
-	if owner.descriptor ~= descriptor then return failed("owner_descriptor_identity", false) end
-	if owner.report ~= report then return failed("owner_report_identity", false) end
-	if owner.map_slot ~= descriptor.map_slot then return failed("owner_map_slot", owner.map_slot) end
-	if owner.reserved_seed ~= descriptor.reserved_seed then
-		return failed("owner_reserved_seed", owner.reserved_seed)
-	end
-	if owner.route ~= report.materialization_route then
-		return failed("owner_route", owner.route)
-	end
-	if tonumber(owner.attempt) ~= 1
-		or tonumber(owner.attempt) ~= tonumber(descriptor.materialization_attempts) then
-		return failed("owner_attempt", owner.attempt)
-	end
-	if Lazy.StateSurface() ~= surface then return failed("state_surface_identity", false) end
-	if type(surface.mapdata) ~= "table" or surface.mapdata.Environment ~= "Surface" then
-		return failed("surface_environment",
-			type(surface.mapdata) == "table" and surface.mapdata.Environment or type(surface.mapdata))
-	end
-	if descriptor.state ~= "generating" then
-		return failed("descriptor_state", descriptor.state)
-	end
-	if tonumber(descriptor.map_slot) ~= 2 then
-		return failed("descriptor_map_slot", descriptor.map_slot)
-	end
-	if descriptor.implementation ~= true or descriptor.suppression_committed ~= true
-		or descriptor.suppression_used ~= true or descriptor.literal_v964_continues ~= false then
-		return failed("descriptor_implementation_contract", false)
-	end
-	if descriptor.failure_sticky == true or tostring(descriptor.failure or "") ~= "" then
-		return failed("descriptor_failure", descriptor.failure)
-	end
-	if tonumber(descriptor.materialization_attempts) ~= 1 then
-		return failed("descriptor_materialization_attempts", descriptor.materialization_attempts)
-	end
-	local generation_count = tonumber(descriptor.generation_count)
-	if generation_count ~= 0 and generation_count ~= 1 then
-		return failed("descriptor_generation_count", descriptor.generation_count)
-	end
-	if report.suppression_committed ~= true or report.suppression_used ~= true
-		or report.literal_v964_continues ~= false or report.shadow_only ~= false then
-		return failed("report_implementation_contract", false)
-	end
-	if report.materialization_running ~= true or report.materialization_complete == true
-		or report.access_blocked == true or report.failure_sticky == true
-		or tostring(report.error or "") ~= "" then
-		return failed("report_materialization_contract", false)
-	end
-	if tonumber(report.materialization_attempts) ~= 1
-		or report.materialization_route ~= owner.route then
-		return failed("report_materialization_identity", report.materialization_attempts)
-	end
-	-- The first-access transaction may re-enter before publication, from the native on-generated
-	-- callback, or from the deferred underground pipeline. All three states retain the exact final
-	-- Surface certificate; only the weak owner proves that a `generating` descriptor is live rather
-	-- than a save/load interruption.
-	if surface.SuperBigMapSurfaceStretchDone ~= true
-		or surface.SuperBigMapStretchPipelinePending == true
-		or surface.SuperBigMapSurfacePostPipelineRevalidationComplete ~= true
-		or surface.SuperBigMapSurfacePostPipelineRevalidationError ~= nil then
-		return failed("surface_final_pipeline_contract", false)
-	end
-	if type(descriptor.capsules) ~= "table" or #descriptor.capsules ~= 2
-		or tonumber(descriptor.capsule_planner_version) ~= Lazy.CAPSULE_PLANNER_VERSION
-		or (tonumber(descriptor.plan_digest) or 0) <= 0
-		or (tonumber(descriptor.validation_z_digest) or 0) <= 0
-		or tonumber(report.capsules_published) ~= 2
-		or tonumber(report.validation_z_certificates) ~= 2
-		or report.validation_z_digest ~= descriptor.validation_z_digest
-		or report.deterministic_repeat ~= true
-		or report.final_grid_revalidation ~= true
-		or report.persisted_state_live_reentry_allowed ~= true
-		or tonumber(report.persisted_state_live_reentry_count) ~= 2
-		or report.persisted_state_live_reentry_phase_sequence
-			~= "pre-surface-pipeline>closing-canonical-rebuild" then
-		-- The aggregate name alone is not actionable: this gate has twelve independent
-		-- conditions and the player-facing message only quoted the group. Report the first
-		-- field that actually failed, with its value and the expectation.
-		local detail
-		if type(descriptor.capsules) ~= "table" then
-			detail = "capsules_type=" .. type(descriptor.capsules)
-		elseif #descriptor.capsules ~= 2 then
-			detail = "capsules_count=" .. tostring(#descriptor.capsules) .. " want=2"
-		elseif tonumber(descriptor.capsule_planner_version) ~= Lazy.CAPSULE_PLANNER_VERSION then
-			detail = "planner_version=" .. tostring(descriptor.capsule_planner_version)
-				.. " want=" .. tostring(Lazy.CAPSULE_PLANNER_VERSION)
-		elseif (tonumber(descriptor.plan_digest) or 0) <= 0 then
-			detail = "plan_digest=" .. tostring(descriptor.plan_digest)
-		elseif (tonumber(descriptor.validation_z_digest) or 0) <= 0 then
-			detail = "descriptor_validation_z_digest=" .. tostring(descriptor.validation_z_digest)
-		elseif tonumber(report.capsules_published) ~= 2 then
-			detail = "capsules_published=" .. tostring(report.capsules_published) .. " want=2"
-		elseif tonumber(report.validation_z_certificates) ~= 2 then
-			detail = "validation_z_certificates=" .. tostring(report.validation_z_certificates)
-				.. " want=2"
-		elseif report.validation_z_digest ~= descriptor.validation_z_digest then
-			detail = "validation_z_digest report=" .. tostring(report.validation_z_digest)
-				.. " descriptor=" .. tostring(descriptor.validation_z_digest)
-		elseif report.deterministic_repeat ~= true then
-			detail = "deterministic_repeat=" .. tostring(report.deterministic_repeat)
-		elseif report.final_grid_revalidation ~= true then
-			detail = "final_grid_revalidation=" .. tostring(report.final_grid_revalidation)
-		elseif report.persisted_state_live_reentry_allowed ~= true then
-			detail = "live_reentry_allowed="
-				.. tostring(report.persisted_state_live_reentry_allowed)
-		elseif tonumber(report.persisted_state_live_reentry_count) ~= 2 then
-			detail = "live_reentry_count="
-				.. tostring(report.persisted_state_live_reentry_count) .. " want=2 seq="
-				.. tostring(report.persisted_state_live_reentry_phase_sequence)
-				.. " last_phase=" .. tostring(report.persisted_state_live_reentry_phase)
-		else
-			detail = "live_reentry_phase_sequence="
-				.. tostring(report.persisted_state_live_reentry_phase_sequence)
-				.. " want=pre-surface-pipeline>closing-canonical-rebuild"
-		end
-		return failed("surface_capsule_certificate", detail)
-	end
-	for _, capsule in ipairs(descriptor.capsules) do
-		local validation_z = capsule.validation_z
-		if type(validation_z) ~= "number" or validation_z ~= validation_z
-			or validation_z ~= math.floor(validation_z)
-			or validation_z < 0 or validation_z >= 65535 then
-			return failed("capsule_validation_z", validation_z)
-		end
-	end
-	local pending_restore = SuperBigMap.State.lazy_underground_engine_restore_tokens
-	if type(pending_restore) == "table" and #pending_restore > 0 then
-		return failed("pending_engine_restore_tokens", #pending_restore)
-	end
-	local maps = Global("Maps")
-	local maps_underground = type(maps) == "table" and maps[descriptor.map_slot] or nil
-	local global_underground = Global("UndergroundMap")
-	-- GenerateRandomMap publishes Maps[2] before its consumer callback publishes UndergroundMap.
-	-- A false/nil engine sentinel is therefore exact during native map-load re-entry. Once the
-	-- callback installs a real global, it must be the identical map object.
-	if global_underground and maps_underground ~= global_underground then
-		return failed("underground_maps_identity", false)
-	end
-	if generation_count == 1 and not maps_underground then
-		return failed("generated_map_absent", false)
-	end
-	if maps_underground then
-		if type(maps_underground.mapdata) ~= "table"
-			or maps_underground.mapdata.Environment ~= "Underground" then
-			return failed("underground_environment", type(maps_underground.mapdata) == "table"
-				and maps_underground.mapdata.Environment or type(maps_underground.mapdata))
-		end
-		return true, generation_count == 1 and "materialization-deferred-pipeline"
-			or (global_underground == maps_underground and "materialization-native-callback"
-				or "materialization-native-map-load")
-	end
-	return true, "materialization-pre-publication"
-end
-
--- Ralph-only, process-local optimization trace. Production pays no timer, formatting, console, or
--- file-I/O cost unless a staging script supplies a non-empty unique path before T0. The path is not
--- a config field and is never copied onto a map/save. Trace publication is deliberately fail-open:
--- generation behavior, RNG, and operation order remain authoritative even if diagnostics fail.
-SuperBigMap.OptimizationTrace = SuperBigMap.OptimizationTrace or {}
-SuperBigMap.OptimizationTrace.NOOP_DEFAULT_OFF = false
-SuperBigMap.OptimizationTrace.SCHEMA = "smr.sbm.optimization-trace.v1"
-SuperBigMap.OptimizationTrace.MAX_RECORDS = 1024
-SuperBigMap.OptimizationTrace.MAX_BYTES = 524288
-
-function SuperBigMap.OptimizationTrace.ConfiguredPath()
-	local path = rawget(_G, "g_SmrRalphOptimizationTracePath")
-	return type(path) == "string" and path ~= "" and #path <= 1024 and path or nil
-end
-
-function SuperBigMap.OptimizationTrace.Now()
-	local clock = Global("GetPreciseTicks") or Global("RealTime")
-	if type(clock) ~= "function" then return 0 end
-	local ok, value = pcall(clock)
-	return ok and type(value) == "number" and value or 0
-end
-
-function SuperBigMap.OptimizationTrace.IsActive()
-	local trace = SuperBigMap.OptimizationTrace
-	local runtime = trace.runtime
-	return type(runtime) == "table" and runtime.active == true
-		and runtime.path == trace.ConfiguredPath()
-end
-
-function SuperBigMap.OptimizationTrace.Encode(value, limit)
-	value = tostring(value == nil and "" or value):gsub("[\r\n\t|;]+", " ")
-	limit = tonumber(limit) or 160
-	return #value <= limit and value or (value:sub(1, limit) .. "...")
-end
-
-function SuperBigMap.OptimizationTrace.MapFields(map)
-	local mapdata = (type(map) == "table" or type(map) == "userdata") and map.mapdata or nil
-	return tostring(map and map.slot or ""),
-		SuperBigMap.OptimizationTrace.Encode(type(mapdata) == "table" and mapdata.Environment or ""),
-		SuperBigMap.OptimizationTrace.Encode(type(mapdata) == "table" and mapdata.id
-			or map and map.name or "")
-end
-
-function SuperBigMap.OptimizationTrace.EncodeCounters(data)
-	if type(data) ~= "table" then return "" end
-	local keys = {}
-	for key, value in pairs(data) do
-		if type(value) ~= "table" and type(value) ~= "function"
-			and type(value) ~= "userdata" and type(value) ~= "thread" then
-			keys[#keys + 1] = key
-		end
-	end
-	table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-	local fields = {}
-	for index = 1, math.min(#keys, 32) do
-		local key = keys[index]
-		fields[#fields + 1] = SuperBigMap.OptimizationTrace.Encode(key, 64) .. "="
-			.. SuperBigMap.OptimizationTrace.Encode(data[key], 160)
-	end
-	if #keys > 32 then fields[#fields + 1] = "omitted=" .. tostring(#keys - 32) end
-	return table.concat(fields, ";")
-end
-
-function SuperBigMap.OptimizationTrace.Publish()
-	local trace = SuperBigMap.OptimizationTrace
-	local runtime = trace.runtime
-	if type(runtime) ~= "table" or runtime.active ~= true
-		or runtime.write_disabled == true then return false end
-	local write = Global("AsyncStringToFile")
-	if type(write) ~= "function" then
-		runtime.write_failures = (runtime.write_failures or 0) + 1
-		runtime.write_disabled = true
-		return false
-	end
-	local payload = table.concat(runtime.rows, "\n") .. "\n"
-	if #payload > trace.MAX_BYTES then
-		runtime.truncated = true
-		runtime.write_disabled = true
-		return false
-	end
-	local started = trace.Now()
-	-- AsyncStringToFile may yield on the generation real-time thread. Ordinary pcall rejects that
-	-- engine yield and silently disabled the iter211 file after three attempts; sprocall is the
-	-- engine's yield-safe protected-call boundary and preserves the diagnostic fail-open contract.
-	local protected_write = Global("sprocall") or pcall
-	local call_ok, write_error = protected_write(write, runtime.path, payload)
-	local elapsed = math.max(0, trace.Now() - started)
-	runtime.write_ms = (runtime.write_ms or 0) + elapsed
-	runtime.last_publish_ms = elapsed
-	if not call_ok or write_error then
-		runtime.write_failures = (runtime.write_failures or 0) + 1
-		runtime.last_write_error = trace.Encode(call_ok and write_error or write_error)
-		if runtime.write_failures >= 3 then runtime.write_disabled = true end
-		return false
-	end
-	return true
-end
-
-function SuperBigMap.OptimizationTrace.EmitActive(edge, phase, map, data)
-	local trace = SuperBigMap.OptimizationTrace
-	local runtime = trace.runtime
-	if #runtime.rows >= trace.MAX_RECORDS + 1 then
-		runtime.truncated = true
-		return false
-	end
-	local now = trace.Now()
-	local raw_elapsed = math.max(0, now - runtime.started_at)
-	local raw_delta = math.max(0, now - runtime.previous_at)
-	local diagnostic_before = runtime.emit_ms or 0
-	local net_elapsed = math.max(0, raw_elapsed - diagnostic_before)
-	local net_delta = math.max(0, raw_delta - (runtime.diagnostic_since_previous or 0))
-	runtime.sequence = runtime.sequence + 1
-	local slot, environment, map_name = trace.MapFields(map or runtime.map)
-	local line = table.concat({
-		tostring(runtime.sequence), tostring(raw_elapsed), tostring(net_elapsed),
-		tostring(raw_delta), tostring(net_delta), trace.Encode(edge, 24),
-		trace.Encode(phase, 160), slot, environment, map_name,
-		trace.EncodeCounters(data), tostring(runtime.emit_ms or 0),
-		tostring(runtime.write_ms or 0),
-		tostring(runtime.console_ms or 0), tostring(runtime.write_failures or 0),
-	}, "\t")
-	runtime.rows[#runtime.rows + 1] = line
-	runtime.previous_at = now
-	local console_started = trace.Now()
-	local print_fn = Global("print")
-	if type(print_fn) == "function" then
-		pcall(print_fn, "[SBM OptimizationTrace] seq=" .. tostring(runtime.sequence)
-			.. " edge=" .. trace.Encode(edge, 24) .. " phase=" .. trace.Encode(phase, 160)
-			.. " elapsed_ms=" .. tostring(raw_elapsed) .. " delta_ms=" .. tostring(raw_delta))
-	end
-	local console_elapsed = math.max(0, trace.Now() - console_started)
-	runtime.console_ms = (runtime.console_ms or 0) + console_elapsed
-	trace.Publish()
-	local write_elapsed = runtime.last_publish_ms or 0
-	local emit_elapsed = math.max(0, trace.Now() - now)
-	runtime.emit_ms = (runtime.emit_ms or 0) + emit_elapsed
-	runtime.compute_ms = (runtime.compute_ms or 0)
-		+ math.max(0, emit_elapsed - console_elapsed - write_elapsed)
-	runtime.diagnostic_since_previous = emit_elapsed
-	runtime.last_publish_ms = 0
-	if map then
-		map.SuperBigMapOptimizationTraceRecords = runtime.sequence
-		map.SuperBigMapOptimizationTraceWriteMs = runtime.write_ms
-		map.SuperBigMapOptimizationTraceConsoleMs = runtime.console_ms
-		map.SuperBigMapOptimizationTraceComputeMs = runtime.compute_ms
-		map.SuperBigMapOptimizationTraceOverheadMs = runtime.emit_ms
-	end
-	return true
-end
-
-function SuperBigMap.OptimizationTrace.Emit(edge, phase, map, data)
-	local trace = SuperBigMap.OptimizationTrace
-	if not trace.IsActive() then return false end
-	local runtime = trace.runtime
-	local emit_ok, emitted = pcall(trace.EmitActive, edge, phase, map, data)
-	if not emit_ok then
-		-- A malformed diagnostic value or an engine-side console/file surprise must never abort
-		-- generation. Preserve only bounded scalar failure state and leave gameplay untouched.
-		runtime.emit_failures = math.min(3, (runtime.emit_failures or 0) + 1)
-		runtime.last_emit_error = tostring(emitted):sub(1, 160)
-		if runtime.emit_failures >= 3 then runtime.write_disabled = true end
-		return false
-	end
-	return emitted == true
-end
-
-function SuperBigMap.OptimizationTrace.Start(map, reason)
-	local trace = SuperBigMap.OptimizationTrace
-	local path = trace.ConfiguredPath()
-	if not path then return false end
-	if trace.IsActive() then return true end
-	local now = trace.Now()
-	trace.runtime = {
-		active = true, path = path, map = map, started_at = now, previous_at = now,
-		sequence = 0, rows = {
-			"schema=" .. trace.SCHEMA,
-			"sequence\telapsed_ms_raw\telapsed_ms_net\tdelta_ms_raw\tdelta_ms_net"
-				.. "\tedge\tphase\tmap_slot\tenvironment\tmap\tcounters"
-				.. "\tdiagnostic_emit_ms_before\tdiagnostic_write_ms_before"
-				.. "\tdiagnostic_console_ms_before\twrite_failures",
-		}, emit_ms = 0, compute_ms = 0, write_ms = 0, console_ms = 0,
-		diagnostic_since_previous = 0,
-		write_failures = 0, emit_failures = 0, write_disabled = false, truncated = false,
-	}
-	trace.Emit("SESSION", "optimization.trace.start", map, { reason = tostring(reason or "") })
-	return true
-end
-
-function SuperBigMap.OptimizationTrace.Before(phase, map, data)
-	return SuperBigMap.OptimizationTrace.Emit("BEFORE", phase, map, data)
-end
-
-function SuperBigMap.OptimizationTrace.After(phase, map, data)
-	return SuperBigMap.OptimizationTrace.Emit("AFTER", phase, map, data)
-end
-
-function SuperBigMap.OptimizationTrace.Step(phase, map, data)
-	return SuperBigMap.OptimizationTrace.Emit("STEP", phase, map, data)
-end
-
-function SuperBigMap.OptimizationTrace.Error(phase, map, reason, data)
-	local trace = SuperBigMap.OptimizationTrace
-	if not trace.IsActive() then return false end
-	-- Console output omits the tabular counter payload. Include a bounded error reason in the phase
-	-- only after the explicit-path trace is active so live diagnostic failures remain visible even
-	-- when file publication is unavailable, with zero formatting/allocation in default-off sessions.
-	local bounded_reason = tostring(reason or "unknown"):sub(1, 112)
-	local visible_phase = tostring(phase or "error") .. ": " .. bounded_reason
-	-- Never annotate an authoritative report table in place: the trace is observational only.
-	local fields = { error = tostring(reason or "unknown") }
-	if type(data) == "table" then
-		for key, value in pairs(data) do fields[key] = value end
-	end
-	return trace.Emit("ERROR", visible_phase, map, fields)
-end
-
-function SuperBigMap.OptimizationTrace.EarlyReturn(phase, map, reason)
-	return SuperBigMap.OptimizationTrace.Emit("EARLY_RETURN", phase, map,
-		{ reason = tostring(reason or "") })
-end
-
-function SuperBigMap.OptimizationTrace.Finish(map, ok, reason)
-	local trace = SuperBigMap.OptimizationTrace
-	if not trace.IsActive() then return false end
-	trace.Emit("SESSION", "optimization.trace.finish", map, {
-		ok = tostring(ok == true), reason = tostring(reason or ""),
-		final_publish_excluded_from_file_overhead = "true",
-	})
-	local runtime = trace.runtime
-	if map and type(runtime) == "table" then
-		map.SuperBigMapOptimizationTraceRecords = runtime.sequence
-		map.SuperBigMapOptimizationTraceWriteMs = runtime.write_ms
-		map.SuperBigMapOptimizationTraceConsoleMs = runtime.console_ms
-		map.SuperBigMapOptimizationTraceComputeMs = runtime.compute_ms
-		map.SuperBigMapOptimizationTraceOverheadMs = runtime.emit_ms
-		map.SuperBigMapOptimizationTraceWriteFailures = runtime.write_failures
-		map.SuperBigMapOptimizationTraceEmitFailures = runtime.emit_failures
-		map.SuperBigMapOptimizationTraceTruncated = runtime.truncated == true
-	end
-	runtime.active = false
-	return true
-end
-
-function Lazy.ValidatePersistedState(surface)
-	if Lazy.IMPLEMENTATION ~= true then return true end
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	if type(descriptor) ~= "table" or descriptor.implementation ~= true then return true end
-	if descriptor.schema ~= Lazy.SCHEMA then
-		return Lazy.MarkBlocked(surface, "lazy descriptor schema is not current")
-	end
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	local maps = Global("Maps")
-	local underground = type(maps) == "table" and maps[descriptor.map_slot] or nil
-	if descriptor.state == "generating" then
-		local owned_live, live_phase, live_guard_failure =
-			Lazy.OwnedMaterializationInFlight(surface, descriptor, report)
-		if owned_live then
-			report.persisted_state_materialization_reentry_allowed = true
-			report.persisted_state_materialization_reentry_phase = live_phase
-			report.persisted_state_materialization_reentry_count =
-				(tonumber(report.persisted_state_materialization_reentry_count) or 0) + 1
-			local phase_sequence = tostring(
-				report.persisted_state_materialization_reentry_phase_sequence or "")
-			report.persisted_state_materialization_reentry_phase_sequence = phase_sequence == ""
-				and live_phase or phase_sequence .. ">" .. live_phase
-			return true, "owned live underground materialization transaction"
-		end
-		SuperBigMap.OptimizationTrace.Error(
-			"lazy materialization persisted-state guard failed: "
-				.. tostring(live_guard_failure or "unknown"),
-			surface, live_guard_failure or "unknown", {
-				descriptor_state = tostring(descriptor.state),
-				attempts = tostring(descriptor.materialization_attempts),
-				generation_count = tostring(descriptor.generation_count),
-				maps_underground = tostring(underground ~= nil),
-				global_underground = tostring(Global("UndergroundMap") ~= nil),
-			})
-		return Lazy.MarkBlocked(surface,
-			"save/load observed an interrupted lazy-underground generation transaction: "
-				.. tostring(live_guard_failure or "owner absent"))
-	end
-	if descriptor.state == "ready-for-first-access" then
-		if underground or Global("UndergroundMap") then
-			return Lazy.MarkBlocked(surface,
-				"ready descriptor conflicts with an already allocated underground map")
-		end
-		local valid, reason = Lazy.ValidatePublishedCapsules(surface, descriptor)
-		if not valid then return Lazy.MarkBlocked(surface, "persisted capsule invalid: " .. reason) end
-		return true
-	end
-	if descriptor.state == "complete" then
-		if not underground or Global("UndergroundMap") ~= underground
-			or underground.SuperBigMapUndergroundPrepared ~= true
-			or underground.SuperBigMapUndergroundStretchDone ~= true then
-			return Lazy.MarkBlocked(surface, "completed descriptor lost its prepared underground map")
-		end
-		local enrichment_state = descriptor.enrichment_state
-		local enrichment_exact = descriptor.schema == Lazy.SCHEMA
-			and descriptor.enrichment_schema == Lazy.ENRICHMENT_SCHEMA
-			and (enrichment_state == "pending" or enrichment_state == "complete")
-			and type(descriptor.enrichment_plan_id) == "string"
-			and descriptor.enrichment_plan_id ~= ""
-			and #descriptor.enrichment_plan_id <= 192
-			and type(descriptor.enrichment_private_seed) == "number"
-			and descriptor.enrichment_private_seed == math.floor(descriptor.enrichment_private_seed)
-			and descriptor.enrichment_private_seed > 0
-			and descriptor.enrichment_private_seed < 2147483647
-			and underground.SuperBigMapUndergroundEnrichmentSchema == Lazy.ENRICHMENT_SCHEMA
-			and underground.SuperBigMapUndergroundEnrichmentPlanId
-				== descriptor.enrichment_plan_id
-			and underground.SuperBigMapUndergroundEnrichmentPrivateSeed
-				== descriptor.enrichment_private_seed
-			and underground.SuperBigMapUndergroundEnrichmentState == enrichment_state
-			and tostring(descriptor.enrichment_failure or "") == ""
-		if enrichment_state == "pending" then
-			local enrichment_owner = Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface]
-			local owned_enrichment = type(enrichment_owner) == "table"
-				and enrichment_owner.descriptor == descriptor
-				and enrichment_owner.report == report
-				and enrichment_owner.underground == underground
-				and enrichment_owner.plan_id == descriptor.enrichment_plan_id
-				and enrichment_owner.attempt == descriptor.enrichment_transaction_attempts
-			local attempts = tonumber(descriptor.enrichment_transaction_attempts)
-			enrichment_exact = enrichment_exact
-				and tonumber(descriptor.enrichment_completion_count) == 0
-				and underground.SuperBigMapUndergroundWonderGameInitDeferredForEnrichment
-					== true
-				and ((attempts ~= nil and attempts <= 1)
-					or (owned_enrichment and attempts == 2))
-			if enrichment_exact and owned_enrichment then
-				report.persisted_state_enrichment_reentry_allowed = true
-				report.persisted_state_enrichment_reentry_count =
-					(tonumber(report.persisted_state_enrichment_reentry_count) or 0) + 1
-				report.persisted_state_enrichment_reentry_phase =
-					"owned-deferred-enrichment"
-			end
-		elseif enrichment_state == "complete" then
-			enrichment_exact = enrichment_exact
-				and tonumber(descriptor.enrichment_completion_count) == 1
-				and underground.SuperBigMapUndergroundEnrichmentReachabilityOK == true
-				and underground.SuperBigMapUndergroundWonderGameInitDeferredForEnrichment
-					~= true
-		end
-		if not enrichment_exact then
-			return Lazy.MarkBlocked(surface,
-				"completed descriptor has an invalid persisted enrichment transaction")
-		end
-		return true
-	end
-	if descriptor.state == "blocked" then return false, descriptor.failure end
-	local owned_live, live_phase, live_guard_failure =
-		Lazy.OwnedSurfaceGenerationInFlight(surface, descriptor, report)
-	if owned_live then
-		report.persisted_state_live_reentry_allowed = true
-		report.persisted_state_live_reentry_phase = live_phase
-		report.persisted_state_live_reentry_count =
-			(tonumber(report.persisted_state_live_reentry_count) or 0) + 1
-		local phase_sequence = tostring(
-			report.persisted_state_live_reentry_phase_sequence or "")
-		report.persisted_state_live_reentry_phase_sequence = phase_sequence == ""
-			and live_phase or phase_sequence .. ">" .. live_phase
-		return true, "owned live Surface generation transaction"
-	end
-	-- Trace-only staging diagnostic: retain the first exact failed invariant in the console phase
-	-- even if file publication fails. The default-off API is an allocation-free no-op, and normal
-	-- production never arms the trace path.
-	SuperBigMap.OptimizationTrace.Error(
-		"lazy persisted-state guard failed: " .. tostring(live_guard_failure or "unknown"),
-		surface, live_guard_failure or "unknown", {
-			descriptor_state = tostring(descriptor.state),
-			pipeline_pending = tostring(surface.SuperBigMapStretchPipelinePending == true),
-			stretch_scheduled = tostring(surface.SuperBigMapSurfaceStretchScheduled == true),
-			post_pipeline_scheduled = tostring(
-				surface.SuperBigMapSurfacePostPipelineRevalidationScheduled == true),
-			stretch_done = tostring(surface.SuperBigMapSurfaceStretchDone == true),
-		})
-	-- These states are valid only while the Surface completion cover is still owned. A loaded game
-	-- cannot resume that pre-publication transaction safely, so it remains blocked rather than
-	-- fabricating an eager fallback after suppression.
-	return Lazy.MarkBlocked(surface, "persisted incomplete lazy state: " .. tostring(descriptor.state))
-end
-
-function Lazy.InstallPassageBinding(surface, descriptor)
-	if type(SuperBigMap.State.lazy_underground_passage_binding) == "table" then
-		if not Lazy.RestoreTransientPassageBinding() then
-			return nil, "a prior passage binding remains unrestored"
-		end
-	end
-	local passages, reason = Lazy.FindSurfaceCapsules(surface, descriptor)
-	if not passages then return nil, reason end
-	local original = Global("SpawnUndergroundPassage")
-	local get_shape = Global("GetExtendedSpawnShape")
-	if type(original) ~= "function" or type(get_shape) ~= "function" then
-		return nil, "stock passage binding APIs are unavailable"
-	end
-	local shape = get_shape("Elevator")
-	if type(shape) ~= "table" or #shape == 0 then return nil, "Elevator shape is unavailable" end
-	local binding = {
-		calls = 0, passages = passages, shape = shape, original = original, surface = surface,
-	}
-	local wrapper = function(map, pos, angle, min_dist, successful)
-		if map ~= surface then error("lazy passage binder received a non-Surface map") end
-		binding.calls = binding.calls + 1
-		local passage = passages[binding.calls]
-		if not passage or passage.other then
-			error("lazy passage binder exceeded/unexpectedly linked its two-capsule budget")
-		end
-		return passage, shape
-	end
-	local token, replace_reason = Lazy.ReplaceEngineGlobal(
-		"SpawnUndergroundPassage", original, wrapper)
-	if not token then return nil, replace_reason end
-	binding.token = token
-	binding.wrapper = wrapper
-	SuperBigMap.State.lazy_underground_passage_binding = binding
-	return binding, nil
-end
-
-function Lazy.PublishGeneratedUnderground(map)
-	local current = Global("UndergroundMap")
-	if current and current ~= map then return false, "UndergroundMap already points elsewhere" end
-	if current == map then return true end
-	local token, reason = Lazy.ReplaceEngineGlobal("UndergroundMap", current, map)
-	if not token then return false, reason end
-	return Global("UndergroundMap") == map, Global("UndergroundMap") == map and nil
-		or "UndergroundMap callback publication was not visible"
-end
-
-function Lazy.ValidateCompletedPairs(surface, underground, descriptor)
-	local passages, reason = Lazy.FindSurfaceCapsules(surface, descriptor)
-	if not passages then return false, reason end
-	local count = 0
-	for index, passage in ipairs(passages) do
-		local other = passage.other
-		if not other or other.other ~= passage then
-			return false, "passage reciprocity failed at capsule " .. index
-		end
-		local other_map = type(other.GetMap) == "function" and SafeCall(other.GetMap, other) or nil
-		if other_map ~= underground then return false, "passage target map mismatch at capsule " .. index end
-		local sx, sy = PointXY(type(passage.GetPos) == "function" and passage:GetPos())
-		local ux, uy = PointXY(type(other.GetPos) == "function" and other:GetPos())
-		if sx ~= ux or sy ~= uy then return false, "passage coordinates differ at capsule " .. index end
-		count = count + 1
-	end
-	return count == 2, count == 2 and nil or "completed passage count is not two"
-end
-
-function Lazy.MaterializeTransaction(surface, descriptor, route, expected_owner, capability_debug)
-	local heartbeat = type(expected_owner) == "table" and expected_owner.diagnostic_heartbeat
-		or SuperBigMap.DiagnosticPhaseHeartbeat
-	heartbeat(surface, "lazy-materialization-transaction", "BEFORE", {
-		route = route,
-	})
-	if type(expected_owner) ~= "table"
-		or Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] ~= expected_owner
-		or expected_owner.descriptor ~= descriptor then
-		return nil, "materialization transaction entered without its private owner"
-	end
-	AppendMaterializationCapabilityDebug(capability_debug, "transaction-entry", {
-		owner_table = type(expected_owner),
-		owner_weak_identity = Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface]
-			== expected_owner,
-		lazy_table_current = SuperBigMap.LazyUndergroundFeasibility == Lazy,
-		descriptor_identity = expected_owner.descriptor == descriptor,
-	})
-	local reconstructed, reconstruct_error = Lazy.ReconstructRecipeValues(descriptor)
-	if not reconstructed then return nil, "recipe reconstruction failed: " .. tostring(reconstruct_error) end
-	heartbeat(surface, "lazy-recipe-reconstruction", "AFTER")
-	local params = reconstructed.params
-	heartbeat(surface, "lazy-passage-binding", "BEFORE")
-	local binding, bind_reason = Lazy.InstallPassageBinding(surface, descriptor)
-	if not binding then return nil, "passage binder install failed: " .. tostring(bind_reason) end
-	heartbeat(surface, "lazy-passage-binding", "AFTER")
-	local callback_count, callback_map = 0, nil
-	params.on_map_generated = function(map)
-		callback_count = callback_count + 1
-		callback_map = map
-		heartbeat(map, "lazy-native-on-map-generated", "BEFORE", {
-			callback_count = callback_count,
-		})
-		local published, reason = Lazy.PublishGeneratedUnderground(map)
-		heartbeat(map, "lazy-native-on-map-generated",
-			published and "AFTER" or "ERROR", { reason = reason })
-		if not published then error(reason) end
-	end
-	local State = SuperBigMap.State
-	State.pending_vanilla_underground_seed = {
-		seed = reconstructed.generator_seed,
-		surface = surface,
-		boundary = "v966_lazy_first_access_replay",
-		authority_tag = descriptor.authority_tag,
-	}
-	State.underground_seed_reservation_trace = {
-		boundary = "v966_lazy_first_access_replay",
-		reserved_seed = reconstructed.generator_seed,
-	}
-	local generate = Global("GenerateRandomMap")
-	heartbeat(surface, "lazy-native-GenerateRandomMap", "BEFORE", {
-		map_name = descriptor.map_name, map_slot = descriptor.map_slot,
-	})
-	local generated = type(generate) == "function"
-		and PackValues(pcall(generate, descriptor.map_name, descriptor.map_preset, params))
-		or { false, "GenerateRandomMap is unavailable", n = 2 }
-	heartbeat(callback_map or surface,
-		"lazy-native-GenerateRandomMap", generated[1] and "AFTER" or "ERROR", {
-		callback_count = callback_count, error = generated[1] and "" or generated[2],
-	})
-	heartbeat(callback_map or surface,
-		"lazy-passage-binding-restore", "BEFORE")
-	local restored = Lazy.RestoreTransientPassageBinding(binding)
-	heartbeat(callback_map or surface,
-		"lazy-passage-binding-restore", restored and "AFTER" or "ERROR")
-	State.pending_vanilla_underground_seed = nil
-	if not generated[1] then
-		return nil, "deferred GenerateRandomMap failed: " .. tostring(generated[2])
-	end
-	if not restored then return nil, "SpawnUndergroundPassage wrapper restoration failed" end
-	local maps = Global("Maps")
-	local underground = type(maps) == "table" and maps[descriptor.map_slot] or nil
-	if callback_count ~= 1 or callback_map ~= underground or Global("UndergroundMap") ~= underground then
-		return nil, "generated underground callback/publication cardinality mismatch"
-	end
-	if binding.calls ~= 2 then return nil, "stock passage binder call count is " .. binding.calls end
-	descriptor.generation_count = (tonumber(descriptor.generation_count) or 0) + 1
-	if descriptor.generation_count ~= 1 then return nil, "underground generated more than once" end
-	local report = surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(report) == "table" then
-		report.recipe_reconstruction_pending = false
-		report.recipe_reconstruction_exact = true
-		report.consumer_callback_publication_match = true
-		report.passage_binding_calls = binding.calls
-		report.shared_rng_isolation_proven = true
-		report.generation_count = descriptor.generation_count
-		report.materialization_route = tostring(route)
-	end
-	if not underground or not underground.mapdata
-		or underground.mapdata.Environment ~= "Underground" or not underground.City
-		or underground.SuperBigMapNativeGenerationComplete ~= true
-		or underground.SuperBigMapCityInitializationComplete ~= true then
-		return nil, "generated underground did not complete native/City lifecycle"
-	end
-	local owned_live, owned_phase, owned_reason =
-		Lazy.OwnedMaterializationInFlight(surface, descriptor, report)
-	if owned_live ~= true or owned_phase ~= "materialization-deferred-pipeline"
-		or Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] ~= expected_owner then
-		return nil, "materialization capability issuance failed: "
-			.. tostring(owned_reason or owned_phase or "owner identity drift")
-	end
-	-- GenerateRandomMap reloads mod modules while this old transaction closure is still active.
-	-- Never make the terrain helper rediscover ownership through the newly published module table:
-	-- issue a direct, unpersisted capability whose authorizer remains closed over this exact weak
-	-- owner.  The capability travels only down this synchronous call stack and is never copied onto
-	-- a map, report, descriptor, save, or global.
-	local capability = {
-		schema = MATERIALIZATION_CAPABILITY_SCHEMA,
-		phase = owned_phase,
-		attempt = descriptor.materialization_attempts,
-	}
-	local authorized_context = {
-		schema = MATERIALIZATION_CAPABILITY_SCHEMA,
-		phase = owned_phase,
-		surface = surface,
-		descriptor = descriptor,
-		report = report,
-		underground = underground,
-		debug = capability_debug,
-		owner_identity = true,
-		module_reloaded = SuperBigMap.LazyUndergroundFeasibility ~= Lazy,
-		deadline_started_ms = expected_owner.deadline_started_ms,
-		deadline_ms = expected_owner.deadline_ms,
-		diagnostic_heartbeat = expected_owner.diagnostic_heartbeat,
-	}
-	local authorize_depth, authorize_calls = 0, 0
-	capability.authorize = function(presented, expected_map)
-		if authorize_depth ~= 0 then
-			return false, nil, "capability authorizer re-entered"
-		end
-		authorize_depth = 1
-		authorize_calls = authorize_calls + 1
-		local function reject(reason)
-			authorize_depth = 0
-			return false, nil, reason
-		end
-		if presented ~= capability then
-			return reject("capability identity mismatch")
-		end
-		if expected_map ~= underground then
-			return reject("capability underground-map identity mismatch")
-		end
-		if Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] ~= expected_owner then
-			return reject("capability weak-owner identity lost")
-		end
-		if expected_owner.descriptor ~= descriptor or expected_owner.report ~= report then
-			return reject("capability owner payload identity drifted")
-		end
-		if type(expected_owner.deadline_started_ms) ~= "number"
-			or type(expected_owner.deadline_ms) ~= "number"
-			or expected_owner.deadline_ms - expected_owner.deadline_started_ms ~= 270000
-			or Lazy.Now() >= expected_owner.deadline_ms then
-			return reject("capability monotonic deadline is invalid or expired")
-		end
-		local authorized, phase, reason =
-			Lazy.OwnedMaterializationInFlight(surface, descriptor, report)
-		if authorized ~= true or phase ~= "materialization-deferred-pipeline" then
-			return reject(tostring(reason or phase or "owner rejected"))
-		end
-		local maps = Global("Maps")
-		if type(maps) ~= "table" or maps[descriptor.map_slot] ~= underground then
-			return reject("capability published-map identity drifted")
-		end
-		authorized_context.authorization_calls = authorize_calls
-		authorized_context.authorization_depth = authorize_depth
-		authorize_depth = 0
-		return true, authorized_context
-	end
-	AppendMaterializationCapabilityDebug(capability_debug, "before-deferred-pipeline", {
-		capability_type = type(capability),
-		authorize_type = type(capability.authorize),
-		phase = owned_phase,
-		owner_weak_identity = Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface]
-			== expected_owner,
-		lazy_table_current = SuperBigMap.LazyUndergroundFeasibility == Lazy,
-		current_owned_function_same = type(SuperBigMap.LazyUndergroundFeasibility) == "table"
-			and SuperBigMap.LazyUndergroundFeasibility.OwnedMaterializationInFlight
-				== Lazy.OwnedMaterializationInFlight,
-		generation_count = descriptor.generation_count,
-	})
-	underground.SuperBigMapLazyMaterializationCapabilityDebug = capability_debug
-	local pipeline = Lazy.RunDeferredPipeline
-	if type(pipeline) ~= "function" then return nil, "deferred underground pipeline is unavailable" end
-	heartbeat(underground, "lazy-deferred-underground-pipeline", "BEFORE", {
-		deadline_ms = authorized_context.deadline_ms,
-	})
-	local pipeline_ok, pipeline_reason = pipeline(underground, true, capability)
-	heartbeat(underground, "lazy-deferred-underground-pipeline",
-		pipeline_ok == true and "AFTER" or "ERROR", { reason = pipeline_reason })
-	AppendMaterializationCapabilityDebug(capability_debug, "after-deferred-pipeline", {
-		ok = pipeline_ok == true,
-		reason = tostring(pipeline_reason or ""),
-		owner_weak_identity = Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface]
-			== expected_owner,
-		descriptor_state = tostring(descriptor.state),
-	})
-	descriptor.materialization_passage_pair_ok =
-		underground.SuperBigMapUndergroundPassagePairOK == true
-	descriptor.materialization_enrichment_reachability_ok = nil
-	if type(report) == "table" then
-		report.materialization_passage_pair_ok = descriptor.materialization_passage_pair_ok
-		report.materialization_enrichment_reachability_ok = nil
-	end
-	if pipeline_ok ~= true then
-		return nil, "deferred underground completion failed: " .. tostring(pipeline_reason)
-	end
-	local passage_pad_z_certificate_exact =
-		type(descriptor.materialization_passage_pad_z_digest) == "number"
-		and descriptor.materialization_passage_pad_z_digest > 0
-		and tonumber(descriptor.materialization_passage_pad_z_certificates) == 2
-		and tonumber(report and report.materialization_passage_pad_z_certificates) == 2
-		and report.materialization_passage_pad_z_digest
-			== descriptor.materialization_passage_pad_z_digest
-		and tonumber(underground.SuperBigMapUndergroundPassagePadZCertificates) == 2
-		and underground.SuperBigMapUndergroundPassagePadZDigest
-			== descriptor.materialization_passage_pad_z_digest
-	if type(report) == "table" then
-		report.materialization_passage_pad_z_certificate_exact =
-			passage_pad_z_certificate_exact == true
-	end
-	if not passage_pad_z_certificate_exact then
-		return nil, "deferred underground completion omitted the exact passage-pad target-Z certificate"
-	end
-	if descriptor.materialization_passage_pair_ok ~= true then
-		return nil, "deferred underground core completion omitted its mandatory passage audit"
-	end
-	if underground.SuperBigMapUndergroundPrepared ~= true
-		or underground.SuperBigMapUndergroundStretchDone ~= true
-		or underground.SuperBigMapUndergroundStretchPending == true
-		or underground.SuperBigMapUndergroundStretchFailed then
-		return nil, "underground completion state is not authoritative"
-	end
-	local pairs_ok, pairs_reason = Lazy.ValidateCompletedPairs(surface, underground, descriptor)
-	if not pairs_ok then return nil, pairs_reason end
-	-- The physical map, paired entrances, and canonical gameplay grids are now complete while still
-	-- off-screen.  Publish a primitive, digest-bound enrichment plan, but do
-	-- not run it from native callbacks or module reloads.  The first external slot-2 request owns
-	-- that transaction under its loading/interaction cover.
-	local enrichment_required = cfg_bool(
-		"EXPANSION_STEP_13_CALCULATE_ENRICHMENT_ADDITIONS", false)
-	local modulus = 2147483647
-	local reserved_seed = tonumber(descriptor.reserved_seed)
-	local plan_digest = tonumber(descriptor.plan_digest)
-	local validation_z_digest = tonumber(descriptor.validation_z_digest)
-	if type(reserved_seed) ~= "number" or reserved_seed ~= reserved_seed
-		or reserved_seed ~= math.floor(reserved_seed)
-		or type(plan_digest) ~= "number" or plan_digest ~= plan_digest
-		or plan_digest ~= math.floor(plan_digest) or plan_digest <= 0
-		or type(validation_z_digest) ~= "number"
-		or validation_z_digest ~= validation_z_digest
-		or validation_z_digest ~= math.floor(validation_z_digest)
-		or validation_z_digest <= 0 then
-		return nil, "deferred underground enrichment plan inputs are invalid"
-	end
-	local enrichment_seed = (reserved_seed + plan_digest * 17
-		+ validation_z_digest * 31) % (modulus - 1) + 1
-	local enrichment_plan_id = table.concat({
-		"v" .. tostring(Lazy.ENRICHMENT_SCHEMA), tostring(descriptor.map_slot),
-		tostring(descriptor.reserved_seed), tostring(descriptor.plan_digest),
-		tostring(descriptor.validation_z_digest), tostring(enrichment_seed),
-	}, ":")
-	descriptor.enrichment_schema = Lazy.ENRICHMENT_SCHEMA
-	descriptor.enrichment_state = enrichment_required and "pending" or "complete"
-	descriptor.enrichment_plan_id = enrichment_plan_id
-	descriptor.enrichment_private_seed = enrichment_seed
-	descriptor.enrichment_first_trigger_kind = ""
-	descriptor.enrichment_trigger_calls = 0
-	descriptor.enrichment_transaction_attempts = 0
-	descriptor.enrichment_completion_count = enrichment_required and 0 or 1
-	descriptor.enrichment_failure = ""
-	underground.SuperBigMapUndergroundEnrichmentSchema = Lazy.ENRICHMENT_SCHEMA
-	underground.SuperBigMapUndergroundEnrichmentState = descriptor.enrichment_state
-	underground.SuperBigMapUndergroundEnrichmentPlanId = enrichment_plan_id
-	underground.SuperBigMapUndergroundEnrichmentPrivateSeed = enrichment_seed
-	underground.SuperBigMapUndergroundEnrichmentReachabilityOK =
-		enrichment_required and nil or true
-	if type(report) == "table" then
-		report.enrichment_schema = Lazy.ENRICHMENT_SCHEMA
-		report.enrichment_state = descriptor.enrichment_state
-		report.enrichment_plan_id = enrichment_plan_id
-		report.enrichment_private_seed = enrichment_seed
-		report.enrichment_pending_after_core = enrichment_required == true
-		report.enrichment_first_trigger_kind = ""
-		report.enrichment_trigger_calls = 0
-		report.enrichment_transaction_attempts = 0
-		report.enrichment_completion_count = descriptor.enrichment_completion_count
-	end
-	return underground, nil
-end
-
-function Lazy.Materialize(surface, route, diagnostic_heartbeat)
-	if Lazy.IMPLEMENTATION ~= true then return nil, "functional implementation is disabled" end
-	if diagnostic_heartbeat ~= nil and type(diagnostic_heartbeat) ~= "function" then
-		return nil, "diagnostic heartbeat capability is malformed"
-	end
-	surface = surface or Lazy.StateSurface()
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	if type(descriptor) ~= "table" or descriptor.implementation ~= true then
-		return nil, "lazy underground descriptor is unavailable"
-	end
-	if descriptor.state == "complete" then
-		local maps = Global("Maps")
-		return type(maps) == "table" and maps[descriptor.map_slot] or nil
-	end
-	if descriptor.state == "blocked" then return nil, descriptor.failure end
-	if descriptor.state == "generating" then
-		local wait_msg = Global("WaitMsg")
-		if type(wait_msg) == "function" then
-			wait_msg("SuperBigMapLazyUndergroundMaterializationDone", 300000)
-		end
-		if descriptor.state == "complete" then
-			local maps = Global("Maps")
-			return type(maps) == "table" and maps[descriptor.map_slot] or nil
-		end
-		return nil, descriptor.failure ~= "" and descriptor.failure
-			or "concurrent materialization did not complete"
-	end
-	if descriptor.state ~= "ready-for-first-access" then
-		return Lazy.MarkBlocked(surface, "first access observed state " .. tostring(descriptor.state))
-	end
-	if diagnostic_heartbeat and not diagnostic_heartbeat(surface,
-		"lazy-materialize-entry", "BEFORE", { route = route }) then
-		return Lazy.MarkBlocked(surface,
-			"required diagnostic materialize-entry heartbeat publication failed")
-	end
-	local ready_target = SuperBigMap.State.lazy_diagnostic_ready_target
-	if diagnostic_heartbeat and (type(ready_target) ~= "table"
-		or ready_target.surface ~= surface or ready_target.descriptor ~= descriptor
-		or ready_target.report ~= surface.SuperBigMapLazyUndergroundFeasibilityReport) then
-		return Lazy.MarkBlocked(surface,
-			"process-local ready target identity was lost before materialization")
-	end
-	if type(ready_target) == "table" and ready_target.surface == surface then
-		SuperBigMap.State.lazy_diagnostic_ready_target = nil
-	end
-	descriptor.materialization_attempts = (tonumber(descriptor.materialization_attempts) or 0) + 1
-	if descriptor.materialization_attempts ~= 1 then
-		return Lazy.MarkBlocked(surface, "lazy underground materialization attempted more than once")
-	end
-	descriptor.state = "generating"
-	local report = surface.SuperBigMapLazyUndergroundFeasibilityReport
-	if type(report) == "table" then
-		report.materialization_attempts = descriptor.materialization_attempts
-		report.materialization_route = tostring(route)
-		report.materialization_running = true
-	end
-	if type(report) ~= "table" then
-		return Lazy.MarkBlocked(surface, "lazy underground feasibility report is unavailable")
-	end
-	local capability_debug = {
-		schema = "smr.sbm.lazy-materialization-capability-debug.v1",
-		maximum_records = 8,
-		records = {},
-	}
-	report.materialization_capability_debug = capability_debug
-	AppendMaterializationCapabilityDebug(capability_debug, "before-owner-install", {
-		lazy_table_current = SuperBigMap.LazyUndergroundFeasibility == Lazy,
-		weak_owner_present = Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] ~= nil,
-		descriptor_state = tostring(descriptor.state),
-		attempt = descriptor.materialization_attempts,
-		route = report.materialization_route,
-	})
-	-- Process-local only: never copy this identity into a map/save. A reloaded `generating`
-	-- descriptor therefore remains indistinguishable from an interrupted transaction and blocks.
-	local owner = {
-		descriptor = descriptor,
-		report = report,
-		map_slot = descriptor.map_slot,
-		reserved_seed = descriptor.reserved_seed,
-		route = report.materialization_route,
-		attempt = descriptor.materialization_attempts,
-		diagnostic_heartbeat = diagnostic_heartbeat,
-	}
-	owner.deadline_started_ms = Lazy.Now()
-	owner.deadline_ms = owner.deadline_started_ms > 0
-		and owner.deadline_started_ms + 270000 or nil
-	if type(owner.deadline_ms) ~= "number" then
-		return Lazy.MarkBlocked(surface, "lazy materialization monotonic deadline is unavailable")
-	end
-	Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] = owner
-	AppendMaterializationCapabilityDebug(capability_debug, "owner-installed", {
-		owner_table = type(owner),
-		weak_owner_identity = Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] == owner,
-		descriptor_identity = owner.descriptor == descriptor,
-		report_identity = owner.report == report,
-	})
-	LoadingStep("lazy underground first-access materialization started", {
-		route = tostring(route), attempt = descriptor.materialization_attempts,
-		map_name = descriptor.map_name, reserved_seed = tostring(descriptor.reserved_seed),
-	}, surface)
-	local heartbeat = owner.diagnostic_heartbeat or SuperBigMap.DiagnosticPhaseHeartbeat
-	heartbeat(surface, "lazy-first-access-materialization", "BEFORE", {
-		deadline_ms = owner.deadline_ms, route = route,
-	})
-	local call_ok, underground, reason = pcall(
-		Lazy.MaterializeTransaction, surface, descriptor, route, owner, capability_debug)
-	heartbeat(underground or surface,
-		"lazy-first-access-materialization", call_ok and underground and "AFTER" or "ERROR", {
-		reason = call_ok and reason or underground,
-	})
-	if not call_ok or not underground then
-		local failure = call_ok and reason or underground
-		if descriptor.state ~= "blocked" then
-			Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] = nil
-			Lazy.MarkBlocked(surface, failure)
-		end
-	else
-		local owned_live, _, live_guard_failure =
-			Lazy.OwnedMaterializationInFlight(surface, descriptor, report)
-		if not owned_live then
-			-- A callback may already have blocked and cleared the weak owner. Never let a later
-			-- successful pcall regress that sticky failure back to `complete`.
-			if descriptor.state ~= "blocked" then
-				Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] = nil
-				Lazy.MarkBlocked(surface, "materialization ownership lost before publication: "
-					.. tostring(live_guard_failure or "unknown"))
-			end
-			underground = nil
-		else
-			descriptor.state = "complete"
-			descriptor.failure = ""
-			descriptor.failure_sticky = false
-			report = surface.SuperBigMapLazyUndergroundFeasibilityReport
-			report.materialization_complete = true
-			report.materialization_running = false
-			report.access_blocked = false
-			report.route_execution_coverage_proven = true
-			report.error = ""
-			report.descriptor_primitive = Lazy.PrimitiveTree(descriptor)
-			if report.descriptor_primitive ~= true then
-				Lazy.MarkBlocked(surface, "completed lazy descriptor is not primitive")
-				underground = nil
-			else
-				Lazy.LIVE_MATERIALIZATION_TRANSACTIONS[surface] = nil
-				LoadingStep("lazy underground first-access materialization complete", {
-					route = tostring(route), generation_count = descriptor.generation_count,
-					passages = 2, prepared = "true",
-				}, underground)
-			end
-		end
-	end
-	if type(report) == "table" and descriptor.state ~= "complete" then
-		report.materialization_running = false
-	end
-	local msg = Global("Msg")
-	if type(msg) == "function" then pcall(msg, "SuperBigMapLazyUndergroundMaterializationDone", surface) end
-	if descriptor.state ~= "complete" then return nil, descriptor.failure end
-	return underground, nil
-end
-
-function Lazy.EnsureUndergroundFirstLoadReady(trigger_kind, surface, underground,
-	diagnostic_heartbeat)
-	if Lazy.IMPLEMENTATION ~= true then return false, "functional implementation is disabled" end
-	local allowed_trigger = trigger_kind == "view-switch"
-		or trigger_kind == "elevator-transfer"
-		or trigger_kind == "authorized-map-load"
-	if not allowed_trigger then return false, "unauthorized underground first-load trigger" end
-	surface = surface or Lazy.StateSurface()
-	local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-	local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-	local maps = Global("Maps")
-	underground = underground or (type(maps) == "table" and maps[2] or nil)
-	if type(descriptor) ~= "table" or type(report) ~= "table"
-		or descriptor.state == "blocked" then
-		return false, type(descriptor) == "table" and descriptor.failure
-			or "lazy underground first-load state is unavailable"
-	end
-	if descriptor.state ~= "complete" or not underground
-		or underground ~= (type(maps) == "table" and maps[descriptor.map_slot] or nil)
-		or underground.SuperBigMapUndergroundPrepared ~= true
-		or underground.SuperBigMapUndergroundStretchDone ~= true
-		or descriptor.materialization_passage_pair_ok ~= true then
-		return Lazy.MarkBlocked(surface,
-			"underground enrichment trigger observed an incomplete core transaction")
-	end
-	if descriptor.enrichment_state == "complete" then
-		if underground.SuperBigMapUndergroundEnrichmentState == "complete"
-			and underground.SuperBigMapUndergroundEnrichmentReachabilityOK == true
-			and tonumber(descriptor.enrichment_completion_count) == 1 then
-			return true, "underground enrichment was already complete"
-		end
-		return Lazy.MarkBlocked(surface,
-			"completed underground enrichment certificate drifted")
-	end
-	if descriptor.enrichment_state ~= "pending" then
-		return Lazy.MarkBlocked(surface,
-			"underground enrichment trigger observed state "
-				.. tostring(descriptor.enrichment_state))
-	end
-	local plan_exact = descriptor.enrichment_schema == Lazy.ENRICHMENT_SCHEMA
-		and type(descriptor.enrichment_plan_id) == "string"
-		and descriptor.enrichment_plan_id ~= ""
-		and descriptor.enrichment_plan_id
-			== underground.SuperBigMapUndergroundEnrichmentPlanId
-		and descriptor.enrichment_private_seed
-			== underground.SuperBigMapUndergroundEnrichmentPrivateSeed
-		and type(descriptor.enrichment_private_seed) == "number"
-		and descriptor.enrichment_private_seed == math.floor(descriptor.enrichment_private_seed)
-		and descriptor.enrichment_private_seed > 0
-		and descriptor.enrichment_private_seed < 2147483647
-		and underground.SuperBigMapUndergroundEnrichmentState == "pending"
-		and underground.SuperBigMapUndergroundWonderGameInitDeferredForEnrichment == true
-		and tonumber(descriptor.enrichment_completion_count) == 0
-		and tostring(descriptor.enrichment_failure or "") == ""
-	if not plan_exact then
-		return Lazy.MarkBlocked(surface,
-			"underground enrichment plan identity/certificate is invalid")
-	end
-	descriptor.enrichment_trigger_calls =
-		(tonumber(descriptor.enrichment_trigger_calls) or 0) + 1
-	report.enrichment_trigger_calls = descriptor.enrichment_trigger_calls
-	if descriptor.enrichment_first_trigger_kind == "" then
-		descriptor.enrichment_first_trigger_kind = trigger_kind
-		report.enrichment_first_trigger_kind = trigger_kind
-		report.enrichment_first_trigger_sequence = descriptor.enrichment_trigger_calls
-	elseif descriptor.enrichment_first_trigger_kind ~= trigger_kind
-		and Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface] == nil then
-		-- A later route is a normal no-op after completion, but a fresh owner must never rewrite the
-		-- exact persisted first-trigger identity while work is still pending.
-		report.enrichment_join_trigger_kind = trigger_kind
-	end
-	local live_owner = Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface]
-	if type(live_owner) == "table" then
-		if live_owner.descriptor ~= descriptor or live_owner.underground ~= underground
-			or live_owner.plan_id ~= descriptor.enrichment_plan_id then
-			return Lazy.MarkBlocked(surface, "live enrichment owner identity drifted")
-		end
-		local wait_msg = Global("WaitMsg")
-		if type(wait_msg) ~= "function" then
-			return Lazy.MarkBlocked(surface, "concurrent enrichment cannot join without WaitMsg")
-		end
-		wait_msg("SuperBigMapLazyUndergroundEnrichmentDone", 300000)
-		if descriptor.enrichment_state == "complete"
-			and underground.SuperBigMapUndergroundEnrichmentState == "complete" then
-			return true, "joined completed underground enrichment"
-		end
-		return false, descriptor.failure ~= "" and descriptor.failure
-			or "concurrent underground enrichment did not complete"
-	end
-	local attempts = (tonumber(descriptor.enrichment_transaction_attempts) or 0) + 1
-	if attempts > 2 then
-		return Lazy.MarkBlocked(surface,
-			"underground enrichment exceeded its one save/load resume")
-	end
-	descriptor.enrichment_transaction_attempts = attempts
-	report.enrichment_transaction_attempts = attempts
-	report.enrichment_running = true
-	report.enrichment_state = "pending"
-	local owner = {
-		descriptor = descriptor, report = report, underground = underground,
-		plan_id = descriptor.enrichment_plan_id, attempt = attempts,
-		trigger_kind = descriptor.enrichment_first_trigger_kind,
-	}
-	local enrichment_capability = {
-		schema = "smr.sbm.lazy-underground-enrichment-capability.v1",
-	}
-	enrichment_capability.authorize = function(presented, expected_map, expected_plan)
-		if presented ~= enrichment_capability
-			or Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface] ~= owner
-			or owner.descriptor ~= descriptor or owner.report ~= report
-			or expected_map ~= underground or owner.underground ~= underground
-			or expected_plan ~= descriptor.enrichment_plan_id
-			or owner.plan_id ~= descriptor.enrichment_plan_id
-			or descriptor.enrichment_state ~= "pending" then
-			return false
-		end
-		return true, owner
-	end
-	owner.capability = enrichment_capability
-	Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface] = owner
-	local runner = Lazy.RunDeferredEnrichment
-	local call_ok, completed, result
-	if type(runner) == "function" then
-		call_ok, completed, result = pcall(runner, underground, {
-			capability = enrichment_capability,
-			plan_id = descriptor.enrichment_plan_id,
-			private_seed = descriptor.enrichment_private_seed,
-			trigger_kind = descriptor.enrichment_first_trigger_kind,
-			attempt = attempts, duration_ms = 180000, phase_duration_ms = 60000,
-			maximum_candidates = 256, maximum_validations = 2048,
-			maximum_expensive_validations_per_deficit = 64,
-			progress_batch = 16,
-			diagnostic_heartbeat = diagnostic_heartbeat,
-		})
-	else
-		call_ok, completed, result = false,
-			"deferred enrichment runner is unavailable", nil
-	end
-	if Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface] ~= owner then
-		if descriptor.state == "blocked" and descriptor.failure_sticky == true then
-			return false, descriptor.failure
-		end
-		return Lazy.MarkBlocked(surface, "underground enrichment owner was lost before publication")
-	end
-	Lazy.LIVE_ENRICHMENT_TRANSACTIONS[surface] = nil
-	local success = call_ok and completed == true and type(result) == "table"
-		and result.plan_id == descriptor.enrichment_plan_id
-		and result.final_audit_ok == true
-		and underground.SuperBigMapUndergroundEnrichmentReachabilityOK == true
-	if not success then
-		local reason = call_ok and (type(result) == "table" and result.error or result)
-			or completed
-		underground.SuperBigMapUndergroundEnrichmentState = "failed"
-		if type(result) == "table" then
-			underground.SuperBigMapUndergroundEnrichmentBoundedStats = result
-			report.enrichment_result = result
-		end
-		report.enrichment_running = false
-		report.enrichment_failure = tostring(reason or "deferred enrichment failed")
-		local blocked, blocked_reason = Lazy.MarkBlocked(surface,
-			"deferred underground enrichment failed: " .. report.enrichment_failure)
-		local msg = Global("Msg")
-		if type(msg) == "function" then
-			pcall(msg, "SuperBigMapLazyUndergroundEnrichmentDone", surface)
-		end
-		return blocked, blocked_reason
-	end
-	descriptor.enrichment_state = "complete"
-	descriptor.enrichment_completion_count = 1
-	descriptor.enrichment_failure = ""
-	descriptor.materialization_enrichment_reachability_ok = true
-	underground.SuperBigMapUndergroundEnrichmentState = "complete"
-	underground.SuperBigMapUndergroundEnrichmentReachabilityOK = true
-	report.enrichment_state = "complete"
-	report.enrichment_running = false
-	report.enrichment_complete = true
-	report.enrichment_completion_count = 1
-	report.enrichment_failure = ""
-	report.enrichment_result = result
-	report.materialization_enrichment_reachability_ok = true
-	report.descriptor_primitive = Lazy.PrimitiveTree(descriptor)
-	if report.descriptor_primitive ~= true then
-		return Lazy.MarkBlocked(surface,
-			"completed underground enrichment descriptor is not primitive")
-	end
-	local msg = Global("Msg")
-	if type(msg) == "function" then
-		pcall(msg, "SuperBigMapLazyUndergroundEnrichmentDone", surface)
-	end
-	return true, result
-end
-
-function Lazy.ShowAccessFailure(reason)
-	local create_box = Global("CreateMessageBox")
-	if type(create_box) ~= "function" then return end
-	local untranslated = Global("Untranslated")
-	local wrap = type(untranslated) == "function" and untranslated or function(value) return value end
-	pcall(create_box, nil, wrap("Super Big Map"), wrap(
-		"The underground could not be generated safely, so access remains blocked."
-		.. "\n\n" .. tostring(reason or "Unknown error")))
-end
-
-function Lazy.MaterializeWithForegroundCover(route)
-	-- Both construction entry points reach this from the UI/input thread
-	-- (terminal -> XDesktop -> Construction -> ConstructionController.Activate or
-	-- ElevatorBase.PlaceConstructionSite). LoadingScreenOpen asserts off a real-time thread
-	-- ("The loading screen requires a real time thread") and Lazy.Materialize waits on
-	-- WaitMsg, which cannot yield there either. Run the whole transaction on a real-time
-	-- thread and report not-ready for this attempt: the cover is visible while it runs and the
-	-- next placement finds the underground materialized.
-	local is_real_time = Global("IsRealTimeThread")
-	local ok_realtime, in_realtime = false, false
-	if type(is_real_time) == "function" then
-		ok_realtime, in_realtime = pcall(is_real_time)
-	end
-	if not (ok_realtime and in_realtime == true) then
-		local create_thread = Global("CreateRealTimeThread")
-		if type(create_thread) == "function"
-			and Lazy.deferred_foreground_materialize ~= true then
-			Lazy.deferred_foreground_materialize = true
-			create_thread(function()
-				pcall(Lazy.MaterializeWithForegroundCover,
-					tostring(route or "unknown") .. "-deferred")
-				Lazy.deferred_foreground_materialize = nil
-			end)
-		end
-		return nil, "underground generation started off the input thread"
-	end
-	-- TEMPORARY problem dump at first access (remove with Code/sbm_problem_dump.lua).
-	do
-		local dump = SuperBigMap.ProblemDump
-		if dump and type(dump.Run) == "function" then
-			SafeCall(dump.Run, "first-access:" .. tostring(route or "?"), Lazy.StateSurface())
-		end
-	end
-	local surface = Lazy.StateSurface()
-	local begin_cover = SuperBigMap.ExpansionLoadingBegin
-	local end_cover = SuperBigMap.ExpansionLoadingEnd
-	local started, visible = false, false
-	if type(begin_cover) == "function" then
-		local call_ok, result = pcall(begin_cover, "underground")
-		started, visible = call_ok, call_ok and result == true
-	end
-	local fallback_id = "idSuperBigMapLazyUndergroundFirstAccess"
-	local fallback_open = false
-	local open_screen = Global("LoadingScreenOpen")
-	local close_screen = Global("LoadingScreenClose")
-	-- ExpansionLoadingBegin reports only whether its dialog was visible on the first
-	-- synchronous attempt. Its watcher presents it a frame or two later, because
-	-- EnsureUndergroundBackdrop waits for two rendered frames and this thread has drawn none
-	-- yet. Opening the engine fallback immediately therefore left the engine artwork - mission
-	-- text, sponsor, Close - showing through underneath the mod cover for the whole
-	-- generation. Give the cover its frames first and only fall back if it never appears.
-	if not visible and started then
-		local sleep = Global("Sleep")
-		local cover_visible = SuperBigMap.ExpansionLoadingVisible
-		if type(sleep) == "function" and type(cover_visible) == "function" then
-			for _ = 1, 20 do
-				if not pcall(sleep, 30) then break end
-				local ok_visible, shown = pcall(cover_visible)
-				if ok_visible and shown == true then
-					visible = true
-					break
-				end
-			end
-		end
-	end
-	if not visible and type(open_screen) == "function" then
-		fallback_open = pcall(open_screen, fallback_id, 2)
-	end
-	SetLoadingPhase("Generating the underground map for first access")
-	local underground, reason = Lazy.Materialize(surface, route)
-	if underground then
-		local ready, enrichment_result = Lazy.EnsureUndergroundFirstLoadReady(
-			"authorized-map-load", surface, underground)
-		if ready ~= true then
-			underground, reason = nil, enrichment_result
-		end
-	end
-	if fallback_open and type(close_screen) == "function" then
-		pcall(close_screen, fallback_id, 2)
-	end
-	if started and type(end_cover) == "function" then pcall(end_cover, true) end
-	if not underground then Lazy.ShowAccessFailure(reason) end
-	return underground, reason
-end
-
-function Lazy.RestoreConstructionRoutePatches()
-	local State = SuperBigMap.State
-	local patches = State.lazy_underground_construction_patches
-	local exact = true
-	if type(patches) == "table" then
-		for index = #patches, 1, -1 do
-			local patch = patches[index]
-			local current = patch.target and patch.target[patch.method] or nil
-			if current == patch.original then
-				-- A prior partial teardown already restored this method.
-			elseif current == patch.wrapper then
-				local write_ok = pcall(function()
-					patch.target[patch.method] = patch.original
-				end)
-				exact = write_ok and patch.target[patch.method] == patch.original and exact
-			else
-				exact = false
-			end
-		end
-	end
-	if exact then
-		State.lazy_underground_construction_patches = nil
-		State.lazy_underground_construction_patch_version = nil
-	end
-	return exact
-end
-
-function Lazy.RestoreTransientPassageBinding(expected_binding)
-	local State = SuperBigMap.State
-	local binding = State.lazy_underground_passage_binding
-	if type(binding) ~= "table" then return expected_binding == nil end
-	if expected_binding ~= nil and binding ~= expected_binding then return false end
-	local restored = Lazy.RestoreEngineGlobal(binding.token)
-	if restored and State.lazy_underground_passage_binding == binding then
-		State.lazy_underground_passage_binding = nil
-	else
-		restored = false
-	end
-	return restored
-end
-
-function Lazy.RestoreRuntimeState(reason)
-	local State = SuperBigMap.State
-	local binding_ok = Lazy.RestoreTransientPassageBinding()
-	local globals_ok = Lazy.RestorePendingEngineGlobals()
-	local construction_ok = Lazy.RestoreConstructionRoutePatches()
-	local exact = binding_ok and globals_ok and construction_ok
-	if exact then
-		State.lazy_underground_runtime_restore_error = nil
-	elseif type(reason) == "string" then
-		State.lazy_underground_runtime_restore_error = reason
-	end
-	return exact
-end
-
-function Lazy.PatchConstructionRoutes()
-	if Lazy.IMPLEMENTATION ~= true then return false end
-	local State = SuperBigMap.State
-	local installed = State.lazy_underground_construction_patches
-	if State.lazy_underground_construction_patch_version == GENERATOR_PATCH_VERSION
-		and type(installed) == "table" and #installed == 2 then
-		local intact = true
-		for _, patch in ipairs(installed) do
-			intact = intact and patch.target[patch.method] == patch.wrapper
-		end
-		if intact then return true end
-	end
-	if not Lazy.RestoreConstructionRoutePatches() then return false end
-	local patches = {}
-	local controller = Engine.ClassTable("ConstructionController")
-	local activate = controller and controller.Activate
-	if type(activate) == "function" then
-		local wrapper = function(self, template, ...)
-			local pending = tostring(template) == "Elevator" and Lazy.PendingForSlot(2)
-			if pending then
-				local underground = Lazy.MaterializeWithForegroundCover("construction-activate")
-				if not underground then return false end
-			end
-			return activate(self, template, ...)
-		end
-		controller.Activate = wrapper
-		patches[#patches + 1] = {
-			target = controller, method = "Activate", original = activate, wrapper = wrapper,
-		}
-	end
-	local elevator = Engine.ClassTable("ElevatorBase")
-	local place_site = elevator and elevator.PlaceConstructionSite
-	if type(place_site) == "function" then
-		local wrapper = function(self, city, class_name, position, angle, params,
-			no_block_pass, no_flatten)
-			local map = city and type(city.GetMap) == "function" and SafeCall(city.GetMap, city) or nil
-			local passage = map and type(map.MapFindNearest) == "function"
-				and SafeCall(map.MapFindNearest, map, position, "map",
-					"SurfacePassageBase", "UndergroundPassageBase") or nil
-			local pending = Lazy.PendingForElevator(passage)
-			if pending then
-				local underground = Lazy.MaterializeWithForegroundCover(
-					"elevator-place-construction-site")
-				if not underground then return false end
-			end
-			-- Only now may stock evaluate passage.other:GetMap().
-			if tonumber(passage and passage.SuperBigMapLazyUndergroundCapsuleIndex)
-				and not passage.other then
-				Lazy.ShowAccessFailure("the lazy passage pair is not linked")
-				return false
-			end
-			return place_site(self, city, class_name, position, angle, params,
-				no_block_pass, no_flatten)
-		end
-		elevator.PlaceConstructionSite = wrapper
-		patches[#patches + 1] = {
-			target = elevator, method = "PlaceConstructionSite", original = place_site,
-			wrapper = wrapper,
-		}
-	end
-	State.lazy_underground_construction_patches = patches
-	State.lazy_underground_construction_patch_version = GENERATOR_PATCH_VERSION
-	return #patches == 2
-end
-
-	-- Keep teardown callable even after a config-off reload stops constructing this helper table.
-	-- The callback and every unresolved engine token live in process-stable State until exact cleanup.
-	SuperBigMap.State.lazy_underground_runtime_restore = Lazy.RestoreRuntimeState
-	SuperBigMap.LazyUndergroundFeasibility = Lazy
-end
-
 local function PatchAdditionalMapSeedReservation()
 	local State = SuperBigMap.State
 	local generator_class = Global("RandomMapGenerator")
@@ -14012,11 +9499,7 @@ local function PatchAdditionalMapSeedReservation()
 			rawset(env, name, nil)
 			local read_ok, value = pcall(function() return env[name] end)
 			rawset(env, name, direct)
-			-- `false` is the committed lazy GenerateNextMap suppression value. Preserve it as a
-			-- successful read; the compact and/or idiom collapses false to nil, which makes the
-			-- transaction misclassify a successful inherited write and prevents exact rollback.
-			if read_ok then return value end
-			return nil
+			return read_ok and value or nil
 		end
 		local function write(name, value)
 			local direct = rawget(env, name)
@@ -14113,7 +9596,7 @@ local function PatchAdditionalMapSeedReservation()
 
 	local additional_wrapper = function(...)
 		local map = Global("CurrentMap")
-		local environment = map and map.mapdata and map.mapdata.Environment
+		local environment = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 		local grid = SuperBigMap.SectorGrid
 		local expanded = map and type(grid) == "table" and type(grid.IsModMap) == "function"
 			and grid.IsModMap(map) == true
@@ -14171,64 +9654,6 @@ local function PatchAdditionalMapSeedReservation()
 		local pending = State.pending_vanilla_underground_seed
 		if pending then
 			local next_map = Global("GenerateNextMap")
-			if type(next_map) == "table" and next_map.map_slot == 2
-				and (cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-					or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false)) then
-				local lazy = SuperBigMap.LazyUndergroundFeasibility
-				local capture_ok, capture_result, capture_report = pcall(
-					lazy and lazy.Capture, map, pending, next_map)
-				if not capture_ok and map then
-					map.SuperBigMapLazyUndergroundDescriptor = false
-					map.SuperBigMapLazyUndergroundFeasibilityReport = {
-						schema = lazy and lazy.SCHEMA or 1,
-						requested = true, used = false, shadow_only = true,
-						literal_v964_continues = true, suppression_used = false,
-						error = "feasibility capture raised: " .. tostring(capture_result),
-						enablement_ready = false,
-					}
-				elseif capture_ok and capture_result ~= true and type(capture_report) == "table" then
-					-- The report was already published by the helper. Literal generation proceeds.
-					capture_report.literal_v964_continues = true
-					capture_report.suppression_used = false
-				elseif capture_ok and capture_result == true and lazy and lazy.IMPLEMENTATION == true then
-					-- This is the only commit point. Before it, every validation error leaves the literal
-					-- v964 GenerateNextMap table untouched. After it, failures are sticky/blocked and never
-					-- try to regenerate eagerly over a persisted lazy descriptor.
-					local suppress_ok, suppressed, suppress_reason = pcall(
-						lazy.SuppressGenerateNextMap, map, next_map)
-					if not suppress_ok or suppressed ~= true then
-						local report = map and map.SuperBigMapLazyUndergroundFeasibilityReport
-						local descriptor = map and map.SuperBigMapLazyUndergroundDescriptor
-						local rollback_incomplete = type(descriptor) == "table"
-							and descriptor.suppression_rollback_incomplete == true
-						if rollback_incomplete then
-							-- ReplaceEngineGlobal proved that at least one owner may still publish false.
-							-- Never relabel this as the literal eager path; capsule finalization keeps T1
-							-- blocked while the stable restore token remains available for teardown retry.
-							if type(report) == "table" then
-								report.literal_v964_continues = false
-								report.suppression_committed = true
-								report.enablement_ready = false
-							end
-						else
-							if type(report) == "table" then
-								report.literal_v964_continues = true
-								report.suppression_used = false
-								report.suppression_committed = false
-								report.enablement_ready = false
-								report.error = "precommit suppression failed: "
-									.. tostring(suppress_ok and suppress_reason or suppressed)
-							end
-							if type(descriptor) == "table" then
-								descriptor.state = "fallback-eager-after-precommit-failure"
-								descriptor.literal_v964_continues = true
-								descriptor.suppression_used = false
-								descriptor.suppression_committed = false
-							end
-						end
-					end
-				end
-			end
 			if type(next_map) ~= "table" or next_map.map_slot ~= 2 then
 				State.pending_vanilla_underground_seed = nil
 				State.underground_seed_reservation_trace = nil
@@ -14241,7 +9666,7 @@ local function PatchAdditionalMapSeedReservation()
 		local pending = State.pending_vanilla_underground_seed
 		local map_data_table = Global("MapData")
 		local map_data = type(map_data_table) == "table" and map_data_table[map_name] or nil
-		local environment = map_data and map_data.Environment
+		local environment = map_data and Engine.MapDataEnvironment(map_data)
 		if environment ~= "Underground" then
 			return original_fill(gen, map_name, params)
 		end
@@ -14283,32 +9708,10 @@ local function PatchAdditionalMapSeedReservation()
 		trace.consumer_status = "pending_injected"
 		local previous_randomize = map_data.map_randomizeseed
 		map_data.map_randomizeseed = false
-		local consumer_randomize_forced = map_data.map_randomizeseed == false
 		State.pending_vanilla_underground_seed = nil
 		local results = PackValues(pcall(original_fill, gen, map_name, seeded_params))
 		map_data.map_randomizeseed = previous_randomize
 		trace.consumer_seed = gen and gen.Seed
-		if cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-			or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false) then
-			local surface = Global("MainMap")
-			local descriptor = surface and surface.SuperBigMapLazyUndergroundDescriptor
-			local report = surface and surface.SuperBigMapLazyUndergroundFeasibilityReport
-			if type(descriptor) == "table" and type(report) == "table" then
-				local recipe = type(descriptor.recipe) == "table" and descriptor.recipe or nil
-				report.consumer_map_name = tostring(map_name or "")
-				report.consumer_seed = tonumber(trace.consumer_seed) or 0
-				report.consumer_seed_match = report.consumer_seed == descriptor.reserved_seed
-				report.consumer_map_match = report.consumer_map_name == descriptor.map_name
-				report.consumer_fill_randomize_forced = consumer_randomize_forced
-				report.consumer_generator_seed_recipe_match = type(recipe) == "table"
-					and type(recipe.generator_seed) == "table"
-					and report.consumer_seed == recipe.generator_seed.value
-				report.literal_fill_completed = results[1] == true
-				descriptor.shadow_consumer_seed = report.consumer_seed
-				descriptor.shadow_consumer_seed_match = report.consumer_seed_match
-				descriptor.shadow_consumer_map_match = report.consumer_map_match
-			end
-		end
 		SuperBigMap.TraceUndergroundSeedReservation("CONSUMER", {
 			boundary = tostring(trace.boundary),
 			reserved_seed = tostring(trace.reserved_seed),
@@ -14425,7 +9828,7 @@ function SuperBigMap.PatchDeferredBreakthroughAnomalyInitialization()
 		local desired = map and tonumber(map.SuperBigMapDesiredWidthTiles)
 		local source = map and (tonumber(map.SuperBigMapSourceWidthTiles)
 			or tonumber(map.SuperBigMapGeneratorWidthTiles))
-		local expanded_surface = mapdata and mapdata.Environment == "Surface"
+		local expanded_surface = mapdata and Engine.MapDataEnvironment(mapdata) == "Surface"
 			and desired and source and desired > source
 		local deposits = SuperBigMap.DepositRules
 		local has_staged = false
@@ -14456,6 +9859,9 @@ function SuperBigMap.FinalizeDeferredBreakthroughAnomalyInitialization(map, reas
 	-- of the one shipped call - instance-field shadows reach the engine's Lua callers, rawset(_G, ...)
 	-- does not - so the prune replays vanilla's decision instead of re-deriving it. The SET handed over
 	-- stays exactly what the real query would return; only the ORDER is vanilla's.
+	-- Current game builds additionally sort this list by handle before shuffling.
+	-- Recreated handles are not native identities: replay that one sort against
+	-- captured source handles, without changing live handles or any random draw.
 	local function InstallStagedBreakthroughOrder(map, city)
 		local stats = { staged = 0, live = 0, resolved = 0, missing = 0, extra = 0, applied = false }
 		local function noop() end
@@ -14480,7 +9886,7 @@ function SuperBigMap.FinalizeDeferredBreakthroughAnomalyInitialization(map, reas
 				if index[key] == nil then index[key] = marker end
 			end
 		end
-		local ordered, taken = {}, {}
+		local ordered, taken, source_handles = {}, {}, {}
 		for i = 1, #order do
 			local record = order[i] or {}
 			local key = tostring(record.class) .. ":" .. tostring(record.source_x)
@@ -14488,6 +9894,7 @@ function SuperBigMap.FinalizeDeferredBreakthroughAnomalyInitialization(map, reas
 			local marker = index[key]
 			if marker and not taken[marker] then
 				taken[marker] = true
+				source_handles[marker] = record.source_handle
 				ordered[#ordered + 1] = marker
 				stats.resolved = stats.resolved + 1
 			else
@@ -14502,23 +9909,59 @@ function SuperBigMap.FinalizeDeferredBreakthroughAnomalyInitialization(map, reas
 		end
 		local real_map_get = city.MapGet
 		local saved = rawget(city, "MapGet")
+		local table_lib = Global("table") or table
+		local real_sort = table_lib.sortby_field
+		local sort_target, sort_wrapper
 		local restored = false
-		local function restore()
+		local function restore_map_get()
 			if restored then return end
 			restored = true
 			rawset(city, "MapGet", saved)
+		end
+		local function restore()
+			restore_map_get()
+			if sort_wrapper and table_lib.sortby_field == sort_wrapper then
+				table_lib.sortby_field = real_sort
+			end
+		end
+		if type(real_sort) == "function" then
+			sort_wrapper = function(array, field, ...)
+				if array ~= sort_target or field ~= "handle" then
+					return real_sort(array, field, ...)
+				end
+				-- Only the exact query result qualifies; every native identity must
+				-- resolve. A changed/missing record is an error, never a new shuffle.
+				table_lib.sortby_field = real_sort
+				local keys, seen_handles = {}, {}
+				for i = 1, #array do
+					local handle = source_handles[array[i]]
+					if type(handle) ~= "number" or seen_handles[handle] then
+						stats.error = "native breakthrough sort has missing or duplicate source handles"
+						error(stats.error)
+						return
+					end
+					seen_handles[handle] = true
+					keys[i] = { handle = handle, marker = array[i] }
+				end
+				local result = real_sort(keys, field, ...)
+				for i = 1, #keys do array[i] = keys[i].marker end
+				stats.handle_sort_applied = true
+				return result == keys and array or result
+			end
+			table_lib.sortby_field = sort_wrapper
 		end
 		rawset(city, "MapGet", function(self, ...)
 			local area, class, filter = ...
 			if area == "map" and class == "SubsurfaceAnomalyMarker" and type(filter) == "function" then
 				-- One shot: the shipped method asks exactly once, at its first line.
-				restore()
+				restore_map_get()
 				local result = {}
 				for i = 1, #ordered do
 					local marker = ordered[i]
 					local ok_filter, keep = pcall(filter, marker)
 					if ok_filter and keep then result[#result + 1] = marker end
 				end
+				sort_target = result
 				return result
 			end
 			return real_map_get(self, ...)
@@ -14554,8 +9997,9 @@ function SuperBigMap.FinalizeDeferredBreakthroughAnomalyInitialization(map, reas
 	map.SuperBigMapBreakthroughStagedOrderMissing = order_stats.missing
 	map.SuperBigMapBreakthroughStagedOrderExtra = order_stats.extra
 	map.SuperBigMapBreakthroughStagedOrderApplied = order_stats.applied
-	if not ok then
-		return false, { error = tostring(init_error), before = before }
+	map.SuperBigMapBreakthroughNativeHandleSortApplied = order_stats.handle_sort_applied or false
+	if not ok or order_stats.error then
+		return false, { error = order_stats.error or tostring(init_error), before = before }
 	end
 	local after = count_breakthrough_markers()
 	map.SuperBigMapBreakthroughInitializationDeferred = nil
@@ -14592,6 +10036,60 @@ local function PatchRandomMapGenerator()
 	end
 
 	local State = SuperBigMap.State
+	-- One predicate for "this DoGenerate belongs to an expansion transaction" (surface
+	-- source backing, underground source view, and the expanded maps themselves).
+	local function IsExpansionGeneration(map)
+		local mapdata = map and map.mapdata
+		return map and (
+			map.SuperBigMapExpansionPending == true
+				or map.SuperBigMapVanillaSourceMigration == true
+			or map.SuperBigMapDesiredWidthTiles ~= nil)
+			or type(mapdata) == "table" and (
+				mapdata.SuperBigMapOriginalWidthTiles ~= nil
+				or mapdata.SuperBigMapSourceWidthTiles ~= nil)
+			or State.vanilla_source_migration_active == true
+	end
+
+	-- Vanilla DoGenerate ends by deleting every PrefabObj helper (PrefabMarker, PrefabDecorMarker,
+	-- ...) unless `Platform.debug and Platform.desktop`; that debug branch instead keeps them with
+	-- gofPermanent cleared (Lua/RandomMap/RandomMapGenerator.lua). The expansion's decor top-ups
+	-- read those markers after generation, so in release builds they found no sites and placed
+	-- nothing. For expansion generations in release builds only, reproduce the debug branch that
+	-- every harness run was measured and qualified with: vanilla skips the deletion (temporary
+	-- class-level leave_on_map), then gofPermanent is cleared exactly as the debug branch does.
+	-- Helpers that are really leave_on_map (PrefabFeature) keep their stock treatment.
+	local function CallDoGenerateKeepingPrefabMarkers(map, call, ...)
+		local platform = Global("Platform")
+		local classes, descendants = Global("g_Classes"), Global("ClassDescendantsList")
+		local const_tbl = Global("const")
+		if type(platform) ~= "table" or (platform.debug and platform.desktop)
+			or type(classes) ~= "table" or type(classes.PrefabObj) ~= "table" then
+			return call(...)
+		end
+		local names = { "PrefabObj" }
+		if type(descendants) == "function" then
+			for _, name in ipairs(descendants("PrefabObj") or {}) do names[#names + 1] = name end
+		end
+		local changed = {}
+		for _, name in ipairs(names) do
+			local class = classes[name]
+			if type(class) == "table" and not class.leave_on_map then
+				changed[#changed + 1] = { class = class, raw = rawget(class, "leave_on_map") }
+				class.leave_on_map = true
+			end
+		end
+		local results = PackValues(pcall(call, ...))
+		for _, entry in ipairs(changed) do rawset(entry.class, "leave_on_map", entry.raw) end
+		if not results[1] then error(results[2], 0) end
+		local permanent = type(const_tbl) == "table" and const_tbl.gofPermanent
+		if permanent and type(map) == "table" and type(map.MapForEach) == "function" then
+			map:MapForEach("map", "PrefabObj", function(obj)
+				if not obj.leave_on_map then obj:ClearGameFlags(permanent) end
+			end)
+		end
+		return (table.unpack or unpack)(results, 2, results.n)
+	end
+
 	-- Re-verify the wrappers are STILL on the class, not just the version.
 	-- ClassesBuilt (mod reload / class rebuild) resets the methods to vanilla and
 	-- re-calls us; a version-only guard would wrongly think we're still patched
@@ -14618,6 +10116,10 @@ local function PatchRandomMapGenerator()
 	local original_do_generate = State.generator_original_do_generate
 	local original_on_generate_logic = State.generator_original_on_generate_logic
 	local function call_original_do_generate(generator, map, ...)
+		if IsExpansionGeneration(map) then
+			return CallDoGenerateKeepingPrefabMarkers(map, SuperBigMap.CallDoGenerateWithRockParityTrace,
+				original_do_generate, generator, map, ...)
+		end
 		return SuperBigMap.CallDoGenerateWithRockParityTrace(
 			original_do_generate, generator, map, ...)
 	end
@@ -14631,9 +10133,19 @@ local function PatchRandomMapGenerator()
 			end
 			local map = env.map
 			local environment = type(map) == "table" and type(map.mapdata) == "table"
-				and map.mapdata.Environment or nil
+				and Engine.MapDataEnvironment(map.mapdata) or nil
 			-- Normal generations enter the original method unchanged.
 			if State.rmg_placement_active_map ~= map then
+				-- The native-sized temporary surface does not need the source-view
+				-- grid bridge below, but its unfulfilled quotas must travel with it.
+				if IsExpansionGeneration(map) then
+					local finish = SuperBigMap.AnomalyQuota.Begin(self, env)
+					local results = PackValues(pcall(CallOnGenerateLogicTimed,
+						original_on_generate_logic, self, env, map, ...))
+					finish(results[1])
+					if not results[1] then error(results[2]) end
+					return Unpack(results, 2, results.n)
+				end
 				return CallOnGenerateLogicTimed(original_on_generate_logic, self, env, map, ...)
 			end
 			local is_underground = environment == "Underground"
@@ -14685,6 +10197,8 @@ local function PatchRandomMapGenerator()
 			local closure_new_compute_grid = closure_global("NewComputeGrid", Global("NewComputeGrid"))
 			local closure_is_compute_grid = closure_global("IsComputeGrid", Global("IsComputeGrid"))
 			local closure_grid_fill = closure_global("GridFill", Global("GridFill"))
+			local closure_box = closure_global("box", Global("box"))
+			local closure_point = closure_global("point", Global("point"))
 			local closure_mask_buildable_grid =
 				closure_global("MaskBuildableGrid", Global("MaskBuildableGrid"))
 			local closure_build_unbuildable_z = closure_global("buildUnbuildableZ", Global("buildUnbuildableZ"))
@@ -14723,31 +10237,6 @@ local function PatchRandomMapGenerator()
 			-- exact source-sized grid only for this synchronous generation transaction while the
 			-- live BuildableGrid temporarily exposes a destination-sized, unbuildable-padded copy.
 			local retained_source_buildable_grid
-			-- SURFACE STOCK-MASK PAD. On the surface the bridge below leaves the exact source-sized
-			-- z_grid (615x710) live and the stock ResolveBuildable tail hands it straight to native
-			-- MaskBuildableGrid, which addresses the real 820x946 backing: an out-of-bounds access
-			-- that fails intermittently with STATUS_STACK_BUFFER_OVERRUN (c0000409). Give only that
-			-- one native call a backing-sized copy padded with UnbuildableZ, then put the exact source
-			-- grid back at the very next stock call (GetPlayableArea), so every later consumer --
-			-- including the source-sized playable-mask repair -- sees the identical state as before.
-			-- retained_source_buildable_grid stays nil on the surface: that variable switches the
-			-- mask repair into its fail-closed mode and was the 20x slowdown of the first attempt.
-			local surface_mask_pad_owner, surface_mask_pad_grid, surface_mask_source_grid
-			local function release_surface_mask_pad(reason)
-				local owner, padded, source =
-					surface_mask_pad_owner, surface_mask_pad_grid, surface_mask_source_grid
-				surface_mask_pad_owner, surface_mask_pad_grid, surface_mask_source_grid = nil, nil, nil
-				if not padded then return end
-				-- Native MaskBuildableGrid only reads the buildable grid (measured: zero cells differed
-				-- between the padded copy and the source after the call, in three runs), so the exact
-				-- source grid goes back untouched.
-				if owner and owner.z_grid == padded then
-					owner.z_grid = source
-				elseif source then
-					pcall(function() source:free() end)
-				end
-				pcall(function() padded:free() end)
-			end
 			local function rebuild_source_buildable_grid(target_map)
 				if is_underground
 					or target_map ~= map
@@ -14790,6 +10279,7 @@ local function PatchRandomMapGenerator()
 				if type(closure_new_grid) ~= "function"
 					or type(closure_init_buildable_grid) ~= "function"
 					or type(closure_process_buildable_grid) ~= "function"
+					or type(closure_box) ~= "function" or type(closure_point) ~= "function"
 					or type(closure_hex_to_world) ~= "function"
 					or type(closure_storage_to_hex) ~= "function" then
 					return nil, "required-api-unavailable"
@@ -14910,11 +10400,8 @@ local function PatchRandomMapGenerator()
 
 					init_params.buildable_grid = capacity_raw
 					closure_init_buildable_grid(build_map, init_params)
-					for y = 0, source_hex_h - 1 do
-						for x = 0, source_hex_w - 1 do
-							source_raw:set(x, y, capacity_raw:get(x, y))
-						end
-					end
+					source_raw:copyrect(capacity_raw,
+						closure_box(0, 0, source_hex_w, source_hex_h), closure_point(0, 0))
 					process_params.buildable_grid = source_raw
 					process_params.buildable_z = source_processed
 					closure_process_buildable_grid(process_params)
@@ -14958,6 +10445,7 @@ local function PatchRandomMapGenerator()
 					or type(closure_mask_buildable_grid) ~= "function"
 					or type(closure_grid_dest) ~= "function"
 					or type(closure_grid_not) ~= "function"
+					or type(closure_box) ~= "function" or type(closure_point) ~= "function"
 					then
 					return nil, "required-api-unavailable"
 				end
@@ -15056,22 +10544,13 @@ local function PatchRandomMapGenerator()
 				local ok_bridge, bridge_err = pcall(function()
 					-- The virtual grids are initialized invalid/unbuildable. Copy only the source
 					-- rectangles; their padding represents terrain outside the source view.
-					for y = 0, grid_h - 1 do
-						for x = 0, grid_w - 1 do
-							virtual_mask:set(x, y, repaired:get(x, y))
-						end
-					end
-					for y = 0, build_h - 1 do
-						for x = 0, build_w - 1 do
-							virtual_z:set(x, y, z_grid:get(x, y))
-						end
-					end
+					virtual_mask:copyrect(repaired,
+						closure_box(0, 0, grid_w, grid_h), closure_point(0, 0))
+					virtual_z:copyrect(z_grid,
+						closure_box(0, 0, build_w, build_h), closure_point(0, 0))
 					closure_mask_buildable_grid(map, virtual_z, virtual_mask, unbuildable_z)
-					for y = 0, grid_h - 1 do
-						for x = 0, grid_w - 1 do
-							repaired:set(x, y, virtual_mask:get(x, y))
-						end
-					end
+					repaired:copyrect(virtual_mask,
+						closure_box(0, 0, grid_w, grid_h), closure_point(0, 0))
 				end)
 				if virtual_mask then pcall(function() virtual_mask:free() end) end
 				if virtual_z then pcall(function() virtual_z:free() end) end
@@ -15089,9 +10568,6 @@ local function PatchRandomMapGenerator()
 			if type(saved_get_playable_area) == "function" then
 				env.GetPlayableArea = function(...)
 					local args = PackValues(...)
-					-- The stock MaskBuildableGrid call has completed by now; restore the exact source
-					-- grid before the source-sized mask repair inspects buildable.z_grid.
-					release_surface_mask_pad("GetPlayableArea")
 					local repaired_mask, repair_reason = rebuild_source_invalid_mask(args[3])
 					if repaired_mask then
 						args[3] = repaired_mask
@@ -15128,25 +10604,19 @@ local function PatchRandomMapGenerator()
 							local details = bootstrap_results[3]
 							LoadingEnd(bootstrap_token, type(details) == "table" and details or {
 								reason = tostring(details),
-							}, bootstrap_results[1] == true)
-							if not bootstrap_results[1] then error(bootstrap_results[2]) end
+							}, bootstrap_ok)
 							if bootstrap_ok ~= true then
-								local stock_results = PackValues(func())
-								local stock_passages = ArtefactMapGet(map, "SurfacePassage")
-								local plan_ok, plan_stats = AlignPassagePairsToSharedHex(map,
-									{ source_bootstrap = true })
-								if plan_ok ~= true then
-									error("stock PlaceArtefacts passage planning failed after "
-										.. tostring(details) .. ": "
-										.. tostring(plan_stats and plan_stats.error or "unknown error"))
-								end
-								if not VerifyBootstrapPassages(map, stock_passages, 2) then
-									error("stock PlaceArtefacts did not create two valid linked Elevator anchors after "
-										.. tostring(details))
-								end
-								map.SuperBigMapPassageBootstrapComplete = true
-								map.SuperBigMapPassageBootstrapCount = #stock_passages
-								return Unpack(stock_results, 1, stock_results.n)
+								-- The engine's error() can log and continue. Never rerun stock
+								-- clearance or publish success after a failed native transaction.
+								local reason = tostring(bootstrap_results[1] and details or bootstrap_results[2])
+								local state = SuperBigMap.State
+								state.optimization_failures = state.optimization_failures or {}
+								state.optimization_failures[#state.optimization_failures + 1] = {
+									unit = "native passage bootstrap", reason = reason, map = tostring(map),
+								}
+								map.SuperBigMapPassageBootstrapComplete = false
+								error("[OptimizationFailure] native passage bootstrap: " .. reason)
+								return false
 							end
 							return details
 						end, randless)
@@ -15234,55 +10704,14 @@ local function PatchRandomMapGenerator()
 						if padded then pcall(function() padded:free() end) end
 						error("underground stock-mask safety grid allocation failed")
 					end
-					for y = 0, source_h - 1 do
-						for x = 0, source_w - 1 do
-							padded:set(x, y, source_grid:get(x, y))
-						end
-					end
+					padded:copyrect(source_grid,
+						closure_box(0, 0, source_w, source_h), closure_point(0, 0))
 					retained_source_buildable_grid = source_grid
 					buildable.z_grid = padded
 					return
 				end
 				local bridge_ok, bridge_reason = rebuild_source_buildable_grid(target_map)
 				if bridge_ok then
-					-- See SURFACE STOCK-MASK PAD above.
-					local source_grid = buildable and buildable.z_grid
-					local expanded_w = tonumber(map.SuperBigMapExpandedHexWidth)
-					local expanded_h = tonumber(map.SuperBigMapExpandedHexHeight)
-					local source_w, source_h
-					if source_grid and type(source_grid.size) == "function" then
-						local ok_size, grid_w, grid_h = pcall(source_grid.size, source_grid)
-						if ok_size then source_w, source_h = grid_w, grid_h or grid_w end
-					end
-					local can_pad = source_grid ~= nil and surface_mask_pad_grid == nil
-						and type(closure_new_grid) == "function"
-						and type(source_grid.get) == "function"
-						and type(source_w) == "number" and type(source_h) == "number"
-						and source_w == tonumber(map.hex_width) and source_h == tonumber(map.hex_height)
-						and type(expanded_w) == "number" and type(expanded_h) == "number"
-						and expanded_w >= source_w and expanded_h >= source_h
-						and (expanded_w > source_w or expanded_h > source_h)
-					if can_pad then
-						local unbuildable_z = 2 ^ 16 - 1
-						if type(closure_build_unbuildable_z) == "function" then
-							local ok_z, value = pcall(closure_build_unbuildable_z)
-							if ok_z and type(value) == "number" then unbuildable_z = value end
-						end
-						local padded = closure_new_grid(expanded_w, expanded_h, 16, unbuildable_z)
-						if padded and type(padded.set) == "function" then
-							for y = 0, source_h - 1 do
-								for x = 0, source_w - 1 do
-									padded:set(x, y, source_grid:get(x, y))
-								end
-							end
-							surface_mask_pad_owner = buildable
-							surface_mask_pad_grid = padded
-							surface_mask_source_grid = source_grid
-							buildable.z_grid = padded
-						elseif padded then
-							pcall(function() padded:free() end)
-						end
-					end
 					return
 				end
 				if bridge_reason == "mode-not-eligible" or bridge_reason == "map-not-expanded" then
@@ -15311,6 +10740,7 @@ local function PatchRandomMapGenerator()
 			State.buildable_grid_generation_hook =
 				rebuild_buildable_grid_installed and rebuild_buildable_grid_wrapper or nil
 
+			local finish_anomaly_quota = SuperBigMap.AnomalyQuota.Begin(self, env)
 			local results
 			if rebuild_buildable_grid_required and not rebuild_buildable_grid_installed then
 				results = { false, "source buildable raw-grid bridge hook unavailable" }
@@ -15319,8 +10749,7 @@ local function PatchRandomMapGenerator()
 					original_on_generate_logic, self, env, map, ...) }
 			end
 
-			-- Safety net: a transaction that never reached GetPlayableArea must not leak the pad.
-			release_surface_mask_pad("transaction-end")
+			finish_anomaly_quota(results[1])
 			if retained_source_buildable_grid then
 				local retained = retained_source_buildable_grid
 				retained_source_buildable_grid = nil
@@ -15378,14 +10807,6 @@ local function PatchRandomMapGenerator()
 
 	local generate_wrapper = function(self, params)
 		params = type(params) == "table" and params or {}
-		if cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-			or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false) then
-			local feasibility = SuperBigMap.LazyUndergroundFeasibility
-			if type(feasibility) == "table"
-				and type(feasibility.ObserveGenerateParameters) == "function" then
-				pcall(feasibility.ObserveGenerateParameters, params)
-			end
-		end
 		local blank_map = self and self.BlankMap
 		local map_name = params.map_name or blank_map
 		if blank_map and blank_map ~= "" then
@@ -15408,15 +10829,6 @@ local function PatchRandomMapGenerator()
 			params.SuperBigMapExpansionPending = instance.SuperBigMapExpansionPending
 			params.SuperBigMapGenerationReadinessVersion =
 				SuperBigMap.GenerationReadiness.VERSION
-			for _, field in ipairs({
-				"SuperBigMapExpanded", "SuperBigMapUndergroundPrepared",
-				"SuperBigMapUndergroundStretchDone", "SuperBigMapUndergroundStretchPending",
-				"SuperBigMapUndergroundStretchRunning", "SuperBigMapUndergroundStretchFailed",
-				"SuperBigMapUndergroundPreparationFailed", "SuperBigMapUndergroundDeferredGeometry",
-				"SuperBigMapPassageSurfaceFinalCommitted", "SuperBigMapOneToOneGenerationVersion",
-			}) do
-				params[field] = instance[field]
-			end
 			for _, field in ipairs({
 				"SuperBigMapSourceWidth", "SuperBigMapSourceHeight",
 				"SuperBigMapSourceX", "SuperBigMapSourceY",
@@ -15445,19 +10857,15 @@ local function PatchRandomMapGenerator()
 		end
 		local do_generate_wrapper = function(self, map, ...)
 			local mapdata = map and map.mapdata
-			local expansion_transaction = map and (
-				map.SuperBigMapExpansionPending == true
-					or map.SuperBigMapVanillaSourceMigration == true
-				or map.SuperBigMapDesiredWidthTiles ~= nil)
-				or type(mapdata) == "table" and (
-					mapdata.SuperBigMapOriginalWidthTiles ~= nil
-					or mapdata.SuperBigMapSourceWidthTiles ~= nil)
-				or State.vanilla_source_migration_active == true
+			local expansion_transaction = IsExpansionGeneration(map)
 			if not expansion_transaction then
 			-- Exact vanilla fast path: no temporary-source migration or expansion behavior.
 				return call_original_do_generate(self, map, ...)
 			end
 			if map and map.SuperBigMapVanillaSourceMigration ~= true then
+				-- The generator object is not saved. Keep its exact seed before any
+				-- deferred pass or save can outlive it; never invent a replacement RNG.
+				map.SuperBigMapPlacementSeed = tonumber(self.Seed) or map.SuperBigMapPlacementSeed
 				-- Persisted provenance distinguishes freshly generated strict-correspondence maps
 				-- from older saves whose underground was intentionally left deferred.
 				map.SuperBigMapOneToOneGenerationVersion = 1
@@ -15470,7 +10878,7 @@ local function PatchRandomMapGenerator()
 				and type(loading_diagnostics.LoadingActive) == "function"
 				and loading_diagnostics.LoadingActive() == true
 			LoadingStart("RandomMapGenerator.DoGenerate", map, {
-				environment = tostring(mapdata and mapdata.Environment),
+				environment = tostring(mapdata and Engine.MapDataEnvironment(mapdata)),
 				vanilla_source_migration = tostring(map and map.SuperBigMapVanillaSourceMigration == true),
 				expansion_pending = tostring(map and map.SuperBigMapExpansionPending == true),
 			})
@@ -15552,13 +10960,17 @@ local function PatchRandomMapGenerator()
 				return Unpack(migrated_results, 1, migrated_results.n)
 			end
 
-			local backing_environment = (type(mapdata) == "table" and mapdata.Environment)
-				or (type(template) == "table" and template.Environment)
-			-- The in-place architecture is shared by an explicitly staged Surface candidate and the
-			-- established Underground path.  Present the expanded backing through an exact
-			-- source-sized generator view, run vanilla once, then restore the real expanded dimensions
-			-- before stretching.  Surface release configuration keeps the temporary-backing path until
-			-- this candidate proves complete object/terrain/enrichment equivalence.
+			local backing_environment = (type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata))
+				or (type(template) == "table" and Engine.MapDataEnvironment(template))
+			if backing_environment ~= "Underground" then
+				error("expanded surface generation requires the exact temporary vanilla backing transaction: "
+					.. tostring(migrated_results))
+			end
+
+			-- Underground generation cannot use the temporary surface migration transaction:
+			-- it must create and pair passage anchors against the live expanded surface. Present
+			-- the expanded underground backing through an exact source-sized generator view, run
+			-- vanilla once, then restore the real expanded dimensions before deferred stretching.
 			-- Cap to the per-map generator markers if present, else the max.
 			local gen_width_tiles = (type(map.SuperBigMapGeneratorWidthTiles) == "number" and map.SuperBigMapGeneratorWidthTiles > 0)
 				and map.SuperBigMapGeneratorWidthTiles or max_random_tiles
@@ -15709,15 +11121,15 @@ local function PatchRandomMapGenerator()
 			-- the plan is checked again and vanilla's normal passage-pad preparation is applied only
 			-- to that already-valid committed footprint.
 			if cfg_bool("PAIRING_SURFACE_BUILDABLE_REBUILD", true) then
-				local env = (type(mapdata) == "table" and mapdata.Environment)
-					or (template and template.Environment)
+				local env = (type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata))
+					or (template and Engine.MapDataEnvironment(template))
 				if env == "Underground" then
 					local published_main_map = Global("MainMap")
 					local maps = Global("Maps")
 					local slot_one_map = type(maps) == "table" and maps[1] or nil
 					local slot_one_is_surface = slot_one_map and slot_one_map ~= map
 						and type(slot_one_map.mapdata) == "table"
-						and slot_one_map.mapdata.Environment == "Surface"
+						and Engine.MapDataEnvironment(slot_one_map.mapdata) == "Surface"
 					local main_map = slot_one_is_surface and slot_one_map or published_main_map
 					if main_map ~= published_main_map then
 						rawset(_G, "MainMap", main_map)
@@ -15772,10 +11184,13 @@ local function PatchRandomMapGenerator()
 			if type(saved_raster_parallel_div) ~= "number" or saved_raster_parallel_div < 1 then
 				error("prefab raster parallelism constant is unavailable")
 			end
+			local serialize_prefab_raster = backing_environment == "Surface"
 			local serial_install_ok, serial_install_error = pcall(function()
-				raster_const.PrefabRasterParallelDiv = 1
-				if raster_const.PrefabRasterParallelDiv ~= 1 then
-					error("prefab raster single-task write did not persist")
+				if serialize_prefab_raster then
+					raster_const.PrefabRasterParallelDiv = 1
+					if raster_const.PrefabRasterParallelDiv ~= 1 then
+						error("prefab raster single-task write did not persist")
+					end
 				end
 			end)
 			if not serial_install_ok then
@@ -15892,8 +11307,59 @@ local function PatchRandomMapGenerator()
 				end
 			end
 
+			local distance_close, distance_stats, distance_failure
+			if cfg_bool("OPTIMIZE_NATIVE_PLAYABLE_DISTANCE", true) then
+				distance_close, distance_stats = SuperBigMap.InstallNativePlayableDistanceCache(
+					self, mark_grid_class, mark_grid_bridge_read, mark_grid_bridge_write)
+				map.SuperBigMapNativePlayableDistanceStats = distance_stats
+			end
+			-- Nested primitive owners must close in reverse installation order.
+			local filler_close, filler_stats, filler_failure
+			if cfg_bool("OPTIMIZE_NATIVE_FILLER_MASKS", true) then
+				filler_close, filler_stats = SuperBigMap.InstallNativeFillerMaskCache(
+					self, mark_grid_class, mark_grid_bridge_read, mark_grid_bridge_write)
+				map.SuperBigMapNativeFillerMaskStats = filler_stats
+			end
+			local terrain_write_close, terrain_write_stats = SuperBigMap.InstallSourceTerrainWriteBridge(
+				map, gen_world_w, gen_world_h, saved_map_width, saved_map_height,
+				cfg_bool("DEFER_UNDERGROUND_EXPANSION_UNTIL_FIRST_ACCESS", true)
+					and cfg_bool("STRETCH_UNDERGROUND", false)
+					and type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata) == "Underground")
+			local compat = SuperBigMap.Diagnostics and SuperBigMap.Diagnostics.Compatibility
+			if compat then compat("source DoGenerate begin", {
+				source_world_w = gen_world_w, source_world_h = gen_world_h,
+				backing_world_w = saved_map_width, backing_world_h = saved_map_height,
+			}, map) end
 			local results = { pcall(CallWithClutterCapture, map,
 				call_original_do_generate, self, map, ...) }
+			terrain_write_close()
+			if terrain_write_stats.error then results = { false, terrain_write_stats.error } end
+			if compat then compat("source DoGenerate end", {
+				ok = results[1], error = results[1] and "" or tostring(results[2]),
+				type_writes = terrain_write_stats.type_writes,
+				mask_writes = terrain_write_stats.mask_writes,
+				deferred_masks = terrain_write_stats.deferred_masks,
+				deferred_rebuilds = terrain_write_stats.deferred_rebuilds,
+			}, map) end
+			map.SuperBigMapSourceTerrainWriteStats = terrain_write_stats
+			if filler_close then
+				local close_ok, good, why = pcall(filler_close)
+				if not close_ok or not good then
+					filler_failure = true
+					results = { false, "[OptimizationFailure] native filler mask cache: "
+						.. tostring(close_ok and why or good) }
+				end
+				LoadingStep("native filler mask cache closed", filler_stats, map)
+			end
+			if distance_close then
+				local close_ok, good, why = pcall(distance_close)
+				if not close_ok or not good then
+					distance_failure = true
+					results = { false, "[OptimizationFailure] native Playable distance cache: "
+						.. tostring(close_ok and why or good) }
+				end
+				LoadingStep("native Playable distance cache closed", distance_stats, map)
+			end
 
 			-- Restore the grid allocator and both procedure boundaries on every path, exactly as
 			-- they were, before any other expanded-map work can allocate a generator grid.
@@ -15918,9 +11384,11 @@ local function PatchRandomMapGenerator()
 				}, map)
 			end
 			local serial_restore_ok, serial_restore_error = pcall(function()
-				raster_const.PrefabRasterParallelDiv = saved_raster_parallel_div
-				if raster_const.PrefabRasterParallelDiv ~= saved_raster_parallel_div then
-					error("prefab raster parallelism restoration did not persist")
+				if serialize_prefab_raster then
+					raster_const.PrefabRasterParallelDiv = saved_raster_parallel_div
+					if raster_const.PrefabRasterParallelDiv ~= saved_raster_parallel_div then
+						error("prefab raster parallelism restoration did not persist")
+					end
 				end
 			end)
 			if not serial_restore_ok then
@@ -15930,11 +11398,12 @@ local function PatchRandomMapGenerator()
 			LoadingStep("source prefab raster transaction serialized", {
 				previous_parallel_div = saved_raster_parallel_div,
 				restored_parallel_div = raster_const.PrefabRasterParallelDiv,
+				serialized = serialize_prefab_raster,
 				generation_ok = results[1] == true,
 			}, map)
 			local seed_trace = State.underground_seed_reservation_trace
 			if type(seed_trace) == "table" and seed_trace.generator == self
-				and type(mapdata) == "table" and mapdata.Environment == "Underground" then
+				and type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata) == "Underground" then
 				local get_holder = Global("GetRandomMapGeneratorHolder")
 				local holder = type(get_holder) == "function" and SafeCall(get_holder, map) or nil
 				SuperBigMap.TraceUndergroundSeedReservation("HOLDER", {
@@ -15985,6 +11454,8 @@ local function PatchRandomMapGenerator()
 
 			if not results[1] then
 				error(results[2])
+				-- Native error() may log without throwing; do not publish failed cached work.
+				if distance_failure or filler_failure then return nil end
 			end
 			-- POST-GENERATION PAD SMOOTHING (config PASSAGE_PAD_SMOOTHING). The generator's
 			-- entrance flatten is PER-HEX -- one height per hex -- so even with clean values it
@@ -16097,61 +11568,7 @@ local function PatchRandomMapGenerator()
 					State.sbm_entrance_pads = nil
 				end
 			end
-			local captured_native = CaptureGeneratedNativeEnrichments(
-				map, "DoGenerate expanded source complete")
-			if backing_environment == "Surface" then
-				-- The temporary-backing architecture performed these captures on its native map just
-				-- before migration. In-place generation has the same native buildable field and live
-				-- marker coordinates at this boundary; capture and stage the answers on the same map
-				-- before the expanded terrain/object transform begins.
-				SuperBigMap.CaptureNativeSurfacePassageBuildable(map, map)
-				local sectors = SuperBigMap.SectorExploration
-				if not sectors
-					or type(sectors.CaptureVanillaStartSelection) ~= "function"
-					or type(sectors.StageVanillaStartSelection) ~= "function" then
-					error("in-place native start-sector annotation API unavailable")
-				end
-				local start_token = LoadingBegin(
-					"capture and stage in-place vanilla initial sector", map, {
-						native_enrichments = captured_native,
-					})
-				local capture_ok, selection, selection_error = pcall(
-					sectors.CaptureVanillaStartSelection, map)
-				local stage_ok, staged, stage_error = false, false, nil
-				if capture_ok and selection then
-					stage_ok, staged, stage_error = pcall(
-						sectors.StageVanillaStartSelection, map, selection,
-						"in-place vanilla source generation complete")
-				end
-				local annotation_ok = capture_ok and selection ~= nil
-					and stage_ok and staged == true
-				LoadingEnd(start_token, {
-					capture_error = capture_ok and tostring(selection_error or "")
-						or tostring(selection),
-					stage_error = stage_ok and tostring(stage_error or "") or tostring(staged),
-					winner_count = type(selection) == "table"
-						and type(selection.winners) == "table" and #selection.winners or 0,
-					staged_spawns = type(selection) == "table"
-						and type(selection.staged) == "table" and #selection.staged or 0,
-				}, annotation_ok)
-				if not annotation_ok then
-					error("in-place native start-sector annotation failed: "
-						.. tostring(capture_ok and (stage_error or staged or selection_error)
-							or selection))
-				end
-				-- This is the sole release certificate consumed by
-				-- ReleaseRetainedNativeSourceMap. Never stamp it on a partial transaction.
-				map.SuperBigMapSurfaceSourceGeneratedInPlaceVersion = 1
-				map.SuperBigMapRetainedNativeSourceUnloadFailed = nil
-				LoadingStep("in-place vanilla surface source certified", {
-					native_enrichments = captured_native,
-					passage_buildable_retained = tostring(
-						type(map.SuperBigMapPendingNativeSurfacePassageBuildable) == "table"),
-					start_annotation_pending = tostring(
-						sectors.HasPendingVanillaStartSelection
-							and sectors.HasPendingVanillaStartSelection(map) == true),
-				}, map)
-			end
+			CaptureGeneratedNativeEnrichments(map, "DoGenerate expanded source complete")
 			return Unpack(results, 2)
 		end
 		generator_class.DoGenerate = do_generate_wrapper
@@ -16178,7 +11595,7 @@ end
 SuperBigMap.GenerationGrids = SuperBigMap.GenerationGrids or {}
 function SuperBigMap.GenerationGrids.RebuildFinal(map, stage)
 	stage = tostring(stage or "final")
-	local environment = map and map.mapdata and map.mapdata.Environment
+	local environment = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	local label = type(environment) == "string" and string.lower(environment) or "map"
 	local terrain_api = Global("terrain")
 	if not (type(terrain_api) == "table"
@@ -16205,12 +11622,13 @@ function SuperBigMap.GenerationGrids.RebuildFinal(map, stage)
 	local final_pass_box = (invalidate_final and type(box_ctor) == "function"
 		and final_pass_w > 0 and final_pass_h > 0)
 		and box_ctor(0, 0, final_pass_w, final_pass_h) or false
-	-- Generation-time stamps (never saved) so a probe can tell "this call site ran and
-	-- changed the grid" from "it never ran" without a debug build: the passability
-	-- digest either side of the rebuild plus the branch, the stage and its cost. They live
-	-- on the rebuilt map, so each environment carries its own. The LAST rebuild of that
-	-- map's pipeline is the one they describe.
+	-- Keep cheap stage/cost stamps, but hash whole grids only during an explicit
+	-- validation session. These digests are evidence, never rebuild inputs. Assign
+	-- nil in release mode so a prior diagnostic session's hashes cannot look current.
 	local function pass_hash()
+		local diagnostics = SuperBigMap.Diagnostics
+		if not (diagnostics and diagnostics.GenerationAuditEnabled
+			and diagnostics.GenerationAuditEnabled()) then return nil end
 		if type(terrain_api.HashPassability) ~= "function" then return "unavailable" end
 		local ok_h, h = pcall(terrain_api.HashPassability, map)
 		return ok_h and tostring(h) or "error"
@@ -16268,720 +11686,6 @@ function SuperBigMap.GenerationGrids.RebuildFinal(map, stage)
 	return true
 end
 
--- Resource shaping is hard-clipped to the physical outer ring. Revalidate only that ring before
--- the resource audit and anomaly/effect selection, including two pass tiles on the untouched side so
--- slope/passability dependencies at the clip boundary are recomputed. The later closing rebuilds
--- remain whole-map, so T1 still carries the stock authoritative final grids. Any unavailable or
--- failed local operation returns false and lets the caller fall back to RebuildFinal.
-function SuperBigMap.GenerationGrids.RebuildOuterResourceRing(map, ring_sectors, stage)
-	stage = tostring(stage or "outer resource terrain")
-	ring_sectors = math.floor(tonumber(ring_sectors) or 0)
-	local prior = map and map.SuperBigMapOuterResourceRingRebuildReport
-	local report = {
-		requested = cfg_bool("OPTIMIZE_OUTER_RESOURCE_TERRAIN_RING_REBUILD", true),
-		used = false,
-		fallback = type(prior) == "table" and prior.fallback == true,
-		boxes = 0,
-		ring_sectors = ring_sectors,
-		passability_ms = 0,
-		buildable_ms = 0,
-		total_ms = 0,
-		error = "",
-		stage = stage,
-		calls = type(prior) == "table" and (tonumber(prior.calls) or 0) + 1 or 1,
-		fallbacks = type(prior) == "table" and (tonumber(prior.fallbacks) or 0) or 0,
-		error_history = type(prior) == "table" and tostring(prior.error_history or "") or "",
-	}
-	if map then map.SuperBigMapOuterResourceRingRebuildReport = report end
-	if report.requested ~= true then
-		report.error = "outer resource ring rebuild is disabled"
-		return false, report
-	end
-	if not map or ring_sectors <= 0 or ring_sectors >= 10 then
-		report.error = "outer resource ring geometry is invalid"
-		return false, report
-	end
-	local terrain_api = Global("terrain")
-	local rebuild_buildable = Global("RebuildBuildableGrid")
-	local box_ctor = Global("box")
-	if not (type(terrain_api) == "table"
-		and type(terrain_api.InvalidateHeight) == "function"
-		and type(terrain_api.InvalidateType) == "function"
-		and type(terrain_api.RebuildPassability) == "function"
-		and type(rebuild_buildable) == "function"
-		and type(box_ctor) == "function") then
-		report.error = "outer resource ring rebuild APIs are unavailable"
-		return false, report
-	end
-	local map_w, map_h = TerrainSize(map)
-	if map_w <= 0 or map_h <= 0 then
-		report.error = "outer resource ring map dimensions are unavailable"
-		return false, report
-	end
-	local const_tbl = Global("const")
-	local pass_tile = type(const_tbl) == "table" and tonumber(const_tbl.PassTileSize) or 100
-	pass_tile = type(pass_tile) == "number" and pass_tile > 0 and pass_tile or 100
-	-- Match the stock passability brush's dependency expansion exactly.
-	local dependency_margin = math.floor(pass_tile * 2)
-	-- Ceil the near-side thickness so a non-divisible map dimension cannot omit the last
-	-- integer coordinate that still lies inside the continuous physical ring.
-	local band_x = math.ceil(map_w * ring_sectors / 20)
-	local band_y = math.ceil(map_h * ring_sectors / 20)
-	local inner_x = math.min(map_w, band_x + dependency_margin)
-	local inner_y = math.min(map_h, band_y + dependency_margin)
-	local far_x = math.max(0, map_w - band_x - dependency_margin)
-	local far_y = math.max(0, map_h - band_y - dependency_margin)
-	if inner_x >= far_x or inner_y >= far_y then
-		report.error = "outer resource ring dependency margin covers the map"
-		return false, report
-	end
-	-- Partition the exact ring union into four disjoint rectangles. Top and bottom own the corners;
-	-- left and right cover only the intervening span. The two-pass-tile dependency halo is already
-	-- included in inner_x/inner_y/far_x/far_y, so no cell formerly covered by the overlapping strips
-	-- is omitted. This avoids recalculating all four corner squares twice.
-	local regions = {
-		box_ctor(0, 0, map_w, inner_y),
-		box_ctor(0, far_y, map_w, map_h),
-		box_ctor(0, inner_y, inner_x, far_y),
-		box_ctor(far_x, inner_y, map_w, far_y),
-	}
-	local total_started = GetPreciseTicks()
-	local pass_started = GetPreciseTicks()
-	local passability_token = LoadingBegin(
-		"surface outer resource ring RebuildPassability (" .. stage .. ")", map,
-		{ ring_sectors = ring_sectors, boxes = #regions })
-	local pass_ok, pass_err = pcall(function()
-		for _, region in ipairs(regions) do
-			terrain_api.InvalidateHeight(map, region)
-			terrain_api.InvalidateType(map, region)
-			terrain_api.RebuildPassability(map, region)
-		end
-	end)
-	report.passability_ms = GetPreciseTicks() - pass_started
-	LoadingEnd(passability_token, {
-		error = pass_ok and "" or tostring(pass_err),
-		boxes = #regions,
-	}, pass_ok)
-	if not pass_ok then
-		report.total_ms = GetPreciseTicks() - total_started
-		report.error = "outer resource ring passability rebuild failed: " .. tostring(pass_err)
-		return false, report
-	end
-	local buildable_started = GetPreciseTicks()
-	local buildable_token = LoadingBegin(
-		"surface outer resource ring RebuildBuildableGrid (" .. stage .. ")", map)
-	local build_ok, build_err = pcall(rebuild_buildable, map)
-	report.buildable_ms = GetPreciseTicks() - buildable_started
-	LoadingEnd(buildable_token, { error = build_ok and "" or tostring(build_err) }, build_ok)
-	report.total_ms = GetPreciseTicks() - total_started
-	if not build_ok then
-		report.error = "outer resource ring buildable-grid rebuild failed: "
-			.. tostring(build_err)
-		return false, report
-	end
-	report.boxes = #regions
-	report.used = true
-	return true, report
-end
-
--- Protect the complete regional helper, including box construction and diagnostics, then preserve
--- the old whole-map behavior on every unavailable, returned-false, or thrown-error path.
-function SuperBigMap.GenerationGrids.RebuildOuterResourceRingOrFinal(map, ring_sectors, stage)
-	local call_ok, used, report = pcall(
-		SuperBigMap.GenerationGrids.RebuildOuterResourceRing, map, ring_sectors, stage)
-	if call_ok and used == true then return true, report end
-	report = type(report) == "table" and report
-		or map and map.SuperBigMapOuterResourceRingRebuildReport or nil
-	if type(report) ~= "table" then
-		report = {
-			requested = cfg_bool("OPTIMIZE_OUTER_RESOURCE_TERRAIN_RING_REBUILD", true),
-			used = false, fallback = false, boxes = 0, calls = 1, fallbacks = 0,
-			error = "", error_history = "", stage = tostring(stage or "outer resource terrain"),
-		}
-		if map then map.SuperBigMapOuterResourceRingRebuildReport = report end
-	end
-	local failure = call_ok and tostring(report.error or "")
-		or "outer resource ring helper failed: " .. tostring(used)
-	if failure == "" then failure = "outer resource ring rebuild returned false" end
-	report.used = false
-	report.fallback = true
-	report.fallbacks = (tonumber(report.fallbacks) or 0) + 1
-	report.error = failure
-	report.error_history = report.error_history ~= ""
-		and (tostring(report.error_history) .. " | " .. failure) or failure
-	SuperBigMap.GenerationGrids.RebuildFinal(map,
-		tostring(stage or "outer resource terrain") .. " fallback")
-	return false, report
-end
-
--- The accepted Surface path has already rebuilt the complete outer resource ring and the complete
--- buildable grid before the two passage-pad terrain patches are installed. Those two certified
--- native-raster visit disks are therefore the only remaining height invalidations. Keep their
--- preimages in a process-local transaction, rebuild the exact disks for depth-zero planning, then
--- prove capsule publication neither changed height nor escaped the same disks before the closing
--- local passability rebuild. This is deliberately fail-closed: callers retain RebuildFinal at each
--- boundary whose local proof is unavailable (therefore both former calls on a preplan rejection).
-do
-local surface_single_flush_transactions = setmetatable({}, { __mode = "k" })
-
-local function ReleaseSurfaceSingleFlushTransaction(transaction)
-	if type(transaction) ~= "table" then return false end
-	local owned = surface_single_flush_transactions[transaction]
-	surface_single_flush_transactions[transaction] = nil
-	local cleanup_ok = owned ~= nil
-	for index = #(transaction.snapshots or {}), 1, -1 do
-		local snapshot = transaction.snapshots[index]
-		transaction.snapshots[index] = nil
-		if snapshot and type(snapshot.free) == "function" then
-			cleanup_ok = pcall(snapshot.free, snapshot) and cleanup_ok
-		else
-			cleanup_ok = false
-		end
-	end
-	transaction.released = true
-	return cleanup_ok
-end
-
-SuperBigMap.GenerationGrids.ReleaseSurfaceSingleFlushTransaction =
-	ReleaseSurfaceSingleFlushTransaction
-
--- Bind the two post-plan native flattens to the process-local preplan transaction.  The stock
--- helper returns the exact terrain-write bbox; accepting a changed height grid is safe only when
--- both bboxes, objects, poses, shapes, wrapper identity, and the analytic shape+feather bound all
--- agree with the two certified outer-ring dirty regions.  This replaces the incorrect v999
--- assumption that publishing a real passage must leave every height sample unchanged.
-local function SurfaceSingleFlushBoxCoordinate(value, method_name)
-	local ok, result = pcall(function()
-		local method = value and value[method_name]
-		assert(type(method) == "function", "box coordinate method unavailable")
-		return method(value)
-	end)
-	return ok and type(result) == "number" and result or nil
-end
-
-local function SurfaceSingleFlushShapeCertificate(shape)
-	if type(shape) ~= "table" or #shape == 0 then return nil end
-	local hex_to_world = Global("HexToWorld")
-	if type(hex_to_world) ~= "function" then return nil end
-	local origin_ok, origin_x, origin_y = pcall(hex_to_world, 0, 0)
-	if not origin_ok or type(origin_x) ~= "number" or type(origin_y) ~= "number" then
-		return nil
-	end
-	local modulus, digest, maximum_distance2 = 2147483647, #shape, 0
-	for index, offset in ipairs(shape) do
-		local dq, dr = PointXY(offset)
-		if type(dq) ~= "number" or type(dr) ~= "number"
-			or dq ~= math.floor(dq) or dr ~= math.floor(dr) then return nil end
-		local world_ok, world_x, world_y = pcall(hex_to_world, dq, dr)
-		if not world_ok or type(world_x) ~= "number" or type(world_y) ~= "number" then
-			return nil
-		end
-		local dx, dy = world_x - origin_x, world_y - origin_y
-		maximum_distance2 = math.max(maximum_distance2, dx * dx + dy * dy)
-		digest = (digest * 48271 + math.abs(dq) * 17
-			+ math.abs(dr) * 31 + (dq < 0 and 1 or 0) + (dr < 0 and 2 or 0) + index) % modulus
-	end
-	if digest == 0 then digest = 1 end
-	return { digest = digest, maximum_distance = math.sqrt(maximum_distance2), count = #shape }
-end
-
-local function RecordSurfaceSingleFlushPublication(
-	transaction, map, index, passage, shape, flatten_bbox)
-	if type(transaction) ~= "table" or surface_single_flush_transactions[transaction] ~= map
-		or transaction.map ~= map or transaction.released == true then
-		return false, "surface publication transaction ownership is invalid"
-	end
-	index = tonumber(index)
-	local region = type(transaction.regions) == "table" and transaction.regions[index] or nil
-	local writes = transaction.publication_writes
-	if type(region) ~= "table" or type(writes) ~= "table" or index ~= #writes + 1
-		or index < 1 or index > 2 then
-		return false, "surface publication write order/region is invalid"
-	end
-	local state = SuperBigMap.State
-	if type(state) ~= "table" or type(state.original_flatten_in_build_shape) ~= "function"
-		or state.flatten_in_build_shape_version ~= 3
-		or state.flatten_in_build_shape_token == nil
-		or Global("FlattenTerrainInBuildShape") ~= state.flatten_in_build_shape_wrapper then
-		return false, "surface publication flatten wrapper identity is invalid"
-	end
-	local get_map = passage and passage.GetMap
-	local object_map = type(get_map) == "function" and SafeCall(get_map, passage) or nil
-	local position = passage and type(passage.GetPos) == "function"
-		and SafeCall(passage.GetPos, passage) or nil
-	local x, y = PointXY(position)
-	local angle = passage and type(passage.GetAngle) == "function"
-		and SafeCall(passage.GetAngle, passage) or nil
-	if object_map ~= map or x ~= region.x or y ~= region.y or angle ~= region.angle then
-		return false, "surface publication passage pose/map is outside its certificate"
-	end
-	local actual_shape = SurfaceSingleFlushShapeCertificate(shape)
-	local get_shape = Global("GetExtendedSpawnShape")
-	local reference_ok, reference_shape = false, nil
-	if type(get_shape) == "function" then
-		reference_ok, reference_shape = pcall(get_shape, "Elevator")
-	end
-	local reference = SurfaceSingleFlushShapeCertificate(reference_shape)
-	if not actual_shape or not reference or actual_shape.count ~= reference.count
-		or actual_shape.digest ~= reference.digest then
-		return false, "surface publication Elevator shape identity is invalid"
-	end
-	-- The digest is telemetry, not authority.  Prove the ordered axial-offset corpus directly so
-	-- no modular collision or reordering can stand in for the stock Elevator shape.
-	for offset_index = 1, #shape do
-		local actual_q, actual_r = PointXY(shape[offset_index])
-		local reference_q, reference_r = PointXY(reference_shape[offset_index])
-		if actual_q ~= reference_q or actual_r ~= reference_r then
-			return false, "surface publication Elevator shape offsets differ"
-		end
-	end
-	local flat_inner, flat_outer = tonumber(Global("g_NCF_FlatInner")),
-		tonumber(Global("g_NCF_FlatOuter"))
-	local const_tbl = Global("const")
-	local height_tile = type(const_tbl) == "table" and tonumber(const_tbl.HeightTileSize) or nil
-	if not flat_inner or not flat_outer or flat_inner < 0 or flat_outer < flat_inner
-		or not height_tile or height_tile <= 0 then
-		return false, "surface publication native flatten radii are invalid"
-	end
-	-- Native FlattenTerrainInShape unions a circle with FlatOuter around every shape hex.  Two
-	-- height cells cover its raster edge convention, yielding a conservative analytic enclosure.
-	local analytic_radius = math.ceil(actual_shape.maximum_distance + flat_outer + 2 * height_tile)
-	if analytic_radius <= 0 or analytic_radius > region.radius then
-		return false, "surface publication analytic flatten bound exceeds dirty provenance"
-	end
-	local min_x = SurfaceSingleFlushBoxCoordinate(flatten_bbox, "minx")
-	local min_y = SurfaceSingleFlushBoxCoordinate(flatten_bbox, "miny")
-	local max_x = SurfaceSingleFlushBoxCoordinate(flatten_bbox, "maxx")
-	local max_y = SurfaceSingleFlushBoxCoordinate(flatten_bbox, "maxy")
-	if not min_x or not min_y or not max_x or not max_y or min_x > max_x or min_y > max_y
-		or min_x > x or min_y > y or max_x < x or max_y < y
-		or min_x < x - analytic_radius or min_y < y - analytic_radius
-		or max_x > x + analytic_radius or max_y > y + analytic_radius then
-		return false, "surface publication native write bbox escaped its analytic enclosure"
-	end
-	local modulus = 2147483647
-	local digest = tonumber(transaction.publication_bbox_digest) or tonumber(transaction.dirty_digest) or 1
-	for _, value in ipairs({ index, x, y, angle, actual_shape.digest,
-		analytic_radius, min_x, min_y, max_x, max_y }) do
-		digest = (digest * 48271 + math.abs(math.floor(value)) + 1) % modulus
-	end
-	if digest == 0 then digest = 1 end
-	transaction.publication_bbox_digest = digest
-	writes[index] = {
-		index = index, x = x, y = y, angle = angle, shape_digest = actual_shape.digest,
-		analytic_radius = analytic_radius, min_x = min_x, min_y = min_y,
-		max_x = max_x, max_y = max_y,
-	}
-	return true, nil
-end
-
-SuperBigMap.GenerationGrids.RecordSurfaceSingleFlushPublication =
-	RecordSurfaceSingleFlushPublication
-
-function SuperBigMap.GenerationGrids.RebuildSurfaceSingleFlush(map, phase, transaction)
-	phase = tostring(phase or "")
-	local previous = map and map.SuperBigMapSurfaceSingleFlushReport
-	local report = {
-		schema = 1,
-		requested = cfg_bool("OPTIMIZE_SURFACE_SINGLE_FLUSH_FINALIZATION", true),
-		used = false,
-		phase = phase,
-		provenance_exact = false,
-		regions = 0,
-			terrain_cells = 0,
-			coverage_permille = 0,
-			coalesced_grid_reused = type(previous) == "table"
-				and previous.coalesced_grid_reused == true or false,
-			dependency_margin = 0,
-		height_snapshots = 0,
-		height_mismatches = -1,
-		height_mismatches_outside_publication = -1,
-		height_changes_certified = false,
-		publication_flatten_calls = 0,
-		publication_bbox_digest = 0,
-		publication_bbox_exact = false,
-		object_family_count = 0,
-		object_association_failures = 0,
-		object_containment_failures = 0,
-		passability_calls = 0,
-		buildable_calls = 0,
-		cleanup_complete = false,
-		fallback = false,
-		error = "",
-		preplan_complete = type(previous) == "table"
-			and previous.preplan_complete == true or false,
-		closing_complete = false,
-	}
-	if map then map.SuperBigMapSurfaceSingleFlushReport = report end
-	local function reject(reason)
-		report.error = tostring(reason or "surface single-flush certificate rejected")
-		return false, report, transaction
-	end
-	if report.requested ~= true then return reject("surface single-flush is disabled") end
-	if type(map) ~= "table" or type(map.mapdata) ~= "table"
-		or map.mapdata.Environment == "Underground" then
-		return reject("surface map identity is invalid")
-	end
-	if phase ~= "preplan" and phase ~= "closing" then
-		return reject("surface single-flush phase is invalid")
-	end
-	local terrain_api = Global("terrain")
-	local box_ctor, point_fn = Global("box"), Global("point")
-	local grid_to_compute = Global("GridToCompute")
-	local grid_repack = Global("GridRepack")
-	local grid_add_mul_div = Global("GridAddMulDiv")
-	local grid_abs = Global("GridAbs")
-	local grid_count = Global("GridCount")
-	local rebuild_buildable = Global("RebuildBuildableGrid")
-	if type(terrain_api) ~= "table" or type(terrain_api.GetHeightGrid) ~= "function"
-		or type(terrain_api.InvalidateHeight) ~= "function"
-		or type(terrain_api.InvalidateType) ~= "function"
-		or type(terrain_api.RebuildPassability) ~= "function"
-		or type(box_ctor) ~= "function" or type(point_fn) ~= "function"
-		or type(grid_to_compute) ~= "function" or type(grid_repack) ~= "function"
-		or type(grid_add_mul_div) ~= "function" or type(grid_abs) ~= "function"
-		or type(grid_count) ~= "function" or type(rebuild_buildable) ~= "function" then
-		return reject("surface single-flush APIs are unavailable")
-	end
-	local pads = map.SuperBigMapOuterPassagePads
-	local terrain_report = map.SuperBigMapOuterPassageTerrainReport
-	if type(pads) ~= "table" or #pads ~= 2 or type(terrain_report) ~= "table"
-		or terrain_report.passage_only ~= true
-		or terrain_report.passage_pads_used ~= true
-		or terrain_report.passage_pad_finalization_dirty_provenance_exact ~= true
-		or tonumber(terrain_report.passage_pad_finalization_dirty_regions) ~= 2
-		or (tonumber(terrain_report.passage_pad_finalization_dirty_digest) or 0) <= 0
-		or terrain_report.passage_pad_all_changed_cells_outer ~= true
-		or terrain_report.native_raster_used ~= true
-		or terrain_report.native_raster_fallback == true
-		or tostring(terrain_report.error or "") ~= "" then
-		return reject("outer passage terrain dirty provenance is incomplete")
-	end
-	local map_w, map_h = TerrainSize(map)
-	local const_tbl = Global("const")
-	local pass_tile = type(const_tbl) == "table" and tonumber(const_tbl.PassTileSize) or 100
-	local height_tile = type(const_tbl) == "table" and tonumber(const_tbl.HeightTileSize) or 100
-	if type(map_w) ~= "number" or type(map_h) ~= "number" or map_w <= 0 or map_h <= 0
-		or type(pass_tile) ~= "number" or pass_tile <= 0
-		or type(height_tile) ~= "number" or height_tile <= 0 then
-		return reject("surface single-flush dimensions are unavailable")
-	end
-	local dependency_margin = math.floor(pass_tile * 2)
-	report.dependency_margin = dependency_margin
-	local modulus = 2147483647
-	local generator = map.RandomMapGenObject
-	local numeric_seed = type(generator) == "table" and tonumber(generator.Seed) or 0
-	local generation_hash = type(generator) == "table" and tostring(generator.GenerationHash or "") or ""
-	local preset = tostring(map.mapdata and map.mapdata.RandomMapPreset or "")
-	local seed_material = generation_hash .. "|" .. preset
-		.. "|v972-direct-outer-passage-pad-reservation"
-	local dirty_digest = math.abs(math.floor(numeric_seed or 0)) % modulus
-	for index = 1, #seed_material do
-		dirty_digest = (dirty_digest * 48271 + string.byte(seed_material, index) + 1) % modulus
-	end
-	if dirty_digest == 0 then dirty_digest = 1 end
-	local regions, total_area = {}, 0
-	local certified_radius = tonumber(
-		terrain_report.passage_pad_conservative_visit_radius_world)
-	for index, pad in ipairs(pads) do
-		local x, y = tonumber(pad and pad.x), tonumber(pad and pad.y)
-		local radius = tonumber(pad and pad.finalization_dirty_radius_world)
-		if not x or not y or not radius or radius <= 0
-			or not certified_radius or radius ~= math.ceil(certified_radius)
-			or pad.finalization_dirty_provenance_version ~= 1
-			or x ~= math.floor(x) or y ~= math.floor(y) or radius ~= math.floor(radius) then
-			return reject("passage dirty region primitive is invalid at " .. tostring(index))
-		end
-		dirty_digest = (dirty_digest * 48271 + math.abs(x) + index) % modulus
-		dirty_digest = (dirty_digest * 48271 + math.abs(y) + index) % modulus
-		dirty_digest = (dirty_digest * 48271 + radius + index) % modulus
-		local total_radius = radius + dependency_margin
-		local x0, y0 = math.floor(x - total_radius), math.floor(y - total_radius)
-		local x1, y1 = math.ceil(x + total_radius), math.ceil(y + total_radius)
-		if x0 < 0 or y0 < 0 or x1 > map_w or y1 > map_h or x0 >= x1 or y0 >= y1 then
-			return reject("passage dirty region escapes the map at " .. tostring(index))
-		end
-		local gx0, gy0 = math.max(0, math.floor(x0 / height_tile)),
-			math.max(0, math.floor(y0 / height_tile))
-		local gx1, gy1 = math.ceil(x1 / height_tile), math.ceil(y1 / height_tile)
-		regions[index] = {
-			index = index, x = x, y = y, radius = radius, total_radius = total_radius,
-			angle = tonumber(pad and pad.angle),
-			x0 = x0, y0 = y0, x1 = x1, y1 = y1,
-			box = box_ctor(x0, y0, x1, y1),
-			gx0 = gx0, gy0 = gy0, gx1 = gx1, gy1 = gy1,
-		}
-		total_area = total_area + (x1 - x0) * (y1 - y0)
-	end
-	if dirty_digest == 0 then dirty_digest = 1 end
-	if dirty_digest ~= terrain_report.passage_pad_finalization_dirty_digest then
-		return reject("passage dirty-region digest mismatch")
-	end
-	local coverage_permille = math.floor(total_area * 1000 / (map_w * map_h) + 0.5)
-	if coverage_permille <= 0 or coverage_permille > 150 then
-		return reject("passage dirty-region coverage is outside the bounded contract")
-	end
-	report.regions = #regions
-	report.dirty_digest = dirty_digest
-	report.terrain_cells = total_area
-	report.coverage_permille = coverage_permille
-	report.provenance_exact = true
-
-	local function rebuild_regions()
-		for _, region in ipairs(regions) do
-			terrain_api.InvalidateHeight(map, region.box)
-			terrain_api.InvalidateType(map, region.box)
-			terrain_api.RebuildPassability(map, region.box)
-			report.passability_calls = report.passability_calls + 1
-		end
-	end
-	if phase == "preplan" then
-		if transaction ~= nil then return reject("preplan transaction was already supplied") end
-		local raw = terrain_api.GetHeightGrid(map)
-		if not raw or type(raw.new_instance) ~= "function" or type(raw.copyrect) ~= "function" then
-			return reject("surface height snapshot API is unavailable")
-		end
-			transaction = {
-				map = map, regions = regions, snapshots = {}, publication_writes = {},
-				publication_bbox_digest = dirty_digest, dirty_digest = dirty_digest, released = false,
-			}
-			surface_single_flush_transactions[transaction] = map
-			local ring_report = map.SuperBigMapOuterResourceRingRebuildReport
-			local coalesced_grid_exact =
-				terrain_report.coalesced_outer_ring_publication == true
-				and terrain_report.coalesced_outer_ring_grid_exact == true
-				and tonumber(terrain_report.coalesced_outer_ring_boxes) == 4
-				and tonumber(terrain_report.coalesced_outer_ring_sectors) == 2
-				and type(ring_report) == "table" and ring_report.used == true
-				and ring_report.fallback ~= true and tonumber(ring_report.boxes) == 4
-				and tonumber(ring_report.ring_sectors) == 2
-			local snapshot_ok, snapshot_error = pcall(function()
-			for index, region in ipairs(regions) do
-				local width, height = region.gx1 - region.gx0, region.gy1 - region.gy0
-				assert(width > 0 and height > 0, "empty surface height snapshot")
-				local snapshot = raw:new_instance(width, height)
-				assert(snapshot and snapshot ~= raw and type(snapshot.copyrect) == "function",
-					"surface height snapshot allocation failed")
-				transaction.snapshots[index] = snapshot
-				snapshot:copyrect(raw,
-					box_ctor(region.gx0, region.gy0, region.gx1, region.gy1), point_fn(0, 0))
-			end
-				if coalesced_grid_exact then
-					-- The just-completed outer-ring rebuild covered every changed pad cell plus the
-					-- same two-pass-tile dependency margin and rebuilt the whole BuildableGrid.
-					report.coalesced_grid_reused = true
-				else
-					rebuild_regions()
-					rebuild_buildable(map)
-					report.buildable_calls = 1
-				end
-		end)
-		if not snapshot_ok then
-			ReleaseSurfaceSingleFlushTransaction(transaction)
-			return reject("surface preplan local rebuild failed: " .. tostring(snapshot_error))
-		end
-		report.height_snapshots = #transaction.snapshots
-		report.height_mismatches = 0
-		report.preplan_complete = true
-		report.used = true
-		return true, report, transaction
-	end
-
-	if type(transaction) ~= "table" or transaction.map ~= map
-		or transaction.released == true
-		or surface_single_flush_transactions[transaction] ~= map
-		or type(transaction.snapshots) ~= "table" or #transaction.snapshots ~= 2
-		or type(transaction.publication_writes) ~= "table"
-		or #transaction.publication_writes ~= 2
-		or (tonumber(transaction.publication_bbox_digest) or 0) <= 0 then
-		return reject("surface closing transaction ownership is invalid")
-	end
-	report.publication_flatten_calls = #transaction.publication_writes
-	report.publication_bbox_digest = transaction.publication_bbox_digest
-	report.publication_bbox_exact = true
-	local descriptor = map.SuperBigMapLazyUndergroundDescriptor
-	local lazy = SuperBigMap.LazyUndergroundFeasibility
-	local objects, object_reason = type(lazy) == "table"
-		and type(lazy.FindSurfaceCapsules) == "function"
-		and lazy.FindSurfaceCapsules(map, descriptor) or nil, nil
-	if not objects then
-		ReleaseSurfaceSingleFlushTransaction(transaction)
-		return reject("surface capsule family is unavailable: " .. tostring(object_reason))
-	end
-	local family, family_seen, companions = {}, {}, {}
-	local function add_family(object)
-		if object and not family_seen[object] then
-			family_seen[object] = true
-			family[#family + 1] = object
-		end
-	end
-	for _, passage in ipairs(objects) do
-		add_family(passage)
-		companions[passage] = { markers = 0, signs = 0 }
-	end
-	local scan_ok = type(map.MapForEach) == "function" and pcall(function()
-		map:MapForEach("map", "UndergroundTunnelMarker", function(marker)
-			local companion = marker and companions[marker.spawner]
-			if companion then
-				companion.markers = companion.markers + 1
-				add_family(marker)
-			end
-		end)
-		map:MapForEach("map", "SurfaceUndergroundTunnelSign", function(sign)
-			local marker = sign and sign.tunnel_marker
-			local companion = marker and companions[marker.spawner]
-			if companion then
-				companion.signs = companion.signs + 1
-				add_family(sign)
-			end
-		end)
-	end)
-	for _, passage in ipairs(objects) do
-		local companion = companions[passage]
-		if not companion or companion.markers ~= 1 or companion.signs ~= 1 then
-			report.object_association_failures = report.object_association_failures + 1
-		end
-	end
-	if not scan_ok or #family ~= 6 or report.object_association_failures ~= 0 then
-		ReleaseSurfaceSingleFlushTransaction(transaction)
-		return reject("surface capsule companion family is not exact")
-	end
-	local is_valid = Global("IsValid")
-	if type(is_valid) ~= "function" then
-		ReleaseSurfaceSingleFlushTransaction(transaction)
-		return reject("surface capsule validity API is unavailable")
-	end
-	for _, object in ipairs(family) do
-		local valid_ok, valid = pcall(is_valid, object)
-		local position = type(object.GetPos) == "function" and SafeCall(object.GetPos, object) or nil
-		local ox, oy = PointXY(position)
-		local radius = type(object.GetRadius) == "function"
-			and SafeCall(object.GetRadius, object) or nil
-		local contained = valid_ok and valid == true and type(ox) == "number"
-			and type(oy) == "number" and type(radius) == "number" and radius >= 0
-		if contained then
-			contained = false
-			for _, region in ipairs(regions) do
-				local dx, dy = ox - region.x, oy - region.y
-				if radius <= region.radius and dx * dx + dy * dy
-					<= (region.radius - radius) * (region.radius - radius) then
-					contained = true
-					break
-				end
-			end
-		end
-		if not contained then report.object_containment_failures =
-			report.object_containment_failures + 1 end
-	end
-	report.object_family_count = #family
-	if report.object_containment_failures ~= 0 then
-		ReleaseSurfaceSingleFlushTransaction(transaction)
-		return reject("surface capsule object escaped its certified dirty region")
-	end
-	local compare_ok, mismatch_or_error, outside_or_error = pcall(function()
-		local raw = terrain_api.GetHeightGrid(map)
-		assert(raw and type(raw.new_instance) == "function", "live height grid unavailable")
-		local mismatches, outside_mismatches = 0, 0
-		for index, region in ipairs(regions) do
-			local width, height = region.gx1 - region.gx0, region.gy1 - region.gy0
-			local current = raw:new_instance(width, height)
-			assert(current and current ~= raw and type(current.copyrect) == "function",
-				"live height snapshot allocation failed")
-			local owned, owned_set = {}, {}
-			local function own(value)
-				if value and value ~= transaction.snapshots[index] and not owned_set[value] then
-					owned_set[value] = true
-					owned[#owned + 1] = value
-				end
-				return value
-			end
-			own(current)
-			local ok_compare, compare_error = pcall(function()
-				current:copyrect(raw,
-					box_ctor(region.gx0, region.gy0, region.gx1, region.gy1), point_fn(0, 0))
-				local current_compute = grid_to_compute(current)
-				local expected_compute = grid_to_compute(transaction.snapshots[index])
-				assert(current_compute and expected_compute, "height comparison conversion failed")
-				own(current_compute)
-				own(expected_compute)
-				local current_signed = own(grid_repack(current_compute, "f", 32, true))
-				local expected_signed = own(grid_repack(expected_compute, "f", 32, true))
-				assert(current_signed and expected_signed, "height comparison repack failed")
-				local difference = own(current_signed:clone())
-				assert(difference and difference ~= current_signed,
-					"height comparison difference allocation failed")
-				grid_add_mul_div(difference, expected_signed, -1)
-				grid_abs(difference)
-				local count = grid_count(difference, 1, 2147483647)
-				assert(type(count) == "number", "height comparison count failed")
-				mismatches = mismatches + count
-				local write = transaction.publication_writes[index]
-				assert(type(write) == "table" and type(difference.set) == "function",
-					"publication write/mask API unavailable")
-				-- Convert the native world bbox to the exact half-open height-sample rectangle.
-				-- One inclusive endpoint cell is retained because a write at maxx/maxy is observable.
-				local mask_gx0 = math.max(region.gx0, math.floor(write.min_x / height_tile))
-				local mask_gy0 = math.max(region.gy0, math.floor(write.min_y / height_tile))
-				local mask_gx1 = math.min(region.gx1, math.floor(write.max_x / height_tile) + 1)
-				local mask_gy1 = math.min(region.gy1, math.floor(write.max_y / height_tile) + 1)
-				assert(mask_gx0 < mask_gx1 and mask_gy0 < mask_gy1,
-					"publication write bbox has no height samples")
-				for gy = mask_gy0, mask_gy1 - 1 do
-					for gx = mask_gx0, mask_gx1 - 1 do
-						difference:set(gx - region.gx0, gy - region.gy0, 0)
-					end
-				end
-				local outside = grid_count(difference, 1, 2147483647)
-				assert(type(outside) == "number", "outside-bbox height count failed")
-				outside_mismatches = outside_mismatches + outside
-			end)
-			for owned_index = #owned, 1, -1 do
-				local value = owned[owned_index]
-				if value and type(value.free) == "function" then pcall(value.free, value) end
-			end
-			if not ok_compare then error(compare_error, 0) end
-		end
-		return mismatches, outside_mismatches
-	end)
-	if not compare_ok then
-		report.height_mismatches = compare_ok and mismatch_or_error or -1
-		report.height_mismatches_outside_publication = -1
-		ReleaseSurfaceSingleFlushTransaction(transaction)
-		return reject("surface height comparison failed: " .. tostring(mismatch_or_error))
-	end
-	report.height_snapshots = #transaction.snapshots
-	report.height_mismatches = mismatch_or_error
-	report.height_mismatches_outside_publication = outside_or_error
-	if outside_or_error ~= 0 then
-		ReleaseSurfaceSingleFlushTransaction(transaction)
-		return reject("surface height changed outside certified publication bboxes")
-	end
-	report.height_changes_certified = report.publication_bbox_exact == true
-		and report.publication_flatten_calls == 2
-		and report.height_mismatches_outside_publication == 0
-	local rebuild_ok, rebuild_error = pcall(function()
-		rebuild_regions()
-		-- Publication calls PlaceBuildingIn/FlattenTerrainInBuildShape/ClearObstructions.
-		-- Even with exact zero height drift, those operations can mutate the live buildable
-		-- grid. Rebuild it once after both closing passability regions so T1 observes the
-		-- authoritative post-publication terrain/build-shape state.
-		report.buildable_calls = report.buildable_calls + 1
-		rebuild_buildable(map)
-	end)
-	local cleanup_ok = ReleaseSurfaceSingleFlushTransaction(transaction)
-	report.cleanup_complete = cleanup_ok == true
-	if not rebuild_ok or not cleanup_ok then
-		return reject(not rebuild_ok
-			and "surface closing local rebuild failed: " .. tostring(rebuild_error)
-			or "surface single-flush snapshot cleanup failed")
-	end
-	report.preplan_complete = true
-	report.closing_complete = true
-	report.used = true
-	return true, report, nil
-end
-end -- process-local Surface single-flush transaction closure
-
 -- Stretch-only surface expansion readiness gate.
 local function SurfaceExpansionReadiness(map)
 	if map.SuperBigMapNativeGenerationComplete ~= true then
@@ -16999,6 +11703,24 @@ local function SurfaceExpansionReadiness(map)
 	return true, "native generation and destination finalization complete"
 end
 
+function SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map, reason)
+	local message = tostring(reason or "unknown surface expansion failure")
+	local first_failure = not map.SuperBigMapSurfaceStretchFailed
+	map.SuperBigMapSurfaceStretchFailed = map.SuperBigMapSurfaceStretchFailed or message
+	map.SuperBigMapSurfaceStretchDone = false
+	map.SuperBigMapExpanded = false
+	map.SuperBigMapSurfacePostPipelineRevalidationComplete = nil
+	map.SuperBigMapSurfaceStretchAwaitingReadiness = false
+	map.SuperBigMapSurfaceStretchScheduled = false
+	if first_failure then
+		local print_fn = Global("print")
+		if type(print_fn) == "function" then
+			print_fn("[Super Big Map] Surface expansion failed: " .. message)
+		end
+	end
+	SignalExpansionReadinessChanged(map, "surface expansion failed")
+end
+
 local function RunSurfaceStretchIfEnabled(map, readiness_source)
 	map = map or Global("CurrentMap")
 	if not cfg_bool("SURFACE_STRETCH_AT_START", false) then
@@ -17007,6 +11729,12 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 	end
 	if not map then
 		return false
+	end
+	-- Expansion is not replayable after a partial terrain/object transform. Persist the first
+	-- error, keep dependent underground work closed, and never reinterpret failure as completion.
+	if map.SuperBigMapSurfaceStretchFailed then
+		EndSurfaceExpansionLoading(map)
+		return false, map.SuperBigMapSurfaceStretchFailed
 	end
 	-- SuperBigMapExpanded is persisted per map. A loaded save has no new MapGenerated or
 	-- CityInitialized transaction to wait for, and its expansion must never be repeated.
@@ -17035,60 +11763,16 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 		-- full-map fallback while MapGenerated/CityInitialized can satisfy the gate.
 		return true
 	end
-	SuperBigMap.OptimizationTrace.Start(map,
-		"surface stretch readiness: " .. tostring(readiness_source or readiness))
 	local create_thread = Global("CreateRealTimeThread")
 	local yield_protected_call = Global("sprocall")
 	if type(create_thread) ~= "function" or type(yield_protected_call) ~= "function" then
-		SuperBigMap.OptimizationTrace.EarlyReturn("surface stretch scheduling", map,
-			"real-time thread API unavailable")
 		map.SuperBigMapStretchPipelinePending = false
 		EndSurfaceExpansionLoading(map)
-		SuperBigMap.OptimizationTrace.Finish(map, false,
-			"surface stretch scheduling API unavailable")
 		return false
 	end
 	map.SuperBigMapSurfaceStretchAwaitingReadiness = false
 	map.SuperBigMapSurfaceStretchScheduled = true
-	local schedule_ok = pcall(create_thread, function()
-		local defer_immediate_final = cfg_bool(
-			"OPTIMIZE_DEFER_IMMEDIATE_SURFACE_FINAL_GRID_REBUILD", false)
-		local deferred_surface_completion = false
-		local deferred_surface_n_grids = 0
-		local deferred_surface_error = nil
-		local function publish_deferred_surface_completion()
-			if deferred_surface_completion ~= true then return false end
-			SuperBigMap.OptimizationTrace.Before(
-				"surface completion publication", map, {
-					terrain_grids = deferred_surface_n_grids,
-				})
-			if map.SuperBigMapStretchPipelinePending == true then
-				FinalizeDeferredStretchState(map, "surface")
-			end
-			map.SuperBigMapSurfaceStretchDone = true
-			map.SuperBigMapExpanded = true
-			EndSurfaceExpansionLoading(map)
-			SignalExpansionReadinessChanged(map, "surface stretch complete")
-			LoadingFinish("surface expansion complete", map, {
-				terrain_grids = deferred_surface_n_grids,
-				error = deferred_surface_error and tostring(deferred_surface_error) or "",
-			}, deferred_surface_error == nil)
-			deferred_surface_completion = false
-			SuperBigMap.OptimizationTrace.After(
-				"surface completion publication", map, {
-					stretch_done = tostring(map.SuperBigMapSurfaceStretchDone == true),
-					post_pipeline_revalidation_complete = tostring(
-						map.SuperBigMapSurfacePostPipelineRevalidationComplete == true),
-				})
-			SuperBigMap.OptimizationTrace.Finish(map, true,
-				"deferred surface completion published")
-			return true
-		end
-		local function rebuild_surface_final(reason)
-			return yield_protected_call(function()
-				SuperBigMap.GenerationGrids.RebuildFinal(map, reason)
-			end)
-		end
+	local schedule_ok, schedule_err = pcall(create_thread, function()
 		-- Protect the entire asynchronous pipeline, not only its central stretch block, so
 		-- readiness/setup errors take the normal full-rebuild fallback.
 		local thread_ok, thread_err = yield_protected_call(function()
@@ -17105,10 +11789,7 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 			EndSurfaceExpansionLoading(map)
 		end
 		if map.SuperBigMapSurfaceStretchDone == true then
-			SuperBigMap.OptimizationTrace.EarlyReturn("surface expansion pipeline", map,
-				"surface stretch already done")
 			end_loading()
-			SuperBigMap.OptimizationTrace.Finish(map, true, "surface already complete")
 			return
 		end
 		-- Only maps the mod ACTUALLY expanded are candidates. Skip SILENTLY (no
@@ -17126,20 +11807,14 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 		local custom_ok = not (type(grid) == "table" and type(grid.UseCustomSectorsForMap) == "function")
 			or grid.UseCustomSectorsForMap(map)
 		if map_name == "PreGame" or not is_mod_map or not custom_ok then
-			SuperBigMap.OptimizationTrace.EarlyReturn("surface expansion pipeline", map,
-				"ineligible map")
 			map.SuperBigMapSurfaceStretchDone = true
 			end_loading()
-			SuperBigMap.OptimizationTrace.Finish(map, true, "ineligible map skipped")
 			return
 		end
 		local map_w, map_h = TerrainSize(map)
 		if type(map_w) ~= "number" or map_w <= 0 or type(map_h) ~= "number" or map_h <= 0 then
-			SuperBigMap.OptimizationTrace.EarlyReturn("surface expansion pipeline", map,
-				"invalid map dimensions")
-			map.SuperBigMapSurfaceStretchDone = true
+			SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map, "surface map dimensions unavailable")
 			end_loading()
-			SuperBigMap.OptimizationTrace.Finish(map, false, "invalid map dimensions")
 			return
 		end
 
@@ -17150,8 +11825,8 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 		do
 			-- Run the whole stretch + finalize inside pcall so an error cannot strand the loading UI.
 			-- the expansion thread does not die before end_loading() -- that is what leaves the
-			-- loading box stuck on screen forever. Whatever happens, we mark the map done and close
-			-- the loading box below.
+			-- loading box stuck on screen forever. Close it on either result, but publish completion
+			-- only after the entire transaction succeeds.
 			-- The stretch passes iterate the full-map grids + EVERY object in one uninterrupted go;
 			-- without the old per-step yields the engine's infinite-loop detector trips ("Infinite
 			-- loop detected!"). Pause it for the duration -- these are BOUNDED passes (finite grid
@@ -17182,48 +11857,171 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 			-- passability before the stretch's authoritative final revalidation.
 			local pass_batch_reason = "SuperBigMapSurfaceStretch"
 			local pass_batch_active = false
+			-- The stock ResumePassEdits consumes a named reason only while GameTime() still equals the
+			-- value SuspendPassEdits stored for it, or is exactly 0 (CommonLua/Core/map.lua:757-767).
+			-- That assert fires intermittently for THIS reason, so measure the window instead of
+			-- assuming it: a game_blocking loading screen holds Pause(dlg)
+			-- (CommonLua/UI/LoadingScreen.lua LoadingScreenCreate / LoadingScreenClose), so if the last
+			-- such screen closes while the transaction is open the clock restarts and any yield inside
+			-- the window moves GameTime. Sample game time, real time and the live pause reasons at the
+			-- suspend, at every phase boundary inside the window and at each resume attempt, so the
+			-- phase that first sees the clock move is named by measurement.
+			local game_time_fn = Global("GameTime")
+			local precise_ticks_fn = Global("GetPreciseTicks")
+			local paused_fn = Global("IsPaused")
+			local pause_reasons_fn = Global("_GetPauseReasonsStr")
+			local function PassWindowNumber(fn)
+				if type(fn) ~= "function" then return -1 end
+				local ok, value = pcall(fn)
+				if ok and type(value) == "number" then return value end
+				return -1
+			end
+			local function PassWindowPauseReasons()
+				if type(pause_reasons_fn) ~= "function" then return "unavailable" end
+				local ok, value = pcall(pause_reasons_fn)
+				if not ok then return "unavailable" end
+				if type(value) ~= "string" or value == "" then return "none" end
+				return value
+			end
+			local function PassWindowPaused()
+				if type(paused_fn) ~= "function" then return "unavailable" end
+				local ok, value = pcall(paused_fn)
+				if not ok then return "unavailable" end
+				return tostring(value and true or false)
+			end
+			local pass_window = { samples = {} }
+			-- Published before the suspend so an interrupted pipeline still leaves the window's
+			-- opening state on the map.
+			map.SuperBigMapSurfaceStretchPassWindow = pass_window
+			local function SamplePassWindow(phase)
+				local game_time = PassWindowNumber(game_time_fn)
+				local real_time = PassWindowNumber(precise_ticks_fn)
+				local paused = PassWindowPaused()
+				local reasons = PassWindowPauseReasons()
+				pass_window.samples[#pass_window.samples + 1] = table.concat({
+					tostring(phase),
+					"gt=" .. tostring(game_time),
+					"rt+" .. tostring(real_time - (pass_window.suspend_real_time or real_time)),
+					"paused=" .. paused,
+					"reasons=[" .. reasons .. "]",
+				}, ",")
+				pass_window.trace = table.concat(pass_window.samples, " | ")
+				if pass_window.suspend_game_time
+					and game_time ~= pass_window.suspend_game_time
+					and not pass_window.first_advance then
+					pass_window.first_advance = tostring(phase)
+					pass_window.first_advance_game_time = game_time
+					pass_window.first_advance_pause_reasons = reasons
+				end
+				if paused == "false" and not pass_window.first_unpaused then
+					pass_window.first_unpaused = tostring(phase)
+					pass_window.first_unpaused_pause_reasons = reasons
+				end
+				return game_time, real_time
+			end
+			-- MEASURED (v2 iteration 006, stretch_window_trace): this transaction opens with
+			-- GameTime() == 41 and pause reasons "none" -- the START loading screen has already closed,
+			-- so vanilla's Pause(dlg) no longer holds the clock, and the whole 3.3 s window runs with
+			-- game time free to advance. The engine consumes a named SuspendPassEdits reason only while
+			-- GameTime() is unchanged since the suspend, so the invariant held only as long as no phase
+			-- inside the window happened to yield a frame; the intermittent SuperBigMapSurfaceStretch
+			-- assert is exactly the runs where one did. Hold the clock for the duration, the way a
+			-- game_blocking loading screen holds it during vanilla's own pass-edit transactions, instead
+			-- of racing it. Pause/Resume are used exactly as LoadingScreenCreate/LoadingScreenClose use
+			-- them, so the sound reference count stays balanced.
+			local pause_fn = Global("Pause")
+			local resume_fn = Global("Resume")
+			local pause_batch_pause_reason = "SuperBigMapSurfaceStretchPassEdits"
+			local pause_held = false
+			local function HoldStretchGameTime()
+				if pause_held then return end
+				if type(pause_fn) ~= "function" or type(resume_fn) ~= "function" then
+					pass_window.pause_hold = "pause api unavailable"
+					return
+				end
+				local ok = pcall(pause_fn, pause_batch_pause_reason)
+				pause_held = ok == true
+				pass_window.pause_hold = tostring(pause_held)
+			end
+			local function ReleaseStretchGameTime()
+				if not pause_held then return end
+				pause_held = false
+				SafeCall(resume_fn, pause_batch_pause_reason)
+				pass_window.pause_released = "true"
+			end
 			if type(map.SuspendPassEdits) == "function" and type(map.ResumePassEdits) == "function" then
+				HoldStretchGameTime()
 				local suspend_ok, suspend_result = pcall(map.SuspendPassEdits, map, pass_batch_reason)
 				pass_batch_active = suspend_ok and suspend_result ~= false
+				pass_window.suspend_game_time = PassWindowNumber(game_time_fn)
+				pass_window.suspend_real_time = PassWindowNumber(precise_ticks_fn)
+				pass_window.suspend_active = tostring(pass_batch_active)
+				SamplePassWindow("suspend")
+			else
+				pass_window.suspend_active = "pass edit api unavailable"
 			end
 			local function ResumeCombinedPassEdits(source, ignore_errors)
 				if not pass_batch_active then return true end
+				-- Record the window's closing state BEFORE the engine judges it, so a fired assert and
+				-- a clean resume are distinguishable from the durable record alone. Only the first
+				-- attempt fills the summary fields; the balancing cleanup resume must not overwrite the
+				-- attempt that failed.
+				local resume_game_time, resume_real_time = SamplePassWindow(
+					"resume:" .. tostring(source))
+				if not pass_window.resume_source then
+					pass_window.resume_source = tostring(source)
+					pass_window.resume_game_time = resume_game_time
+					pass_window.resume_ignore_errors = tostring(ignore_errors == true)
+					pass_window.window_real_ms =
+						resume_real_time - (pass_window.suspend_real_time or resume_real_time)
+					pass_window.game_time_delta =
+						resume_game_time - (pass_window.suspend_game_time or resume_game_time)
+					-- The exact condition the engine asserts on, evaluated from this side.
+					pass_window.assert_expected = tostring(ignore_errors ~= true
+						and resume_game_time ~= 0
+						and resume_game_time ~= pass_window.suspend_game_time)
+				end
 				local resume_ok, resume_err = pcall(
 					map.ResumePassEdits, map, pass_batch_reason, ignore_errors == true)
 				-- The engine validates GameTime before consuming this reason. Keep ownership after an
-				-- exception so the outer cleanup can balance it with ignore_errors=true.
-				if resume_ok then pass_batch_active = false end
+				-- exception so the outer cleanup can balance it with ignore_errors=true, and keep the
+				-- game-time hold with it: releasing the clock while the transaction is still open would
+				-- let the balancing retry hit the same assert.
+				if resume_ok then
+					pass_batch_active = false
+					ReleaseStretchGameTime()
+				end
+				pass_window.samples[#pass_window.samples + 1] =
+					"resumed:" .. tostring(source) .. ",ok=" .. tostring(resume_ok)
+				pass_window.trace = table.concat(pass_window.samples, " | ")
 				return resume_ok, resume_err
 			end
+			local terrain_stretch_error
 			local ok_branch, branch_err = pcall(function()
 				if type(StretchSourceToFull) == "function" then
 					-- Relief annotations MUST be captured BEFORE the terrain stretch (they record
 					-- each object's relationship to the PRE-stretch ground).
 					if type(AnnotateDecorRelief) == "function"
 						and map.SuperBigMapDecorReliefCapturedFromTemporarySource ~= true then
-						SuperBigMap.OptimizationTrace.Before(
-							"surface annotate decoration relief", map)
 						AnnotateDecorRelief(map)
-						SuperBigMap.OptimizationTrace.After(
-							"surface annotate decoration relief", map)
 					elseif map.SuperBigMapDecorReliefCapturedFromTemporarySource == true then
 						LoadingStep("using decor relief captured from temporary source", nil, map)
 					end
+					SamplePassWindow("decor_relief")
 					if cfg_bool("EXPANSION_STEP_07_STRETCH_TERRAIN", true) then
 						-- The next call mutates terrain heights, so the native source-grid buildability
 						-- snapshot is no longer current until the explicit final rebuild below succeeds.
 						map.SuperBigMapSurfaceBuildableCurrent = false
-						SuperBigMap.OptimizationTrace.Before(
-							"surface StretchSourceToFull", map)
 						ok_stretch, n_grids = StretchSourceToFull(map)
-						SuperBigMap.OptimizationTrace.After(
-							"surface StretchSourceToFull", map, {
-								ok = tostring(ok_stretch == true), grids = n_grids,
-							})
+						if ok_stretch ~= true then
+							terrain_stretch_error = "surface terrain stretch did not complete"
+							return
+						end
 					else
 						ok_stretch, n_grids = true, 0
 					end
 				end
+				SamplePassWindow("terrain_stretch")
 				-- The source map's enrichment OBJECTS were deliberately not transferred: their owning map
 				-- slot has been unloaded. Stage 01 retained constructor-safe value records instead.
 				-- Recreate them only now, after final terrain resampling, so every marker is born on its
@@ -17239,25 +12037,15 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 				-- (must run AFTER the height stretch so SetTerrainZ reads the new surface).
 				if type(ScaleDecorationsToFull) == "function" then
 					SetLoadingPhase("Repositioning surface rocks and decorations")
-					SuperBigMap.OptimizationTrace.Before(
-						"surface scale decorations", map)
 					ScaleDecorationsToFull(map, pass_batch_active)
-					SuperBigMap.OptimizationTrace.After(
-						"surface scale decorations", map)
 				end
-				SuperBigMap.OptimizationTrace.Before(
-					"surface restore prefab feature game logic", map)
+				SamplePassWindow("decor_scale")
 				local feature_ok, feature_stats = RestoreTransferredPrefabFeatureGameLogic(map)
-				SuperBigMap.OptimizationTrace.After(
-					"surface restore prefab feature game logic", map, {
-						ok = tostring(feature_ok == true),
-						markers = feature_stats and feature_stats.markers,
-						created = feature_stats and feature_stats.created,
-					})
 				if feature_ok ~= true then
 					error("surface prefab feature correspondence failed: "
 						.. tostring(feature_stats and feature_stats.error or "unknown error"))
 				end
+				SamplePassWindow("prefab_features")
 				if has_staged_records then
 					if ok_stretch ~= true then
 						error("cannot recreate staged native enrichments before a successful terrain stretch")
@@ -17266,36 +12054,21 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 						error("staged native enrichment recreation API unavailable")
 					end
 					SetLoadingPhase("Restoring the vanilla resources and anomalies")
-					SuperBigMap.OptimizationTrace.Before(
-						"surface recreate staged native enrichments", map, {
-							records = staged_record_count,
-						})
 					local recreated, recreate_stats = position_deposits.RecreateStagedNativeEnrichments(
 						map, "surface after terrain and decoration stretch")
-					SuperBigMap.OptimizationTrace.After(
-						"surface recreate staged native enrichments", map, {
-							ok = tostring(recreated == true),
-							created = recreate_stats and recreate_stats.created,
-						})
 					if recreated ~= true then
 						error("native enrichment recreation after stretch failed: "
 							.. tostring(recreate_stats and recreate_stats.error or "unknown"))
 					end
-					SuperBigMap.OptimizationTrace.Before(
-						"surface finalize deferred breakthrough anomalies", map)
 					local breakthrough_ok, breakthrough_stats =
 						SuperBigMap.FinalizeDeferredBreakthroughAnomalyInitialization(
 							map, "surface after native enrichment recreation")
-					SuperBigMap.OptimizationTrace.After(
-						"surface finalize deferred breakthrough anomalies", map, {
-							ok = tostring(breakthrough_ok == true),
-							finalized = breakthrough_stats and breakthrough_stats.finalized,
-						})
 					if breakthrough_ok ~= true then
 						error("deferred vanilla breakthrough initialization failed: "
 							.. tostring(breakthrough_stats and breakthrough_stats.error or "unknown"))
 					end
 				end
+				SamplePassWindow("native_enrichments")
 				-- Step 3: move the deposit/anomaly/effect markers to their scaled spots too
 				-- (config STRETCH_SCALE_MARKERS) -- same transform, positions only.
 				if type(ScaleMarkersToFull) == "function" then
@@ -17319,6 +12092,20 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 						end
 					end
 				end
+				SamplePassWindow("marker_scale")
+				-- Step 3b: the engine's own decor stage, re-run over the stretched surface and sized to
+				-- the density deficit (config StretchDecorEnginePass, sbm_decor_topup). It stamps decor
+				-- prefabs at the authored sites vanilla left unused, so it must run after the marker
+				-- passes moved those sites, and before the resume below so its groups land in the same
+				-- authoritative passability rebuild. Cosmetic: a failure is recorded, not fatal.
+				local decor_topup = SuperBigMap.DecorTopUp
+				if decor_topup and type(decor_topup.Run) == "function" then
+					SetLoadingPhase("Restoring surface decoration density")
+					local decor_token = LoadingBegin("surface engine decor pass", map)
+					local decor_ok, decor_stats = decor_topup.Run(map, pass_batch_active)
+					LoadingEnd(decor_token, decor_stats, decor_ok == true)
+				end
+				SamplePassWindow("decor_pass")
 				-- This ResumePassEdits is the surface's sole authoritative passability rebuild after
 				-- replacing the complete height/type terrain grids. The engine exposes no transformed
 				-- passability-grid setter, so this cannot be omitted or narrowed without leaving stale
@@ -17387,15 +12174,8 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 							error("final surface RebuildBuildableGrid failed: " .. tostring(rebuild_err))
 						end
 						map.SuperBigMapSurfaceBuildableCurrent = true
-						SuperBigMap.OptimizationTrace.Before(
-							"surface audit mountain-base buildable aprons", map)
 						local apron_ok, apron_stats =
 							TerrainCopy.AuditNaturalMountainBaseBuildableAprons(map)
-						SuperBigMap.OptimizationTrace.After(
-							"surface audit mountain-base buildable aprons", map, {
-								ok = tostring(apron_ok == true), created = apron_stats and apron_stats.created,
-								failed_centers = apron_stats and apron_stats.failed_centers,
-							})
 						LoadingStep("surface mountain-base apron buildable verdict", {
 							ok = tostring(apron_ok == true),
 							created = apron_stats and apron_stats.created or 0,
@@ -17425,68 +12205,6 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 							TimedSafeCall("surface top-up resources", map,
 								deposits.TopUpDeposits, map)
 						end
-						local coalesce_outer_ring_publication =
-							cfg_bool("OPTIMIZE_SURFACE_COALESCED_OUTER_RING_PUBLICATION", true)
-							and cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false)
-							and cfg_bool("LAZY_UNDERGROUND_OUTER_PASSAGE_PADS", true)
-						local coalesced_passage_report
-						local coalesced_resource_changed, coalesced_resource_stats
-						local coalesced_resource_prepare_ms = 0
-						local coalesced_early_grid_published = false
-						local coalesced_early_rebuild_ms = 0
-						if coalesce_outer_ring_publication then
-							if type(TerrainCopy.PrepareOuterResourceTerrain) ~= "function" then
-								error("deferred-publication outer resource terrain preparation is unavailable")
-							end
-							-- Publish the mountain-cluster pad plan before anomaly/effect selection so those
-							-- families consume the same capacity constraints as the accepted ordering. Only
-							-- gameplay-grid publication is deferred; the height field is already authoritative.
-							local started = GetPreciseTicks()
-							coalesced_resource_changed, coalesced_resource_stats = TimedSafeCall(
-								"surface prepare deferred-publication outer resource terrain", map,
-								TerrainCopy.PrepareOuterResourceTerrain, map)
-							coalesced_resource_prepare_ms = GetPreciseTicks() - started
-							if type(coalesced_resource_stats) ~= "table"
-								or tostring(coalesced_resource_stats.error or "") ~= "" then
-								error("deferred-publication outer resource terrain preparation failed: "
-									.. tostring(coalesced_resource_stats
-										and coalesced_resource_stats.error or "missing report"))
-							end
-							-- Match the accepted handoff: candidates validated before terrain shaping must not
-							-- leak into the anomaly/effect families. Their fresh sampler observes the edited
-							-- height field and the still-authoritative prepublication gameplay grids.
-							if type(deposits.ClearTopUpPlacementPool) == "function" then
-								deposits.ClearTopUpPlacementPool(map)
-							end
-							-- Reserve passage terrain now, while only the already-final resource population can
-							-- constrain it. The anomaly/effect trackers below seed these two primitives as hard
-							-- spacing obstacles, so their later placements cannot invalidate the reservation.
-							local passage_changed
-							passage_changed, coalesced_passage_report = TimedSafeCall(
-								"surface prepare early coalesced outer passage terrain", map,
-								TerrainCopy.PrepareOuterPassageTerrain, map)
-							if passage_changed ~= true or type(coalesced_passage_report) ~= "table"
-								or coalesced_passage_report.passage_pads_used ~= true
-								or tonumber(coalesced_passage_report.passage_pads) ~= 2
-								or tostring(coalesced_passage_report.error or "") ~= "" then
-								error("early coalesced outer passage terrain preparation failed")
-							end
-							local rebuild_started = GetPreciseTicks()
-							SuperBigMap.GenerationGrids.RebuildOuterResourceRingOrFinal(map,
-								coalesced_resource_stats.ring_sectors,
-								"after early coalesced outer resource and passage terrain preparation")
-							coalesced_early_rebuild_ms = GetPreciseTicks() - rebuild_started
-							local ring_report = map.SuperBigMapOuterResourceRingRebuildReport
-							coalesced_early_grid_published = type(ring_report) == "table"
-								and ring_report.used == true and ring_report.fallback ~= true
-								and tonumber(ring_report.boxes) == 4
-								and tonumber(ring_report.ring_sectors)
-									== tonumber(coalesced_resource_stats.ring_sectors)
-							if not coalesced_early_grid_published then
-								error("early coalesced outer-ring grid publication certificate failed")
-							end
-						end
-						if not coalesce_outer_ring_publication then
 						-- Resource coordinates are final now.  Prepare only failed extractor/collection
 						-- footprints and the planned mountain-cluster rocket pads, then ask the
 						-- stock engine for the authoritative passability/buildability verdict before any
@@ -17495,47 +12213,28 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 							or type(TerrainCopy.AuditOuterResourceTerrain) ~= "function" then
 							error("outer resource terrain preparation is unavailable")
 						end
-						local resource_prepare_started = GetPreciseTicks()
 						local resource_terrain_changed, resource_terrain_stats = TimedSafeCall(
 							"surface prepare outer resource terrain", map,
 							TerrainCopy.PrepareOuterResourceTerrain, map)
-						local resource_prepare_ms = GetPreciseTicks() - resource_prepare_started
-						local resource_rebuild_ms = 0
 						if resource_terrain_stats and resource_terrain_stats.error
 							and resource_terrain_stats.error ~= "" then
 							error("outer resource terrain preparation failed: "
 								.. tostring(resource_terrain_stats.error))
 						end
 						if resource_terrain_changed == true then
-							local resource_rebuild_started = GetPreciseTicks()
-							SuperBigMap.GenerationGrids.RebuildOuterResourceRingOrFinal(
-								map, resource_terrain_stats and resource_terrain_stats.ring_sectors,
+							if type(TerrainCopy.RebuildOuterResourceTerrainRegions) ~= "function" then
+								error("outer resource terrain dirty-region rebuild is unavailable")
+							end
+							TerrainCopy.RebuildOuterResourceTerrainRegions(map, resource_terrain_stats,
 								"after outer resource terrain preparation")
-							resource_rebuild_ms = GetPreciseTicks() - resource_rebuild_started
 							-- TopUpDeposits may have published candidates validated against the old grids.
 							-- Force anomaly/effect selection to observe the rebuilt terrain instead.
 							if type(deposits.ClearTopUpPlacementPool) == "function" then
-								SuperBigMap.OptimizationTrace.Before(
-									"surface clear top-up placement pool after terrain rebuild", map)
 								deposits.ClearTopUpPlacementPool(map)
-								SuperBigMap.OptimizationTrace.After(
-									"surface clear top-up placement pool after terrain rebuild", map)
 							end
 						end
-						SuperBigMap.OptimizationTrace.Before(
-							"surface audit outer resource terrain", map)
 						local resource_terrain_ok, resource_terrain_audit =
 							TerrainCopy.AuditOuterResourceTerrain(map)
-						SuperBigMap.OptimizationTrace.After(
-							"surface audit outer resource terrain", map, resource_terrain_audit)
-						local first_resource_failures = tonumber(resource_terrain_audit
-							and resource_terrain_audit.resource_failures) or 0
-						local first_rocket_failures = tonumber(resource_terrain_audit
-							and resource_terrain_audit.rocket_failures) or 0
-						local first_resource_failure = tostring(resource_terrain_audit
-							and resource_terrain_audit.first_resource_failure or "")
-						local first_rocket_failure = tostring(resource_terrain_audit
-							and resource_terrain_audit.first_rocket_failure or "")
 						-- A whole-map buildable-grid rebuild can occasionally reject a footprint that
 						-- was valid on the pre-edit grid even though no local height cell was touched.
 						-- Feed that authoritative verdict back through the same scenario-agnostic
@@ -17543,92 +12242,26 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 						-- extractor/collection or landing footprints are shaped. This is bounded so a
 						-- genuine policy failure remains fail-closed instead of looping indefinitely.
 						local terrain_repair_attempt = 0
-						local resource_repair_prepare_ms, resource_repair_rebuild_ms = 0, 0
 						while resource_terrain_ok ~= true and terrain_repair_attempt < 2
 							and resource_terrain_audit
 							and ((tonumber(resource_terrain_audit.resource_failures) or 0) > 0
 								or (tonumber(resource_terrain_audit.rocket_failures) or 0) > 0) do
 							terrain_repair_attempt = terrain_repair_attempt + 1
-							local repair_prepare_started = GetPreciseTicks()
 							local repair_changed, repair_stats = TimedSafeCall(
 								"surface repair failed outer resource terrain", map,
 								TerrainCopy.PrepareOuterResourceTerrain, map)
-							resource_repair_prepare_ms = resource_repair_prepare_ms
-								+ (GetPreciseTicks() - repair_prepare_started)
 							if repair_stats and repair_stats.error and repair_stats.error ~= "" then
 								error("outer resource terrain repair failed: "
 									.. tostring(repair_stats.error))
 							end
 							if repair_changed ~= true then break end
-							local repair_rebuild_started = GetPreciseTicks()
-							SuperBigMap.GenerationGrids.RebuildOuterResourceRingOrFinal(map,
-								repair_stats and repair_stats.ring_sectors,
-								"after outer resource terrain repair "
-									.. tostring(terrain_repair_attempt))
-							resource_repair_rebuild_ms = resource_repair_rebuild_ms
-								+ (GetPreciseTicks() - repair_rebuild_started)
+							TerrainCopy.RebuildOuterResourceTerrainRegions(map, repair_stats,
+								"after outer resource terrain repair " .. tostring(terrain_repair_attempt))
 							if type(deposits.ClearTopUpPlacementPool) == "function" then
-								SuperBigMap.OptimizationTrace.Before(
-									"surface clear top-up placement pool after terrain repair", map)
 								deposits.ClearTopUpPlacementPool(map)
-								SuperBigMap.OptimizationTrace.After(
-									"surface clear top-up placement pool after terrain repair", map)
 							end
-							SuperBigMap.OptimizationTrace.Before(
-								"surface audit repaired outer resource terrain", map)
 							resource_terrain_ok, resource_terrain_audit =
 								TerrainCopy.AuditOuterResourceTerrain(map)
-							SuperBigMap.OptimizationTrace.After(
-								"surface audit repaired outer resource terrain", map,
-								resource_terrain_audit)
-						end
-						local final_resource_terrain_report =
-							map.SuperBigMapOuterResourceTerrainReport
-						if type(final_resource_terrain_report) == "table" then
-							final_resource_terrain_report.initial_prepare_ms = resource_prepare_ms
-							final_resource_terrain_report.initial_rebuild_ms = resource_rebuild_ms
-							final_resource_terrain_report.repair_attempts = terrain_repair_attempt
-							final_resource_terrain_report.repair_prepare_ms = resource_repair_prepare_ms
-							final_resource_terrain_report.repair_rebuild_ms = resource_repair_rebuild_ms
-							final_resource_terrain_report.first_resource_failures = first_resource_failures
-							final_resource_terrain_report.first_rocket_failures = first_rocket_failures
-							final_resource_terrain_report.first_resource_failure = first_resource_failure
-							final_resource_terrain_report.first_rocket_failure = first_rocket_failure
-							final_resource_terrain_report.initial_native_precondition_enabled =
-								resource_terrain_stats and resource_terrain_stats.native_precondition_enabled
-							final_resource_terrain_report.initial_native_precondition_patches =
-								resource_terrain_stats and resource_terrain_stats.native_precondition_patches
-							final_resource_terrain_report.initial_native_precondition_sites =
-								resource_terrain_stats and resource_terrain_stats.native_precondition_sites
-							final_resource_terrain_report.initial_native_precondition_cells =
-								resource_terrain_stats and resource_terrain_stats.native_precondition_cells
-							final_resource_terrain_report.initial_native_raster_cells =
-								resource_terrain_stats and resource_terrain_stats.native_raster_cells
-							final_resource_terrain_report.initial_native_mask_samples =
-								resource_terrain_stats and resource_terrain_stats.native_mask_samples
-							local ring_rebuild = map.SuperBigMapOuterResourceRingRebuildReport
-							final_resource_terrain_report.ring_rebuild_requested =
-								type(ring_rebuild) == "table" and ring_rebuild.requested == true
-							final_resource_terrain_report.ring_rebuild_used =
-								type(ring_rebuild) == "table" and ring_rebuild.used == true
-							final_resource_terrain_report.ring_rebuild_fallback =
-								type(ring_rebuild) == "table" and ring_rebuild.fallback == true
-							final_resource_terrain_report.ring_rebuild_boxes =
-								type(ring_rebuild) == "table" and ring_rebuild.boxes or 0
-							final_resource_terrain_report.ring_rebuild_passability_ms =
-								type(ring_rebuild) == "table" and ring_rebuild.passability_ms or 0
-							final_resource_terrain_report.ring_rebuild_buildable_ms =
-								type(ring_rebuild) == "table" and ring_rebuild.buildable_ms or 0
-							final_resource_terrain_report.ring_rebuild_total_ms =
-								type(ring_rebuild) == "table" and ring_rebuild.total_ms or 0
-							final_resource_terrain_report.ring_rebuild_calls =
-								type(ring_rebuild) == "table" and ring_rebuild.calls or 0
-							final_resource_terrain_report.ring_rebuild_fallbacks =
-								type(ring_rebuild) == "table" and ring_rebuild.fallbacks or 0
-							final_resource_terrain_report.ring_rebuild_error =
-								type(ring_rebuild) == "table" and ring_rebuild.error or "not requested"
-							final_resource_terrain_report.ring_rebuild_error_history =
-								type(ring_rebuild) == "table" and ring_rebuild.error_history or "not requested"
 						end
 						if resource_terrain_ok ~= true then
 							error("outer resource terrain audit failed: resource_failures="
@@ -17643,18 +12276,32 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 								.. " cluster_resource_excess="
 								.. tostring(resource_terrain_audit
 									and resource_terrain_audit.cluster_resource_excess)
+								.. " cluster_resource_shortfall="
+								.. tostring(resource_terrain_audit
+									and resource_terrain_audit.cluster_resource_shortfall)
 								.. " cluster_extractor_shortfall="
 								.. tostring(resource_terrain_audit
 									and resource_terrain_audit.cluster_extractor_shortfall)
 								.. " cluster_extractor_excess="
 								.. tostring(resource_terrain_audit
 									and resource_terrain_audit.cluster_extractor_excess)
+								.. " weighted_failures=" .. tostring(resource_terrain_audit
+									and resource_terrain_audit.cluster_weighted_composition_failures)
+								.. " anchor_failures=" .. tostring(resource_terrain_audit
+									and resource_terrain_audit.cluster_anchor_failures)
+								.. " premium_excess=" .. tostring(resource_terrain_audit
+									and resource_terrain_audit.cluster_premium_excess)
+								.. " first_cluster_failure=" .. tostring(resource_terrain_audit
+									and resource_terrain_audit.first_cluster_failure)
+								.. " marker_capture="
+								.. tostring(map.SuperBigMapTopUpClusterMarkerDebugSummary)
+								.. " plan_result=" .. tostring(map.SuperBigMapResourceClusterPlanDiagnostic
+									and map.SuperBigMapResourceClusterPlanDiagnostic.results)
 								.. " first_resource_failure=" .. tostring(resource_terrain_audit
 									and resource_terrain_audit.first_resource_failure)
 								.. " first_rocket_failure=" .. tostring(resource_terrain_audit
-										and resource_terrain_audit.first_rocket_failure))
+									and resource_terrain_audit.first_rocket_failure))
 						end
-						end -- legacy resource-first terrain publication
 						-- TopUpAnomalies: post-gen replacement for the in-generation anomaly count
 						-- scaling (which shifted the generator's random stream and made expanded
 						-- layouts diverge from vanilla).
@@ -17673,104 +12320,6 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 						if type(deposits.ResolveBadgeMarkerOverlaps) == "function" then
 							TimedSafeCall("surface resolve marker overlaps", map,
 								deposits.ResolveBadgeMarkerOverlaps, map, "surface density suite")
-						end
-						if coalesce_outer_ring_publication then
-							-- All enrichment coordinates are now immutable. Shape their resource footprints and
-							-- the two reserved Elevator pads before publishing either edit to gameplay grids.
-							-- Both writers are hard-clipped to the same physical two-sector outer ring; the
-							-- regional rebuild includes the engine's exact two-pass-tile dependency margin.
-							if type(TerrainCopy.PrepareOuterResourceTerrain) ~= "function"
-								or type(TerrainCopy.AuditOuterResourceTerrain) ~= "function"
-								or type(TerrainCopy.PrepareOuterPassageTerrain) ~= "function" then
-								error("coalesced outer-ring terrain preparation is unavailable")
-							end
-							local resource_changed, resource_stats =
-								coalesced_resource_changed, coalesced_resource_stats
-							local resource_prepare_ms = coalesced_resource_prepare_ms
-							if type(resource_stats) ~= "table" or tostring(resource_stats.error or "") ~= "" then
-								error("coalesced outer resource terrain preparation failed: "
-									.. tostring(resource_stats and resource_stats.error or "missing report"))
-							end
-							local passage_changed = coalesced_early_grid_published == true
-							if not coalesced_early_grid_published then
-								passage_changed, coalesced_passage_report = TimedSafeCall(
-									"surface prepare coalesced outer passage terrain", map,
-									TerrainCopy.PrepareOuterPassageTerrain, map)
-							end
-							if type(coalesced_passage_report) ~= "table"
-								or tostring(coalesced_passage_report.error or "") ~= ""
-								or coalesced_passage_report.passage_pads_used ~= true
-								or tonumber(coalesced_passage_report.passage_pads) ~= 2 then
-								error("coalesced outer passage terrain preparation failed: "
-									.. tostring(coalesced_passage_report
-										and (coalesced_passage_report.error
-											or coalesced_passage_report.passage_pad_error)
-										or "missing report"))
-							end
-							local resource_rebuild_ms = coalesced_early_rebuild_ms
-							if not coalesced_early_grid_published then
-								local resource_rebuild_started = GetPreciseTicks()
-								SuperBigMap.GenerationGrids.RebuildOuterResourceRingOrFinal(map,
-									resource_stats.ring_sectors,
-									"after coalesced outer resource and passage terrain preparation")
-								resource_rebuild_ms = GetPreciseTicks() - resource_rebuild_started
-							end
-							local ring_report = map.SuperBigMapOuterResourceRingRebuildReport
-							local coalesced_grid_exact = (resource_changed == true or passage_changed == true)
-								and type(ring_report) == "table" and ring_report.used == true
-								and ring_report.fallback ~= true and tonumber(ring_report.boxes) == 4
-								and tonumber(ring_report.ring_sectors)
-									== tonumber(resource_stats.ring_sectors)
-							if not coalesced_grid_exact then
-								error("coalesced outer-ring grid publication certificate failed")
-							end
-							local resource_ok, resource_audit =
-								TerrainCopy.AuditOuterResourceTerrain(map)
-							local repair_attempts, repair_prepare_ms, repair_rebuild_ms = 0, 0, 0
-							while resource_ok ~= true and repair_attempts < 2 and resource_audit
-								and ((tonumber(resource_audit.resource_failures) or 0) > 0
-									or (tonumber(resource_audit.rocket_failures) or 0) > 0) do
-								repair_attempts = repair_attempts + 1
-								local started = GetPreciseTicks()
-								local repair_changed, repair_stats = TimedSafeCall(
-									"surface repair coalesced outer resource terrain", map,
-									TerrainCopy.PrepareOuterResourceTerrain, map)
-								repair_prepare_ms = repair_prepare_ms + GetPreciseTicks() - started
-								if type(repair_stats) ~= "table" or tostring(repair_stats.error or "") ~= "" then
-									error("coalesced outer resource terrain repair failed: "
-										.. tostring(repair_stats and repair_stats.error or "missing report"))
-								end
-								if repair_changed ~= true then break end
-								started = GetPreciseTicks()
-								SuperBigMap.GenerationGrids.RebuildOuterResourceRingOrFinal(map,
-									repair_stats.ring_sectors,
-									"after coalesced outer resource terrain repair "
-										.. tostring(repair_attempts))
-								repair_rebuild_ms = repair_rebuild_ms + GetPreciseTicks() - started
-								resource_ok, resource_audit = TerrainCopy.AuditOuterResourceTerrain(map)
-							end
-							local final_resource_report = map.SuperBigMapOuterResourceTerrainReport
-							if type(final_resource_report) == "table" then
-								final_resource_report.initial_prepare_ms = resource_prepare_ms
-								final_resource_report.initial_rebuild_ms = resource_rebuild_ms
-								final_resource_report.repair_attempts = repair_attempts
-								final_resource_report.repair_prepare_ms = repair_prepare_ms
-								final_resource_report.repair_rebuild_ms = repair_rebuild_ms
-								final_resource_report.coalesced_outer_ring_publication = true
-							end
-							if resource_ok ~= true then
-								error("coalesced outer resource terrain audit failed: resource_failures="
-									.. tostring(resource_audit and resource_audit.resource_failures)
-									.. " rocket_failures="
-									.. tostring(resource_audit and resource_audit.rocket_failures))
-							end
-							coalesced_passage_report.coalesced_outer_ring_publication = true
-							coalesced_passage_report.coalesced_outer_ring_grid_exact = true
-							coalesced_passage_report.coalesced_outer_ring_sectors =
-								tonumber(resource_stats.ring_sectors)
-							coalesced_passage_report.coalesced_outer_ring_boxes = 4
-							coalesced_passage_report.coalesced_outer_ring_rebuild_ms =
-								resource_rebuild_ms + repair_rebuild_ms
 						end
 						if type(deposits.AuditTopUpVanillaRepulsion) ~= "function" then
 							error("top-up spacing audit is unavailable")
@@ -17794,37 +12343,8 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 								and repulsion_stats.surface_quota_topups,
 							surface_quota_spacing_violations = repulsion_stats
 								and repulsion_stats.surface_quota_spacing_violations,
-							spatial_index_requested = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_requested,
-							spatial_index_used = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_used,
-							spatial_index_fallback = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_fallback_reason,
-							spatial_index_checked_pairs = repulsion_stats
-								and repulsion_stats.checked_pairs,
-							spatial_index_native_pairs_skipped = repulsion_stats
-								and repulsion_stats.native_pairs_skipped,
-							spatial_index_candidate_pairs = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_candidate_pairs,
-							spatial_index_pruned_pairs = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_pruned_pairs,
-							spatial_index_nearby_pairs = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_nearby_pairs,
-							spatial_index_world_bucket_size = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_world_bucket_size,
-							spatial_index_hex_bucket_size = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_hex_bucket_size,
-							spatial_index_maximum_world_radius = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_maximum_world_radius,
-							spatial_index_world_buckets = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_world_buckets,
-							spatial_index_hex_buckets = repulsion_stats
-								and repulsion_stats.hard_spacing_spatial_index_hex_buckets,
 						}, repulsion_ok == true)
 						if repulsion_ok ~= true then
-							-- AuditTopUpVanillaRepulsion gates ok on nine counters; this message reported only
-							-- six, so a failure in one of the other five printed as all zeroes and named
-							-- nothing actionable. Report every gated counter.
 							error("surface top-up spacing audit failed: density_failures="
 								.. tostring(repulsion_stats and repulsion_stats.density_failures)
 								.. " duplicate_hex_pairs="
@@ -17845,17 +12365,7 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 									and repulsion_stats.first_surface_quota_spacing_violation)
 								.. " first_repulsion_violation="
 								.. tostring(repulsion_stats
-									and repulsion_stats.first_repulsion_violation)
-								.. " missing_positions="
-								.. tostring(repulsion_stats and repulsion_stats.missing_positions)
-								.. " missing_topup_profiles="
-								.. tostring(repulsion_stats and repulsion_stats.missing_topup_profiles)
-								.. " enrichment_spacing_violations="
-								.. tostring(repulsion_stats and repulsion_stats.enrichment_spacing_violations)
-								.. " outer_passage_pad_failures="
-								.. tostring(repulsion_stats and repulsion_stats.outer_passage_pad_failures)
-								.. " underground_fallback_strategy_failures="
-								.. tostring(repulsion_stats and repulsion_stats.underground_fallback_strategy_failures))
+									and repulsion_stats.first_repulsion_violation))
 						end
 						if type(deposits.AuditSurfaceTopUpPlacement) == "function" then
 							local ring_ok, ring_stats = TimedSafeCall("surface top-up placement audit", map,
@@ -17891,12 +12401,8 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 							end
 						end
 						if type(deposits.CensusFinalOuterResourceTopUps) == "function" then
-							SuperBigMap.OptimizationTrace.Before(
-								"surface census final outer resource top-ups", map)
 							local quota_ok, quota_stats = deposits.CensusFinalOuterResourceTopUps(map,
 								"pre-reveal marker census surface final", false)
-							SuperBigMap.OptimizationTrace.After(
-								"surface census final outer resource top-ups", map, quota_stats)
 							map.SuperBigMapOuterResourceCensusPreGameInit = quota_stats
 							if quota_ok ~= true then
 								error("outer resource top-up census failed: ordinary_resource_topups="
@@ -17906,6 +12412,10 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 									.. tostring(quota_stats and quota_stats.anomaly_topups_total)
 									.. " anomaly_topups_outside_ring="
 									.. tostring(quota_stats and quota_stats.anomaly_topups_outside_ring)
+									.. " cluster_badge_repeats="
+									.. tostring(quota_stats and quota_stats.cluster_badge_repeats)
+									.. " cluster_compositions="
+									.. tostring(quota_stats and quota_stats.cluster_compositions)
 									.. " effect_topups=" .. tostring(quota_stats and quota_stats.effect_topups)
 									.. " native_resources=" .. tostring(quota_stats and quota_stats.native_resources)
 									.. " shortfall=" .. tostring(quota_stats and quota_stats.shortfall)
@@ -17922,12 +12432,8 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 							end
 						end
 						if type(deposits.SchedulePostDeferredSurfaceResourceTopUpCensus) == "function" then
-							SuperBigMap.OptimizationTrace.Before(
-								"surface schedule post-deferred resource census", map)
 							deposits.SchedulePostDeferredSurfaceResourceTopUpCensus(map,
 								"surface final density suite")
-							SuperBigMap.OptimizationTrace.After(
-								"surface schedule post-deferred resource census", map)
 						end
 						if type(deposits.DebugAuditFinalEnrichments) == "function" then
 							local audit_token = LoadingBegin("diagnostic surface enrichment audit", map)
@@ -17940,203 +12446,30 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 								markers = call_ok and audit_stats and audit_stats.markers or nil,
 							}, call_ok and audit_ok ~= false)
 						end
-						-- v972 lazy-underground implementation only: all enrichment coordinates are now
-						-- immutable. Reserve and organically precondition two dedicated outer-ring Elevator
-						-- pads in a separate native transaction. The surrounding pass-edit epoch remains
-						-- suspended; the scheduled canonical rebuild below is their first grid publication.
-						if cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false)
-							and cfg_bool("LAZY_UNDERGROUND_OUTER_PASSAGE_PADS", true) then
-							if type(TerrainCopy.PrepareOuterPassageTerrain) ~= "function" then
-								error("outer passage terrain reservation is unavailable")
-							end
-								local passage_report = coalesced_passage_report
-								if type(passage_report) ~= "table" then
-									local _
-									_, passage_report = TimedSafeCall(
-										"surface prepare outer passage terrain", map,
-										TerrainCopy.PrepareOuterPassageTerrain, map)
-								end
-							if type(passage_report) ~= "table"
-								or passage_report.passage_pads_requested ~= true
-								or passage_report.passage_pads_used ~= true
-								or tonumber(passage_report.passage_pads) ~= 2
-								or passage_report.passage_pad_direct_outer_sampling ~= true
-								or tonumber(passage_report.passage_pad_attempt_cap_per_site) ~= 32
-								or tonumber(passage_report.passage_pad_viable_target_per_site) ~= 4
-								or (tonumber(passage_report.passage_pad_attempts) or 65) < 8
-								or (tonumber(passage_report.passage_pad_attempts) or 65) > 64
-								or tonumber(passage_report.passage_pad_viable) ~= 8
-								or tonumber(passage_report.passage_pad_replay_attempts)
-									~= tonumber(passage_report.passage_pad_attempts)
-								or tonumber(passage_report.passage_pad_replay_viable) ~= 8
-								or (tonumber(passage_report.passage_pad_plan_ms) or 2001) < 0
-								or (tonumber(passage_report.passage_pad_plan_ms) or 2001) > 2000
-								or passage_report.passage_pad_replay_exact ~= true
-								or passage_report.passage_pad_inner_no_write ~= true
-								or passage_report.passage_pad_all_changed_cells_outer ~= true
-								or passage_report.native_raster_used ~= true
-								or passage_report.native_raster_fallback == true
-								or tostring(passage_report.error or "") ~= "" then
-								error("outer passage terrain reservation failed: "
-									.. tostring(passage_report and (passage_report.error
-										or passage_report.passage_pad_error) or "missing report"))
-							end
-							SuperBigMap.OptimizationTrace.Before(
-								"surface audit outer passage-pad spacing", map)
-							local passage_spacing_ok, passage_spacing =
-								deposits.AuditTopUpVanillaRepulsion(map,
-									"surface final after outer passage pad reservation")
-							SuperBigMap.OptimizationTrace.After(
-								"surface audit outer passage-pad spacing", map, passage_spacing)
-							if passage_spacing_ok ~= true
-								or tonumber(passage_spacing and passage_spacing.outer_passage_pad_failures) ~= 0 then
-								error("outer passage-pad hard spacing audit failed: "
-									.. tostring(passage_spacing
-										and passage_spacing.first_outer_passage_pad_failure or "missing report"))
-							end
-							SuperBigMap.OptimizationTrace.Before(
-								"surface census outer passage pads", map)
-							local passage_census_ok, passage_census =
-								deposits.CensusFinalOuterResourceTopUps(map,
-									"after outer passage pad reservation", false)
-							SuperBigMap.OptimizationTrace.After(
-								"surface census outer passage pads", map, passage_census)
-							if passage_census_ok ~= true
-								or tonumber(passage_census and passage_census.outer_passage_pads) ~= 2
-								or tonumber(passage_census
-									and passage_census.outer_passage_pad_ring_failures) ~= 0
-								or tonumber(passage_census
-									and passage_census.outer_passage_pad_primitive_failures) ~= 0 then
-								error("outer passage-pad census failed")
-							end
-							LoadingStep("outer passage pad policy certificate", {
-								pads = passage_report.passage_pads,
-								attempts = passage_report.passage_pad_attempts,
-								viable = passage_report.passage_pad_viable,
-								shape_checks = passage_report.passage_pad_shape_checks,
-								private_draws = passage_report.passage_pad_private_draws,
-								replay_exact = passage_report.passage_pad_replay_exact,
-								plan_digest = passage_report.passage_pad_plan_digest,
-								patches = passage_report.patches,
-								modified_cells = passage_report.modified_cells,
-								native_raster_cells = passage_report.native_raster_cells,
-								inner_no_write = passage_report.passage_pad_inner_no_write,
-								all_changed_cells_outer =
-									passage_report.passage_pad_all_changed_cells_outer,
-								planning_ms = passage_report.planning_ms,
-								raster_ms = passage_report.raster_ms,
-								install_ms = passage_report.install_ms,
-								spacing_pairs = passage_spacing.outer_passage_pad_pairs_checked,
-								spacing_failures = passage_spacing.outer_passage_pad_failures,
-								census_pads = passage_census.outer_passage_pads,
-								ring_failures = passage_census.outer_passage_pad_ring_failures,
-								primitive_failures =
-									passage_census.outer_passage_pad_primitive_failures,
-							}, map)
-						end
 						if type(deposits.ClearTopUpPlacementPool) == "function" then
-							SuperBigMap.OptimizationTrace.Before(
-								"surface final top-up placement-pool cleanup", map)
 							deposits.ClearTopUpPlacementPool(map)
-							SuperBigMap.OptimizationTrace.After(
-								"surface final top-up placement-pool cleanup", map)
 						end
 					end
 				end
-				if cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true) then
-					-- The cheap underground bootstrap records the vanilla underground source hex before
-					-- this surface exists in its stretched form. Project that authoritative hex onto the
-					-- final surface now. Use it exactly when its full footprint is valid; otherwise commit
-					-- the nearest valid surface-only hex without forcing early underground expansion.
-					local maps = Global("Maps")
-					if type(maps) == "table" and type(AlignPassagePairsToSharedHex) == "function" then
-						local seen_underground = {}
-						for slot, underground_map in pairs(maps) do
-							local underground_environment = underground_map and underground_map.mapdata
-								and underground_map.mapdata.Environment
-							if slot ~= 1 and underground_environment == "Underground"
-								and not seen_underground[underground_map]
-								and underground_map.SuperBigMapPassageBootstrapComplete == true
-								and underground_map.SuperBigMapPassageSurfaceFinalCommitted ~= true
-								and underground_map.SuperBigMapUndergroundStretchDone ~= true then
-								seen_underground[underground_map] = true
-								SuperBigMap.OptimizationTrace.Before(
-									"surface align passage pair to shared hex", map)
-								local plan_ok, plan_stats = AlignPassagePairsToSharedHex(underground_map, {
-									source_bootstrap = true,
-									prepare_surface_pad = true,
-								})
-								SuperBigMap.OptimizationTrace.After(
-									"surface align passage pair to shared hex", map, plan_stats)
-								if plan_ok ~= true then
-									error("final surface passage commitment failed: "
-										.. tostring(plan_stats and plan_stats.error or "unknown error")
-										.. (plan_stats and plan_stats.reason
-											and (": " .. tostring(plan_stats.reason)) or ""))
-								end
-								underground_map.SuperBigMapPassageSurfaceFinalCommitted = true
-							end
-						end
-					end
-					-- Now every surface passage owns its immutable final coordinate. Scale the remaining
-					-- entrance structures and place each badge relative to that coordinate exactly once.
-					if type(MoveEntranceVisualsToScale) == "function" then
-						SetLoadingPhase("Aligning the underground entrances")
-						SuperBigMap.OptimizationTrace.Before(
-							"surface move entrance visuals", map)
-						MoveEntranceVisualsToScale(map)
-						SuperBigMap.OptimizationTrace.After(
-							"surface move entrance visuals", map)
-					end
-				end
+				-- Final entrance placement runs after the post-pipeline decoration
+				-- correction below, so no rock is repositioned after the entrance.
 				local rockets = SuperBigMap.RocketRules
 				if rockets and type(rockets.ResnapRocketsOnMap) == "function" then
-					SuperBigMap.OptimizationTrace.Before("surface resnap rockets", map)
 					SafeCall( rockets.ResnapRocketsOnMap, map)
-					SuperBigMap.OptimizationTrace.After("surface resnap rockets", map)
 				end
-				-- The first overview can begin before temporary-source objects are migrated.
-				-- Initialize the final passage and badge synchronously now that their final
-				-- positions exist; otherwise vanilla first sees them on the next zoom event.
-				local highlight = SuperBigMap.SectorHighlight
-				if highlight and type(highlight.EnsureEntranceVisualsReady) == "function" then
-					SuperBigMap.OptimizationTrace.Before(
-						"surface initialize entrance visuals", map)
-					highlight.EnsureEntranceVisualsReady(map, nil, "surface stretch complete")
-					SuperBigMap.OptimizationTrace.After(
-						"surface initialize entrance visuals", map)
-				end
-				-- LAST WORD ON THE SURFACE GAMEPLAY GRIDS, the exact counterpart of the underground's
-				-- closing rebuild. Everything above -- the density suite, the passage commitment, the
-				-- entrance-visual and rocket moves and this synchronous visual init -- runs inside
-				-- object-grid transactions, and the engine re-derives passability over the regions each
-				-- one touches when the last SuspendPassEdits reason clears. Measured (iteration 041,
-				-- from the 039 call trace): the surface's last traced pass work is the combined resume
-				-- and the buildable rebuild above, after which its passability digest still moves twice
-				-- with nothing rebuilding it -- while the underground, which does close this way, lost
-				-- 42 of 86 at-object and 323 of 706 object-free twin differences at v809-v811 and the
-				-- surface lost none. Idempotent, whole-map, same engine sequence as both other sites.
+				-- Keep the loading cover through the scheduled post-yield placement and entrance
+				-- validation. ResumeCombinedPassEdits above has already committed every object-grid
+				-- mutation as one native transaction; rebuilding both whole-map grids again would only
+				-- reproduce that result and costs several seconds on the expanded surface.
 				if cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true) then
-					if defer_immediate_final then
-						map.SuperBigMapSurfaceImmediateFinalRebuildSkipped = true
-					else
-						SetLoadingPhase("Finalizing surface gameplay grids")
-						SuperBigMap.GenerationGrids.RebuildFinal(
-							map, "after last object-grid transaction")
-					end
+					map.SuperBigMapSurfaceFinalGridRebuildPending = true
 				end
 			end)
-			-- Error-path cleanup. On the normal path the transaction was already resumed above.
-			SuperBigMap.OptimizationTrace.Before("surface pass-edit rollback cleanup", map, {
-				pipeline_ok = tostring(ok_branch == true),
-			})
-			local cleanup_ok, cleanup_err = ResumeCombinedPassEdits("surface stretch cleanup", true)
-			if cleanup_ok then
-				SuperBigMap.OptimizationTrace.After("surface pass-edit rollback cleanup", map)
-			else
-				SuperBigMap.OptimizationTrace.Error("surface pass-edit rollback cleanup", map,
-					cleanup_err)
+			if terrain_stretch_error then
+				ok_branch, branch_err = false, terrain_stretch_error
 			end
+			-- Error-path cleanup. On the normal path the transaction was already resumed above.
+			local cleanup_ok, cleanup_err = ResumeCombinedPassEdits("surface stretch cleanup", true)
 			if not cleanup_ok then
 				if ok_branch then
 					ok_branch = false
@@ -18151,16 +12484,11 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 			}, ok_branch)
 			-- Balanced resume (always, even on error) so the loop detector is restored.
 			if type(resume_ild) == "function" then SafeCall(resume_ild, "SuperBigMapStretch") end
-			if type(ClearDecorRelief) == "function" then
-				SuperBigMap.OptimizationTrace.Before("surface decor-relief cleanup", map)
-				ClearDecorRelief(map)
-				SuperBigMap.OptimizationTrace.After("surface decor-relief cleanup", map)
-			end
-			local hold_completion_for_revalidation = ok_branch
-				and defer_immediate_final
-				and cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true)
-			if ok_branch and map.SuperBigMapStretchPipelinePending == true
-				and not hold_completion_for_revalidation then
+			-- Same guarantee for the game-time hold: a leaked pause reason would freeze the clock for
+			-- the rest of the session, so release it on every exit path including the error path.
+			ReleaseStretchGameTime()
+			if type(ClearDecorRelief) == "function" then ClearDecorRelief(map) end
+			if ok_branch and map.SuperBigMapStretchPipelinePending == true then
 				FinalizeDeferredStretchState(map, "surface")
 			end
 			-- CityInit spawned the tunnel markers, their signs, the revealed deposits, and every
@@ -18173,203 +12501,188 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 					SafeCall(provenance.Propagate, map, "surface stretch complete")
 				end
 			end
-			if hold_completion_for_revalidation then
-				-- Keep the loading cover and pending gate authoritative until the one canonical
-				-- post-pipeline rebuild succeeds. Gameplay must never observe the transient grids.
-				deferred_surface_completion = true
-				deferred_surface_n_grids = n_grids
-				deferred_surface_error = nil
-			else
-				-- Preserve the legacy failure exit and the non-optimized success path.
-				SuperBigMap.OptimizationTrace.Before(
-					"surface completion publication", map, {
-						terrain_grids = n_grids, pipeline_ok = tostring(ok_branch == true),
-					})
+			-- Closing the loading UI must not advertise a failed branch as a usable final map.
+			if ok_branch then
 				map.SuperBigMapSurfaceStretchDone = true
 				map.SuperBigMapExpanded = true
-				end_loading()
-				SignalExpansionReadinessChanged(map, "surface stretch complete")
-				LoadingFinish("surface expansion complete", map, {
-					terrain_grids = n_grids, error = ok_branch and "" or tostring(branch_err),
-				}, ok_branch)
-				SuperBigMap.OptimizationTrace.After(
-					"surface completion publication", map, {
-						stretch_done = tostring(map.SuperBigMapSurfaceStretchDone == true),
-						pipeline_ok = tostring(ok_branch == true),
-					})
-				SuperBigMap.OptimizationTrace.Finish(map, ok_branch == true,
-					ok_branch and "surface completion published" or tostring(branch_err))
+			else
+				SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map, branch_err)
 			end
+			if not ok_branch or map.SuperBigMapSurfaceFinalGridRebuildPending ~= true then end_loading() end
+			SignalExpansionReadinessChanged(map, ok_branch and "surface stretch complete" or "surface stretch failed")
+			LoadingFinish("surface expansion complete", map, {
+				terrain_grids = n_grids, error = ok_branch and "" or tostring(branch_err),
+			}, ok_branch)
 			return
 		end
 
 		end)
-		-- The surface aggregate is not canonical until the generation thread yields once, even
-		-- though its exposed pass grids already match stock control. Measured by t120x: the first
-		-- real-time-thread entry after this protected pipeline is the earliest stable boundary, and
-		-- one ordinary RebuildFinal there is sufficient. When the immediate call is deferred, retain
-		-- the pending/loading gate and publish completion only after this rebuild succeeds.
-		if thread_ok
+		-- Queue final placement and passage validation exactly once after a successful pipeline
+		-- return while the expansion loading cover remains visible. This yield boundary is still
+		-- required for final aggregate inspection, but the combined pass-edit commit is already
+		-- authoritative and must not be followed by a redundant whole-map grid rebuild.
+		if thread_ok and map.SuperBigMapSurfaceStretchDone == true
+			and not map.SuperBigMapSurfaceStretchFailed
 			and cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true)
 			and map.SuperBigMapSurfacePostPipelineRevalidationScheduled ~= true then
 			map.SuperBigMapSurfacePostPipelineRevalidationScheduled = true
 			map.SuperBigMapSurfacePostPipelineRevalidationComplete = nil
 			map.SuperBigMapSurfacePostPipelineRevalidationError = nil
+			map.SuperBigMapSurfaceDecorationCorrectionComplete = nil
+			map.SuperBigMapSurfaceDecorationCorrectionError = nil
 			local revalidation_schedule_ok, revalidation_schedule_err = pcall(create_thread, function()
 				local pause_ild = Global("PauseInfiniteLoopDetection")
 				local resume_ild = Global("ResumeInfiniteLoopDetection")
 				if type(pause_ild) == "function" then
 					SafeCall(pause_ild, "SuperBigMapSurfacePostPipelineRevalidation")
 				end
-				local lazy = SuperBigMap.LazyUndergroundFeasibility
-				local revalidation_ok, revalidation_err
-				if type(lazy) == "table" and lazy.IMPLEMENTATION == true then
-					revalidation_ok, revalidation_err =
-						lazy.PrepareImplementationCapsulesAroundRebuild(map,
-							rebuild_surface_final, "post-pipeline scheduled revalidation",
-							deferred_surface_completion)
-				else
-					revalidation_ok, revalidation_err = rebuild_surface_final(
-						"post-pipeline scheduled revalidation")
-				end
-				if not revalidation_ok and not (type(lazy) == "table"
-					and lazy.IMPLEMENTATION == true) and deferred_surface_completion then
-					-- The accepted pre-optimization behavior rebuilt at this exact point in the
-					-- original thread. Retry that full operation once; publish only on verified success.
-					local fallback_ok, fallback_err = rebuild_surface_final(
-						"post-pipeline revalidation failure fallback")
-					if fallback_ok then
-						revalidation_ok, revalidation_err = true, nil
-					else
-						revalidation_err = tostring(revalidation_err)
-							.. " | fallback failed: " .. tostring(fallback_err)
+				local revalidation_ok, revalidation_err = yield_protected_call(function()
+					if map.SuperBigMapRetainedNativeSourceUnloadFailed then
+						error("temporary source cleanup failed: "..tostring(map.SuperBigMapRetainedNativeSourceUnloadFailed))
 					end
-				end
+					-- Complete and verify rock seating under the loading cover, before publishing T1.
+					local rewards_ok, rewards_error = SuperBigMap.DepositRules.FlushStartupTechnologySpawns(map)
+					if not rewards_ok then error("startup technology rewards failed: " .. tostring(rewards_error)) end
+					local validation = SuperBigMap.DecorationValidation
+					local pending_entrances = TerrainCopy.PendingSurfaceEntranceObjects(map)
+					local seating = SuperBigMap.DecorationSeating
+					if not seating or type(seating.Run) ~= "function" then
+						error("surface decoration correction service unavailable")
+					end
+					-- Seat against the scene before the entrances are committed. Their
+					-- provisional cuts/visuals cannot support or obstruct these rocks.
+					local result = seating.Run(map, pending_entrances.objects)
+					if not result or result.error or result.validation_error or (result.rejected or 0) > 0 then
+						map.SuperBigMapSurfaceDecorationCorrectionError = tostring(result
+							and (result.error or result.validation_error or "unresolved rock seating")
+							or "missing correction result")
+						error("surface decoration correction failed: " .. map.SuperBigMapSurfaceDecorationCorrectionError)
+					end
+					map.SuperBigMapSurfaceDecorationCorrectionComplete = true
+					-- All decoration placement and verified corrections are complete. Choose
+					-- the final surface entrance coordinates against that settled scene,
+					-- then align the attached visuals/badges as the final placement step.
+					if cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true) then
+						local entrance_clearance = TerrainCopy.BuildSurfaceEntranceClearance(map, pending_entrances)
+						-- The cheap underground bootstrap records the vanilla underground source hex before
+						-- this surface exists in its stretched form. Project that authoritative hex onto the
+						-- final surface now. Use it exactly when its full footprint is valid; otherwise commit
+						-- the nearest valid surface-only hex without forcing early underground expansion.
+						local maps = Global("Maps")
+						if type(maps) == "table" and type(AlignPassagePairsToSharedHex) == "function" then
+							local seen_underground = {}
+							for slot, underground_map in pairs(maps) do
+								local underground_environment = underground_map and underground_map.mapdata
+									and Engine.MapDataEnvironment(underground_map.mapdata)
+								if slot ~= 1 and underground_environment == "Underground"
+									and not seen_underground[underground_map]
+									and underground_map.SuperBigMapDesiredWidthTiles
+									and underground_map.SuperBigMapUndergroundStretchDone ~= true then
+									seen_underground[underground_map] = true
+									if underground_map.SuperBigMapPassageBootstrapComplete ~= true then
+										error("final surface passage commitment has no completed underground bootstrap")
+									end
+									local plan_ok, plan_stats = AlignPassagePairsToSharedHex(underground_map, {
+										source_bootstrap = true,
+										prepare_surface_pad = true,
+										surface_clearance = entrance_clearance,
+									})
+									if plan_ok ~= true then
+										error("final surface passage commitment failed: "
+											.. tostring(plan_stats and plan_stats.error or "unknown error")
+											.. (plan_stats and plan_stats.reason
+												and (": " .. tostring(plan_stats.reason)) or ""))
+									end
+									local committed, commitment_reason =
+										TerrainCopy.ValidateSurfacePassageCommitment(underground_map)
+									if not committed then
+										error("final surface passage commitment incomplete: " .. tostring(commitment_reason))
+									end
+									underground_map.SuperBigMapPassageSurfaceFinalCommitted = true
+								end
+							end
+						end
+						-- Now every surface passage owns its immutable final coordinate. Scale the remaining
+						-- entrance structures and place each badge relative to that coordinate exactly once.
+						if type(MoveEntranceVisualsToScale) == "function" then
+							SetLoadingPhase("Aligning the underground entrances")
+							MoveEntranceVisualsToScale(map)
+						end
+					end
+					-- The first overview can begin before temporary-source objects are migrated.
+					-- Initialize the final passage and badge synchronously now that their final
+					-- positions exist; otherwise vanilla first sees them on the next zoom event.
+					local highlight = SuperBigMap.SectorHighlight
+					if highlight and type(highlight.EnsureEntranceVisualsReady) == "function" then
+						highlight.EnsureEntranceVisualsReady(map, nil, "surface stretch complete")
+					end
+					-- Read-only verification: a late terrain cut must not silently remove
+					-- support from finished decorations. No correction follows the entrance.
+					if validation then validation.Run("Validate", map, "surface final placement") end
+					local final_support = validation.WithCorrectionEvidence(map, "Surface", function(owner)
+						return validation.SurfaceSupportSummary(owner)
+					end, {}) -- Fresh evidence, with no provisional object exclusions.
+					if not final_support or final_support.unresolved ~= 0 then
+						error("final entrance placement invalidated decoration support: "
+							.. tostring(final_support and final_support.unresolved or "missing proof"))
+					end
+					local seen = {}
+					for _, underground in pairs(Global("Maps") or {}) do
+						if type(underground) == "table" and not seen[underground]
+							and underground.SuperBigMapPassageSurfaceFinalCommitted == true then
+							seen[underground] = true
+							local valid, reason = TerrainCopy.ValidateSurfacePassageCommitment(underground, true)
+							if not valid then error("final surface entrance validation failed: " .. tostring(reason)) end
+						end
+					end
+				end)
 				if type(resume_ild) == "function" then
 					SafeCall(resume_ild, "SuperBigMapSurfacePostPipelineRevalidation")
 				end
 				if revalidation_ok then
+					map.SuperBigMapSurfaceFinalGridRebuildPending = nil
 					map.SuperBigMapSurfacePostPipelineRevalidationComplete = true
-					map.SuperBigMapSurfacePostPipelineRevalidationError = nil
-					local lazy_plan_ok = true
-					if SuperBigMap.LazyUndergroundFeasibility then
-						lazy_plan_ok = SuperBigMap.LazyUndergroundFeasibility.FinalizePlanSafe(map)
-					end
-					if lazy_plan_ok == true
-						or SuperBigMap.LazyUndergroundFeasibility.IMPLEMENTATION ~= true then
-						publish_deferred_surface_completion()
-					else
-						map.SuperBigMapSurfacePostPipelineRevalidationComplete = nil
-						map.SuperBigMapSurfacePostPipelineRevalidationError =
-							"lazy underground final capsule certificate failed"
-						LoadingFinish("surface lazy-underground capsule finalization failed", map, {
-							error = map.SuperBigMapSurfacePostPipelineRevalidationError,
-						}, false)
-						SuperBigMap.OptimizationTrace.Error(
-							"lazy capsule finalization", map,
-							map.SuperBigMapSurfacePostPipelineRevalidationError)
-						SuperBigMap.OptimizationTrace.Finish(map, false,
-							"lazy capsule finalization failed")
-					end
+					EndSurfaceExpansionLoading(map)
+					SignalExpansionReadinessChanged(map, "surface final entrance validation complete")
 				else
+					map.SuperBigMapSurfaceFinalGridRebuildPending = nil
 					map.SuperBigMapSurfacePostPipelineRevalidationError = tostring(revalidation_err)
+					SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map, revalidation_err)
+					EndSurfaceExpansionLoading(map)
 					LoadingFinish("surface post-pipeline revalidation failed", map, {
 						error = tostring(revalidation_err),
 					}, false)
-					SuperBigMap.OptimizationTrace.Error(
-						"surface post-pipeline revalidation", map, revalidation_err)
-					SuperBigMap.OptimizationTrace.Finish(map, false,
-						"surface post-pipeline revalidation failed")
 				end
 			end)
 			if not revalidation_schedule_ok then
-				if deferred_surface_completion then
-					-- If a new real-time thread cannot be created, fall back synchronously to the
-					-- former immediate full rebuild before releasing the loading gate.
-					local lazy = SuperBigMap.LazyUndergroundFeasibility
-					local fallback_ok, fallback_err
-					if type(lazy) == "table" and lazy.IMPLEMENTATION == true then
-						fallback_ok, fallback_err =
-							lazy.PrepareImplementationCapsulesAroundRebuild(map,
-								rebuild_surface_final, "post-pipeline scheduling failure fallback", false)
-					else
-						fallback_ok, fallback_err = rebuild_surface_final(
-							"post-pipeline scheduling failure fallback")
-					end
-					if fallback_ok then
-						map.SuperBigMapSurfacePostPipelineRevalidationScheduled = true
-						map.SuperBigMapSurfacePostPipelineRevalidationMode = "synchronous-fallback"
-						map.SuperBigMapSurfacePostPipelineRevalidationComplete = true
-						map.SuperBigMapSurfacePostPipelineRevalidationError = nil
-						local lazy_plan_ok = true
-						if SuperBigMap.LazyUndergroundFeasibility then
-							lazy_plan_ok = SuperBigMap.LazyUndergroundFeasibility.FinalizePlanSafe(map)
-						end
-						if lazy_plan_ok == true
-							or SuperBigMap.LazyUndergroundFeasibility.IMPLEMENTATION ~= true then
-							publish_deferred_surface_completion()
-						else
-							map.SuperBigMapSurfacePostPipelineRevalidationComplete = nil
-							map.SuperBigMapSurfacePostPipelineRevalidationError =
-								"lazy underground final capsule certificate failed"
-							LoadingFinish("surface lazy-underground capsule finalization failed", map, {
-								error = map.SuperBigMapSurfacePostPipelineRevalidationError,
-							}, false)
-							SuperBigMap.OptimizationTrace.Error(
-								"lazy capsule finalization", map,
-								map.SuperBigMapSurfacePostPipelineRevalidationError)
-							SuperBigMap.OptimizationTrace.Finish(map, false,
-								"lazy capsule finalization failed")
-						end
-					else
-						map.SuperBigMapSurfacePostPipelineRevalidationScheduled = nil
-						thread_ok = false
-						thread_err = "surface post-pipeline revalidation scheduling failed: "
-							.. tostring(revalidation_schedule_err)
-							.. " | synchronous fallback failed: " .. tostring(fallback_err)
-					end
-				else
-					map.SuperBigMapSurfacePostPipelineRevalidationScheduled = nil
-					thread_ok = false
-					thread_err = "surface post-pipeline revalidation scheduling failed: "
-						.. tostring(revalidation_schedule_err)
-				end
+				map.SuperBigMapSurfacePostPipelineRevalidationScheduled = nil
+				map.SuperBigMapSurfaceFinalGridRebuildPending = nil
+				EndSurfaceExpansionLoading(map)
+				thread_ok = false
+				thread_err = "surface post-pipeline revalidation scheduling failed: "
+					.. tostring(revalidation_schedule_err)
 			end
 		end
 		if not thread_ok then
-			SuperBigMap.OptimizationTrace.Error("surface expansion thread", map,
-				thread_err or thread_ok)
-			if deferred_surface_completion then
-				-- Fail closed: keep both the pending state and loading cover until a canonical
-				-- rebuild can be completed; never expose the transient gameplay grids.
-				map.SuperBigMapSurfacePostPipelineRevalidationError = tostring(thread_err or thread_ok)
-				LoadingFinish("surface expansion thread failed before final revalidation", map,
-					{ error = tostring(thread_err or thread_ok) }, false)
-			else
-				if map.SuperBigMapStretchPipelinePending == true then
-					local lifecycle = SuperBigMap.Lifecycle
-					if lifecycle and type(lifecycle.Apply) == "function" then
-						SafeCall(lifecycle.Apply, map, true)
-					end
+			SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map, thread_err)
+			if map.SuperBigMapStretchPipelinePending == true then
+				local lifecycle = SuperBigMap.Lifecycle
+				if lifecycle and type(lifecycle.Apply) == "function" then
+					SafeCall(lifecycle.Apply, map, true)
 				end
-				map.SuperBigMapStretchPipelinePending = false
-				map.SuperBigMapSurfaceStretchScheduled = false
-				EndSurfaceExpansionLoading(map)
-				LoadingFinish("surface expansion thread failed", map,
-					{ error = tostring(thread_err or thread_ok) }, false)
 			end
-			SuperBigMap.OptimizationTrace.Finish(map, false,
-				"surface expansion thread failed")
+			map.SuperBigMapStretchPipelinePending = false
+			map.SuperBigMapSurfaceStretchScheduled = false
+			EndSurfaceExpansionLoading(map)
+			LoadingFinish("surface expansion thread failed", map,
+				{ error = tostring(thread_err or thread_ok) }, false)
 		end
 	end)
 	if not schedule_ok then
-		SuperBigMap.OptimizationTrace.Error("surface stretch scheduling", map,
-			"CreateRealTimeThread rejected schedule")
+		SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map, schedule_err)
 		map.SuperBigMapStretchPipelinePending = false
 		map.SuperBigMapSurfaceStretchScheduled = false
 		EndSurfaceExpansionLoading(map)
-		SuperBigMap.OptimizationTrace.Finish(map, false,
-			"surface stretch schedule failed")
 	end
 	return schedule_ok == true
 end
@@ -18463,7 +12776,7 @@ function SuperBigMap.GenerationReadiness.LegacyUndergroundEvidence(map)
 		return false, "underground map object is unavailable"
 	end
 	local mapdata = map.mapdata
-	if type(mapdata) ~= "table" or mapdata.Environment ~= "Underground" then
+	if type(mapdata) ~= "table" or Engine.MapDataEnvironment(mapdata) ~= "Underground" then
 		return false, "map is not underground"
 	end
 	if map.SuperBigMapUndergroundPreparationFailed == true then
@@ -18475,11 +12788,9 @@ function SuperBigMap.GenerationReadiness.LegacyUndergroundEvidence(map)
 		return false, "map is not a Super Big Map underground"
 	end
 
-	-- Prepared is the dedicated persisted completion bit and has been written alongside the
-	-- underground stretch-success path since that path was introduced. Expanded only identifies
-	-- the full-sized allocation and is deliberately insufficient: a deferred source-layout backing
-	-- is already Expanded before any terrain/object transform or final passage alignment runs.
-	if map.SuperBigMapUndergroundPrepared == true then
+	-- A previously completed underground is authoritative even if it predates the readiness
+	-- MapVars. This branch only normalizes the new persistence schema; it never runs terrain work.
+	if map.SuperBigMapUndergroundPrepared == true or map.SuperBigMapExpanded == true then
 		return true, "legacy underground already records completed preparation"
 	end
 
@@ -18572,7 +12883,7 @@ function SuperBigMap.GenerationReadiness.RecoverLoadedUnderground(source)
 		if type(map) ~= "table" or seen[map] then return end
 		seen[map] = true
 		local mapdata = map.mapdata
-		if type(mapdata) ~= "table" or mapdata.Environment ~= "Underground" then return end
+		if type(mapdata) ~= "table" or Engine.MapDataEnvironment(mapdata) ~= "Underground" then return end
 		inspected = inspected + 1
 		if SuperBigMap.GenerationReadiness.RecoverPersistedUnderground(map, source) == true then
 			recovered = recovered + 1
@@ -18592,6 +12903,163 @@ function SuperBigMap.GenerationReadiness.RecoverLoadedUnderground(source)
 	return recovered, inspected
 end
 
+-- The old density audit ran after terrain/resource work, but before the final
+-- entrance commitment. A developed save cannot replay generation: deposits and
+-- anomalies may already be consumed, and the player may have built on the map.
+-- Recover only this late failure, preserving the population and terrain. The
+-- normal generator still requires every density target and rock seating at T1.
+function SuperBigMap.GenerationReadiness.IsLegacySurfaceDensityFailure(reason)
+	if type(reason) ~= "string" or not reason:find("surface top-up spacing audit failed:", 1, true) then
+		return false
+	end
+	local density = tonumber(reason:match("density_failures=(%d+)"))
+	if not density or density < 1 or density > 3 then return false end
+	for _, field in ipairs({ "duplicate_hex_pairs", "repulsion_violations",
+		"outer_ring_spacing_violations", "surface_quota_spacing_violations" }) do
+		if tonumber(reason:match(field .. "=(%-?%d+)")) ~= 0 then return false end
+	end
+	return true
+end
+
+function SuperBigMap.GenerationReadiness.RecoverLoadedSurfaceDensityFailure(surface)
+	local readiness = SuperBigMap.GenerationReadiness
+	local reason = surface and surface.SuperBigMapSurfaceStretchFailed
+	if not readiness.IsLegacySurfaceDensityFailure(reason) then return false, "not a recoverable density failure" end
+	local underground = Global("UndergroundMap")
+	if surface ~= Global("MainMap") or surface.SuperBigMapExpanded == true
+		or surface.SuperBigMapNativeGenerationComplete ~= true
+		or surface.SuperBigMapCityInitializationComplete ~= true
+		or surface.SuperBigMapStretchPipelinePending == true
+		or not underground or underground.SuperBigMapNativeGenerationComplete ~= true
+		or underground.SuperBigMapCityInitializationComplete ~= true
+		or underground.SuperBigMapUndergroundPrepared == true
+		or type(underground.SuperBigMapUndergroundDeferredGeometry) ~= "table" then
+		return false, "interrupted surface recovery evidence is incomplete"
+	end
+	local g = underground.SuperBigMapUndergroundDeferredGeometry
+	if type(surface.GetMapSize) ~= "function" then return false, "saved surface geometry unavailable" end
+	local size_ok, width, height = pcall(surface.GetMapSize, surface)
+	local tile = (Global("const") or {}).HeightTileSize
+	if not size_ok or type(tile) ~= "number" or type(g.desired_width_tiles) ~= "number"
+		or type(g.desired_height_tiles) ~= "number"
+		or width ~= g.desired_width_tiles * tile or height ~= g.desired_height_tiles * tile then
+		return false, "saved surface/deferred geometry mismatch"
+	end
+	local report = { version = 1, original_failure = reason, status = "repairing", sites = {} }
+	surface.SuperBigMapLegacySurfaceRecovery = report
+	local failure
+	local function require_recovery(ok, why)
+		if ok then return end
+		failure = tostring(why)
+		local abort; abort() -- engine error() may only log; this must unwind.
+	end
+	local pause, resume = Global("Pause"), Global("Resume")
+	local pause_ild, resume_ild = Global("PauseInfiniteLoopDetection"), Global("ResumeInfiniteLoopDetection")
+	local key = "SuperBigMapLegacySurfaceRecovery"
+	local ok, err = pcall(function()
+		require_recovery(type(pause) == "function" and type(resume) == "function", "pause API unavailable")
+		pause(key)
+		if type(pause_ild) == "function" then pause_ild(key) end
+		require_recovery(RestoreDeferredUndergroundGeometry(underground), "deferred geometry unavailable")
+		local scene = TerrainCopy.PendingSurfaceEntranceObjects(surface)
+		local valid = Global("IsValid")
+		local existing_elevators = {}
+		for anchor in pairs(scene.anchors) do
+			local elevator = anchor.elevator
+			if valid(elevator) then
+				-- An already-built pair may have a valid native footprint despite the
+				-- interrupted final stage. Adopt it in place only with complete link,
+				-- coordinate and terrain evidence; never move a completed building.
+				local twin, other = anchor.other, elevator.other
+				require_recovery(valid(twin) and twin.other == anchor and twin:GetMap() == underground
+					and valid(other) and other.other == elevator and twin.elevator == other
+					and elevator.passage == anchor and other.passage == twin
+					and elevator:GetMap() == surface and other:GetMap() == underground,
+					"completed Elevator links are incomplete")
+				local pos, epos = anchor:GetPos(), elevator:GetPos()
+				require_recovery(anchor.SuperBigMapCommittedPassageLocked == true
+					and twin.SuperBigMapCommittedPassageLocked == true
+					and pos:x() == anchor.SuperBigMapCommittedPassageX
+					and pos:y() == anchor.SuperBigMapCommittedPassageY
+					and pos:x() == epos:x() and pos:y() == epos:y(),
+					"completed Elevator moved from its saved commitment")
+				local template = (Global("BuildingTemplates") or {}).Elevator
+				local flat, outline = Global("IsTerrainFlatForPlacement"), Global("GetEntityOutlineShape")
+				require_recovery(template and type(template.GetBuildShape) == "function"
+					and type(flat) == "function" and type(outline) == "function"
+					and flat(surface.buildable, template:GetBuildShape(), pos, anchor:GetAngle())
+					and flat(surface.buildable, outline(anchor.entity), pos, anchor:GetAngle()),
+					"completed Elevator footprint is invalid; relocation refused")
+				existing_elevators[#existing_elevators + 1] = anchor
+			end
+		end
+		for _, anchor in ipairs(existing_elevators) do anchor.SuperBigMapPassagePadPrepared = true end
+		report.existing_elevators_kept = #existing_elevators
+		-- Vanilla construction saves its connection in snapped_to. Associate the
+		-- unfinished site and its group leader with the existing passage mover so
+		-- handles, deliveries and progress survive the corrected footprint.
+		local sites = {}
+		surface:MapForEach("map", "ConstructionSite", function(site)
+			local anchor = site.snapped_to
+			if site.building_class == "Elevator" and scene.anchors[anchor] then
+				site.SuperBigMapDeferredElevatorPassage = anchor
+				sites[#sites + 1] = site
+				report.sites[#report.sites + 1] = { handle = site.handle, before = tostring(site:GetPos()) }
+				local leader = site.construction_group and site.construction_group[1]
+				if valid(leader) and leader:GetMap() == surface then
+					leader.SuperBigMapDeferredElevatorPassage = anchor
+				end
+			end
+		end)
+		scene = TerrainCopy.PendingSurfaceEntranceObjects(surface)
+		if next(scene.anchors) ~= nil then
+			local clearance = TerrainCopy.BuildSurfaceEntranceClearance(surface, scene)
+			local aligned, stats = TerrainCopy.AlignPassagePairsToSharedHex(underground, {
+				source_bootstrap = true, prepare_surface_pad = true, surface_clearance = clearance,
+				only_unprepared_surface = true,
+			})
+			report.alignment = stats
+			require_recovery(aligned, stats and (tostring(stats.error) .. ": " .. tostring(stats.reason)))
+		end
+		local committed, why = TerrainCopy.ValidateSurfacePassageCommitment(underground, true)
+		require_recovery(committed, why)
+		for i, site in ipairs(sites) do
+			report.sites[i].after = tostring(site:GetPos())
+			local bbox = Global("GetConstructionBBox")
+			if type(bbox) == "function" then
+				site.construction_bbox = bbox(site)
+				local group = site.construction_group
+				local leader = group and group[1]
+				if valid(leader) and type(leader.construction_bbox) == "table" then
+					for n = 2, #group do if group[n] == site then leader.construction_bbox[n] = site.construction_bbox end end
+				end
+			end
+			if type(site.UpdateConstructionVisualization) == "function" then site:UpdateConstructionVisualization() end
+		end
+		underground.SuperBigMapPassageSurfaceFinalCommitted = true
+		-- Keep the historical failure in the persisted recovery record. Only the
+		-- validated entrance stage is completed; no terrain stretch, resource
+		-- top-up, decoration relocation, or colony reset is replayed on load.
+		surface.SuperBigMapExpanded = true
+		surface.SuperBigMapSurfaceStretchDone = true
+		surface.SuperBigMapSurfaceStretchFailed = false
+		local rewards_ok, rewards_error = SuperBigMap.DepositRules.FlushStartupTechnologySpawns(surface)
+		if not rewards_ok then
+			surface.SuperBigMapExpanded, surface.SuperBigMapSurfaceStretchDone = false, false
+			surface.SuperBigMapSurfaceStretchFailed = reason
+			require_recovery(false, rewards_error)
+		end
+		report.status = "complete"
+	end)
+	if type(resume_ild) == "function" then pcall(resume_ild, key) end
+	if type(resume) == "function" then pcall(resume, key) end
+	if not ok then
+		report.status, report.error = "failed", failure or tostring(err)
+		return false, report.error
+	end
+	return true, report
+end
+
 local function UndergroundExpansionReadiness(map)
 	if map.SuperBigMapNativeGenerationComplete ~= true then
 		return false, "underground native generation has not completed"
@@ -18602,6 +13070,14 @@ local function UndergroundExpansionReadiness(map)
 	local surface = Global("MainMap")
 	if type(surface) ~= "table" or surface == map then
 		return true, "native generation complete; no surface dependency"
+	end
+	if surface.SuperBigMapSurfaceStretchFailed then
+		return false, "surface expansion failed: " .. tostring(surface.SuperBigMapSurfaceStretchFailed), true
+	end
+	if surface.SuperBigMapSurfaceStretchScheduled == true
+		and cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true)
+		and surface.SuperBigMapSurfacePostPipelineRevalidationComplete ~= true then
+		return false, "surface final entrance validation has not completed"
 	end
 	if not cfg_bool("SURFACE_STRETCH_AT_START", false) then
 		return true, "native generation complete; surface expansion disabled"
@@ -18615,79 +13091,54 @@ local function UndergroundExpansionReadiness(map)
 		or (surface.SuperBigMapExpanded == true
 			and surface.SuperBigMapExpansionPending ~= true
 			and surface.SuperBigMapStretchPipelinePending ~= true) then
+		local committed, reason = TerrainCopy.ValidateSurfacePassageCommitment(map)
+		if not committed then
+			return false, "surface entrance preparation incomplete: " .. tostring(reason), true
+		end
 		return true, "native generation and surface expansion complete"
 	end
 	return false, "surface expansion transaction has not completed"
 end
 
--- SuperBigMapExpanded identifies an allocated/published mod map; it does NOT prove that the
--- deferred underground transform ran. In particular, source-bootstrap deliberately keeps each
--- live underground passage at its native coordinate while recording the shared future coordinate
--- in its commitment stamps. Releases through v963 could nevertheless promote that backing to
--- UndergroundPrepared solely because Expanded was true, permanently bypassing first-access
--- stretching and the final AlignPassagePairsToSharedHex call.
---
--- Repair only the exact, current-protocol false-positive shape. This is intentionally narrower
--- than a general "prepared map looks odd" recovery: a genuine completed/legacy underground must
--- never be stretched twice. The certificate requires every expected pair to be reciprocal and
--- locked, the surface half to occupy the shared final stamp, and the underground half to occupy
--- its distinct source stamp. Any incomplete or mixed evidence leaves the persisted state alone.
-function SuperBigMap.GenerationReadiness.RevokeDeferredUndergroundFalseCompletion(map)
-	if type(map) ~= "table" or map.SuperBigMapUndergroundPrepared ~= true
-		or map.SuperBigMapPassageBootstrapComplete ~= true
-		or map.SuperBigMapPassageSurfaceFinalCommitted ~= true then
-		return false, "not an exact deferred false-completion candidate"
-	end
-	local expected = tonumber(map.SuperBigMapPassageBootstrapCount)
-	if type(expected) ~= "number" or expected <= 0 then
-		return false, "committed passage count is unavailable"
-	end
-	local passages = ArtefactMapGet(map, "ElevatorPassage")
-	if #passages ~= expected then
-		return false, "live passage count does not match the committed bootstrap"
-	end
-	for index, underground_anchor in ipairs(passages) do
-		local surface_anchor = underground_anchor and underground_anchor.other
-		if not surface_anchor or surface_anchor.other ~= underground_anchor
-			or underground_anchor.SuperBigMapCommittedPassageLocked ~= true
-			or surface_anchor.SuperBigMapCommittedPassageLocked ~= true then
-			return false, "passage pair " .. tostring(index) .. " is not reciprocal and locked"
-		end
-		local ux, uy = PointXY(ObjectPosition(underground_anchor))
-		local sx, sy = PointXY(ObjectPosition(surface_anchor))
-		local source_x = tonumber(underground_anchor.SuperBigMapCommittedPassageSourceX)
-		local source_y = tonumber(underground_anchor.SuperBigMapCommittedPassageSourceY)
-		local final_x = tonumber(underground_anchor.SuperBigMapCommittedPassageX)
-		local final_y = tonumber(underground_anchor.SuperBigMapCommittedPassageY)
-		local surface_final_x = tonumber(surface_anchor.SuperBigMapCommittedPassageX)
-		local surface_final_y = tonumber(surface_anchor.SuperBigMapCommittedPassageY)
-		local exact_deferred_pair = type(ux) == "number" and type(uy) == "number"
-			and type(sx) == "number" and type(sy) == "number"
-			and type(source_x) == "number" and type(source_y) == "number"
-			and type(final_x) == "number" and type(final_y) == "number"
-			and source_x == ux and source_y == uy
-			and final_x == sx and final_y == sy
-			and surface_final_x == final_x and surface_final_y == final_y
-			and (source_x ~= final_x or source_y ~= final_y)
-		if not exact_deferred_pair then
-			return false, "passage pair " .. tostring(index)
-				.. " is not the exact source-live/final-stamped deferred shape"
+-- Only this terminal failure identifies a completed terrain/object transform
+-- stopped immediately before passage activation and enrichment top-ups. Never
+-- retry its one-way source stages, or infer completion from allocated size alone.
+function SuperBigMap.GenerationReadiness.CanResumePassageFailure(map)
+	if type(map) ~= "table" or map.SuperBigMapUndergroundPreparationFailed ~= true
+		or map.SuperBigMapPassageFailureRecovery or map.SuperBigMapUndergroundPrepared == true
+		or map.SuperBigMapExpanded == true or map.SuperBigMapForcedImpassDeferred == true
+		or map.SuperBigMapNativeGenerationComplete ~= true
+		or map.SuperBigMapCityInitializationComplete ~= true then return false end
+	local failure = map.SuperBigMapUndergroundStretchFailed
+	local signature = "final passage-pair alignment failed: underground passage pad preparation failed: refusing to flatten invalid Elevator footprint: blocked footprint hex"
+	if type(failure) ~= "string" or failure:sub(-#signature) ~= signature then return false end
+	if not map.mapdata or Engine.MapDataEnvironment(map.mapdata) ~= "Underground"
+		or not SuperBigMap.SectorGrid.IsModMap(map) then return false end
+	local geometry = map.SuperBigMapUndergroundDeferredGeometry
+	if type(geometry) ~= "table" or type(geometry.source_width_tiles) ~= "number"
+		or type(geometry.source_height_tiles) ~= "number"
+		or type(geometry.desired_width_tiles) ~= "number"
+		or type(geometry.desired_height_tiles) ~= "number"
+		or geometry.desired_width_tiles <= geometry.source_width_tiles
+		or geometry.desired_height_tiles <= geometry.source_height_tiles then return false end
+	local surface = Global("MainMap")
+	if not surface or surface.SuperBigMapExpanded ~= true
+		or not TerrainCopy.ValidateSurfacePassageCommitment(map) then return false end
+	local count, valid = 0, true
+	for _, passage in ipairs(ArtefactMapGet(map, "ElevatorPassage")) do
+		if passage.other and passage.other:GetMap() == surface then
+			count = count + 1
+			local x, y = PointXY(passage:GetPos())
+			if passage.SuperBigMapCommittedPassageLocked ~= true
+				or passage.SuperBigMapDeferredTunnelSpawnPending ~= true
+				or x ~= passage.SuperBigMapTrueUndergroundPassageX
+				or y ~= passage.SuperBigMapTrueUndergroundPassageY then valid = false end
 		end
 	end
-
-	map.SuperBigMapUndergroundPrepared = false
-	map.SuperBigMapUndergroundStretchDone = false
-	map.SuperBigMapUndergroundStretchPending = false
-	map.SuperBigMapUndergroundStretchFailed = nil
-	map.SuperBigMapUndergroundPreparationFailed = false
-	LoadingStep("revoked false deferred underground completion", {
-		pairs = #passages,
-		reason = "expanded backing was mistaken for completed underground transform",
-	}, map)
-	return true, "exact deferred source-live/final-stamped false completion revoked"
+	return valid and count > 0
 end
 
-local function RunUndergroundStretchIfEnabled(map, force_now, materialization_capability)
+local function RunUndergroundStretchIfEnabled(map, force_now)
 	if not cfg_bool("STRETCH_UNDERGROUND", false) then
 		return false, "underground stretch is disabled"
 	end
@@ -18695,42 +13146,12 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 	if not map then
 		return false, "underground target map is missing"
 	end
-	local capability_context
-	if materialization_capability ~= nil then
-		if force_now ~= true or type(materialization_capability) ~= "table"
-			or materialization_capability.schema
-				~= "SuperBigMap/v990/lazy-materialization-private-capability"
-			or type(materialization_capability.authorize) ~= "function" then
-			return false, "deferred pipeline materialization capability is malformed"
-		end
-		local call_ok, authorized, context, reason = pcall(
-			materialization_capability.authorize, materialization_capability, map)
-		if not call_ok or authorized ~= true or type(context) ~= "table"
-			or context.schema ~= "SuperBigMap/v990/lazy-materialization-private-capability"
-			or context.underground ~= map
-			or context.phase ~= "materialization-deferred-pipeline"
-			or type(context.descriptor) ~= "table" or type(context.report) ~= "table" then
-			return false, "deferred pipeline materialization capability was rejected: "
-				.. tostring(call_ok and (reason or context) or authorized)
-		end
-		capability_context = context
-		local debug = context.debug
-		if type(debug) == "table" and type(debug.records) == "table"
-			and #debug.records < (tonumber(debug.maximum_records) or 8) then
-			debug.records[#debug.records + 1] = {
-				stage = "pipeline-entry", sequence = #debug.records + 1,
-				capability_identity = true,
-				owner_identity = context.owner_identity == true,
-				module_reloaded = context.module_reloaded == true,
-				phase = context.phase,
-				map_identity = context.underground == map,
-				authorization_calls = context.authorization_calls,
-				authorization_depth = context.authorization_depth,
-			}
-		end
-	end
 	RestoreDeferredUndergroundGeometry(map)
-	SuperBigMap.GenerationReadiness.RevokeDeferredUndergroundFalseCompletion(map)
+	if map.SuperBigMapExpanded == true and map.SuperBigMapExpansionPending ~= true then
+		map.SuperBigMapUndergroundPrepared = true
+		map.SuperBigMapUndergroundStretchDone = true
+		map.SuperBigMapUndergroundStretchPending = false
+	end
 	if map.SuperBigMapUndergroundPrepared == true then
 		map.SuperBigMapUndergroundStretchDone = true
 		map.SuperBigMapUndergroundStretchPending = false
@@ -18738,7 +13159,9 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 	if map.SuperBigMapUndergroundStretchDone == true then
 		return force_now == true and true or false
 	end
-	if map.SuperBigMapUndergroundPreparationFailed == true then
+	local resume_passage_failure = force_now == true
+		and SuperBigMap.GenerationReadiness.CanResumePassageFailure(map)
+	if map.SuperBigMapUndergroundPreparationFailed == true and not resume_passage_failure then
 		return false, map.SuperBigMapUndergroundStretchFailed
 			or "a previous underground preparation attempt failed"
 	end
@@ -18782,53 +13205,47 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 		or (not ready_now and type(wait_msg) ~= "function")) then
 		return false, "required asynchronous engine functions are unavailable"
 	end
+	if resume_passage_failure then
+		-- A temporarily unready surface must not consume the single recovery attempt.
+		map.SuperBigMapPassageFailureRecovery = {
+			status = "running", original_failure = map.SuperBigMapUndergroundStretchFailed,
+			stage = "final passage alignment", terrain_replayed = false,
+		}
+		map.SuperBigMapUndergroundPreparationFailed = false
+	end
 	map.SuperBigMapUndergroundStretchPending = true
 	map.SuperBigMapUndergroundStretchRunning = true
 	map.SuperBigMapUndergroundStretchFailed = nil
-	map.SuperBigMapUndergroundPassagePairOK = nil
-	map.SuperBigMapUndergroundEnrichmentReachabilityOK = nil
 	if cfg_bool("OPTIMIZE_STRETCH_DEFERRED_REBUILDS", true) then
 		map.SuperBigMapStretchPipelinePending = true
 	end
 	local function run_pipeline()
-		local phase_heartbeat = capability_context and capability_context.diagnostic_heartbeat
-			or SuperBigMap.DiagnosticPhaseHeartbeat
-		local heartbeat_open_phase
-		local function HeartbeatPhase(phase, fields)
-			if heartbeat_open_phase then
-				phase_heartbeat(
-					map, heartbeat_open_phase, "AFTER", { next_phase = phase })
-			end
-			heartbeat_open_phase = tostring(phase)
-			phase_heartbeat(map, heartbeat_open_phase, "BEFORE", fields)
-		end
-		local function FinishHeartbeat(ok, reason)
-			if heartbeat_open_phase then
-				phase_heartbeat(map, heartbeat_open_phase,
-					ok == true and "AFTER" or "ERROR", { reason = reason })
-				heartbeat_open_phase = nil
-			end
-			phase_heartbeat(map, "underground-expansion-pipeline",
-				ok == true and "AFTER" or "ERROR", { reason = reason })
-		end
-		phase_heartbeat(map, "underground-expansion-pipeline", "BEFORE", {
-			force_now = force_now == true,
-			deadline_ms = capability_context and capability_context.deadline_ms,
-		})
 		LoadingStart("underground expansion first access", map, {
 			force_now = tostring(force_now == true),
 		})
-		local ready, readiness = UndergroundExpansionReadiness(map)
+		local ready, readiness, failed = UndergroundExpansionReadiness(map)
 		while not ready do
+			if failed then
+				map.SuperBigMapUndergroundStretchRunning = false
+				map.SuperBigMapUndergroundStretchPending = false
+				map.SuperBigMapStretchPipelinePending = false
+				map.SuperBigMapUndergroundPreparationFailed = true
+				map.SuperBigMapUndergroundStretchFailed = readiness
+				local msg = Global("Msg")
+				if type(msg) == "function" then
+					pcall(msg, "SuperBigMapUndergroundExpansionDone", map, false, readiness)
+				end
+				LoadingFinish("underground dependency failed", map, { error = readiness }, false)
+				return false, readiness
+			end
 			wait_msg("SuperBigMapExpansionReadinessChanged")
-			ready, readiness = UndergroundExpansionReadiness(map)
+			ready, readiness, failed = UndergroundExpansionReadiness(map)
 		end
 		-- LOADING PHASE starts only after dependencies are ready; waiting for engine events must
 		-- never hold the player behind a timing-dependent loading screen.
 		if type(SuperBigMap.ExpansionLoadingBegin) == "function" then
 			pcall(SuperBigMap.ExpansionLoadingBegin, "underground")
 			SetLoadingPhase("Expanding the underground map")
-			HeartbeatPhase("underground-loading-cover")
 		end
 		-- ExpansionLoadingBegin establishes its UI at render boundaries. Do not gate correctness on
 		-- a fixed millisecond delay; the caller's retained cover remains authoritative throughout.
@@ -18856,7 +13273,9 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 		local function RebuildFinalUndergroundGameplayGrids(stage)
 			return SuperBigMap.GenerationGrids.RebuildFinal(map, stage)
 		end
-		local ok_branch, branch_result, branch_err = pcall(function()
+		local terrain_stretch_error
+		local ok_branch, branch_err = pcall(function()
+			if not resume_passage_failure then
 			-- A surface Elevator may already be finished while its paired underground half is a
 			-- pending site with a destroyed linked_obj. Snapshot/remove only that underground half
 			-- before any position sweep; rebuild it after the final buildable grid exists.
@@ -18865,14 +13284,12 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 				error("deferred Elevator migration helpers are unavailable")
 			end
 			elevator_migrations = BeginDeferredElevatorMigration(map)
-			HeartbeatPhase("underground-deferred-elevator-migration")
 			-- Vanilla constructs, flattens, and clears buried-wonder footprints on the native map.
 			-- Deferred construction must preserve that transaction domain: create and clear now, while
 			-- actual access has begun but before any relief annotation or 6144->8192 transform. The live
 			-- wonder objects remain detached from grids until their markers reach final coordinates.
 			do
 				SetLoadingPhase("Preparing native underground wonder footprints")
-				HeartbeatPhase("underground-native-wonder-footprints")
 				local source_wonder_ok, source_wonder_result =
 					WonderVerticalDiagnostics.MaterializeDeferredUndergroundWondersOnSource(map)
 				if source_wonder_ok ~= true then
@@ -18880,7 +13297,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 						.. tostring(source_wonder_result))
 				end
 			end
-			HeartbeatPhase("underground-sync-mapdata-relief")
 			-- Renderer bounds must cover the full 8192 grid (same fix as the surface).
 			SafeCall( SyncMapDataToGrids, map)
 			-- Relief annotations BEFORE the underground terrain stretch (same as the surface).
@@ -18897,7 +13313,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 				error("underground native enrichment staging API is unavailable")
 			end
 			SetLoadingPhase("Preserving vanilla underground resources and anomalies")
-			HeartbeatPhase("underground-stage-native-enrichments")
 			local staged, stage_stats = position_deposits.StageAndRemoveNativeEnrichmentsForStretch(
 				map, "underground immediately before terrain stretch")
 			if staged ~= true then
@@ -18905,12 +13320,13 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 					.. tostring(stage_stats and stage_stats.error or "unknown error"))
 			end
 			SetLoadingPhase("Stretching the underground terrain")
-			HeartbeatPhase("underground-StretchSourceToFull")
 			local ok_s, n_grids = true, 0
 			if cfg_bool("EXPANSION_STEP_07_STRETCH_TERRAIN", true) then
 				ok_s, n_grids = StretchSourceToFull(map)
 				if ok_s ~= true or type(n_grids) ~= "number" or n_grids < 2 then
-					error("underground terrain stretch did not complete its height/type grids")
+					terrain_stretch_error = "underground terrain stretch did not complete its height/type grids"
+					error(terrain_stretch_error)
+					return
 				end
 			end
 			if cfg_bool("OPTIMIZE_UNDERGROUND_PASS_EDIT_BATCH", true)
@@ -18922,7 +13338,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			end
 			if type(ScaleDecorationsToFull) == "function" then
 				SetLoadingPhase("Repositioning underground rocks and decorations")
-				HeartbeatPhase("underground-scale-decorations-features")
 				ScaleDecorationsToFull(map, transform_pass_batch_active)
 			end
 			local feature_ok, feature_stats = RestoreTransferredPrefabFeatureGameLogic(map)
@@ -18931,7 +13346,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 					.. tostring(feature_stats and feature_stats.error or "unknown error"))
 			end
 			SetLoadingPhase("Reserving underground wonder footprints")
-			HeartbeatPhase("underground-reserve-wonder-footprints")
 			local reservation_ok, reservation_stats =
 				WonderVerticalDiagnostics.ReserveDeferredUndergroundWonderFootprints(
 					map, position_deposits)
@@ -18947,7 +13361,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 				error("underground native enrichment recreation API is unavailable")
 			end
 			SetLoadingPhase("Restoring vanilla underground resources and anomalies")
-			HeartbeatPhase("underground-recreate-native-enrichments")
 			local recreated, recreate_stats = position_deposits.RecreateStagedNativeEnrichments(
 				map, "underground after terrain and decoration stretch")
 			if recreated ~= true then
@@ -18956,7 +13369,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			end
 			if type(ScaleMarkersToFull) == "function" then
 				SetLoadingPhase("Repositioning underground resource deposits")
-				HeartbeatPhase("underground-scale-resource-markers")
 				local n_mark = ScaleMarkersToFull(map, false, transform_pass_batch_active)
 				local position_deposits = SuperBigMap.DepositRules
 				if position_deposits
@@ -18969,8 +13381,20 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 					end
 				end
 			end
+			-- The engine's own decor stage, re-run on the stretched underground exactly where the
+			-- surface runs it (config StretchDecorEnginePassUnderground, sbm_decor_topup): after the
+			-- decoration and marker passes moved every decor site, and before the resume below, so
+			-- any new group lands in the same authoritative passability rebuild. Cosmetic: a failure
+			-- is recorded, not fatal. The module holds the same rules on both maps and publishes its
+			-- own per-map record, so the underground result is readable independently of the surface.
+			local ug_decor_topup = SuperBigMap.DecorTopUp
+			if ug_decor_topup and type(ug_decor_topup.Run) == "function" then
+				SetLoadingPhase("Restoring underground decoration density")
+				local ug_decor_token = LoadingBegin("underground engine decor pass", map)
+				local ug_decor_ok, ug_decor_stats = ug_decor_topup.Run(map, transform_pass_batch_active)
+				LoadingEnd(ug_decor_token, ug_decor_stats, ug_decor_ok == true)
+			end
 			if transform_pass_batch_active then
-				HeartbeatPhase("underground-resume-combined-pass-edits")
 				local resume_token = LoadingBegin("underground resume combined pass edits", map)
 				local resume_ok, resume_err = ResumeUndergroundTransformPassEdits()
 				LoadingEnd(resume_token, {
@@ -18985,10 +13409,21 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			-- seat each retained wonder without replaying clearance on the expanded object population.
 			do
 				SetLoadingPhase("Creating underground wonders")
-				HeartbeatPhase("underground-materialize-wonders")
 				local wonder_ok, wonder_result = MaterializeDeferredUndergroundWonders(map)
 				if wonder_ok ~= true then
 					error("deferred underground wonder materialization failed: " .. tostring(wonder_result))
+				end
+			end
+			end -- source transform: never replay on a saved passage-stage failure
+			if resume_passage_failure then
+				-- Reservations are transient and their markers were consumed. Rebuild
+				-- from each live wonder's persisted source pose before any top-up; do not respawn
+				-- wonders or repeat native clearance on the already expanded map.
+				local reserved, reservation = WonderVerticalDiagnostics.ReserveDeferredUndergroundWonderFootprints(
+					map, SuperBigMap.DepositRules, true)
+				if not reserved or not reservation
+					or reservation.wonders ~= map.SuperBigMapDeferredUndergroundWonderCount then
+					error("saved underground wonder reservations could not be restored")
 				end
 			end
 			-- Entrance visuals are finalized only after the authoritative underground coordinate has
@@ -19004,7 +13439,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			-- the real underground entrances before any enrichment is accepted or moved.
 			if cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true) then
 				SetLoadingPhase("Finalizing reachable underground terrain")
-				HeartbeatPhase("underground-first-canonical-grid-rebuild")
 				-- Keep this explicit full-map rebuild even though the object transforms above now share one
 				-- pass-edit transaction. The underground map is not necessarily CurrentMap, and a successful
 				-- RebuildGrids/ResumePassEdits return does not prove that its asynchronous native pass grid is
@@ -19032,29 +13466,22 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 					error("final passage-pair alignment API is unavailable")
 				end
 				SetLoadingPhase("Aligning surface and underground passage entrances")
-				HeartbeatPhase("underground-align-passage-pairs")
-				local pair_ok, pair_stats = AlignPassagePairsToSharedHex(map, {
-					lazy_materialization_capability = materialization_capability,
-					lazy_materialization_context = capability_context,
-					diagnostic_heartbeat = phase_heartbeat,
-				})
-				map.SuperBigMapUndergroundPassagePairOK = pair_ok == true
+				local pair_ok, pair_stats = AlignPassagePairsToSharedHex(map)
 				if pair_ok ~= true then
-					return false, "final passage-pair alignment failed: "
+					error("final passage-pair alignment failed: "
 						.. tostring(pair_stats and pair_stats.error or "unknown error")
 						.. (pair_stats and pair_stats.reason
 							and (": " .. tostring(pair_stats.reason)) or "")
 						.. (pair_stats and pair_stats.underground_reason
 							and ("; underground=" .. tostring(pair_stats.underground_reason)) or "")
 						.. (pair_stats and pair_stats.surface_reason
-							and ("; surface=" .. tostring(pair_stats.surface_reason)) or "")
+							and ("; surface=" .. tostring(pair_stats.surface_reason)) or ""))
 				end
 				-- CityInitialized deliberately skipped SurfacePassage:Spawn while the source-sized
 				-- buildable grid disagreed with the expanded object grid. Align and prepare the immutable
 				-- true underground coordinate first, then create the deferred markers at that final
 				-- position so they cannot masquerade as blockers or retain a stale source coordinate.
 				SetLoadingPhase("Activating underground passage markers")
-				HeartbeatPhase("underground-activate-passage-markers-visuals")
 				local tunnel_ok, tunnel_result = MaterializeDeferredUndergroundTunnelSpawns(map)
 				if tunnel_ok ~= true then
 					error("deferred underground passage-marker activation failed: "
@@ -19092,7 +13519,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 				-- SpawnsAnomalyOnCityInit action now that its unobstructed-position query can use the
 				-- authoritative underground grids. This covers all present buried-wonder classes.
 				SetLoadingPhase("Restoring buried-wonder positions")
-				HeartbeatPhase("underground-reseat-wonders")
 				local pre_anomaly_reseat_token = LoadingBegin(
 					"underground reseat wonders before rare anomalies", map)
 				local pre_anomaly_reseat_ok, pre_anomaly_reseat_stats =
@@ -19105,8 +13531,35 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 						.. tostring(pre_anomaly_reseat_stats
 							and pre_anomaly_reseat_stats.error or "unknown error"))
 				end
+				-- MEASURED (v2 iteration 001, pinned-seed pair): between the "before reachability and
+				-- density" rebuild and this point the pipeline runs several object-grid transactions
+				-- (passage-pair alignment, deferred tunnel-marker activation, indicator restoration,
+				-- the reseat above). Each ResumePassEdits re-derives passability only over the region
+				-- it touched, and nothing rebuilds the buildable grid afterwards. Vanilla's
+				-- SpawnsAnomalyOnCityInit:Spawn -> FindUnobstructedDepositPos -> FindBuildableAround
+				-- is a deterministic spiral over object_hex_grid and map.buildable with no RNG, yet
+				-- with the same pinned underground seed BottomlessPit arrived 32 hexes from its
+				-- spawner on the unbuildable sentinel in one run and 9 hexes out on buildable ground
+				-- in the other: the same search read different grids. Settle both grids here so the
+				-- spawn's only inputs are the seed and the final terrain. RebuildFinal is idempotent
+				-- and whole-map; the closing call after the last object-grid transaction stays.
+				SetLoadingPhase("Settling underground grids before the wonder anomaly spawn")
+				RebuildFinalUndergroundGameplayGrids("before deferred wonder anomaly spawn")
+				-- Durable record of what the settle found pending, alongside the reachability report:
+				-- a changed passability digest here means the grids the spawn would otherwise have
+				-- read were stale.
+				local diagnostics = SuperBigMap.Diagnostics
+				map.SuperBigMapWonderSpawnGridSettle = diagnostics
+					and diagnostics.GenerationAuditEnabled and diagnostics.GenerationAuditEnabled() and {
+					stage = tostring(map.SuperBigMapFinalPassStage),
+					branch = tostring(map.SuperBigMapFinalPassBranch),
+					hash_before = tostring(map.SuperBigMapFinalPassHashBefore),
+					hash_after = tostring(map.SuperBigMapFinalPassHashAfter),
+					dirty = map.SuperBigMapFinalPassHashBefore ~= map.SuperBigMapFinalPassHashAfter,
+					rebuild_ms = tonumber(map.SuperBigMapFinalPassMs) or -1,
+					rebuild_count = tonumber(map.SuperBigMapFinalPassCount) or -1,
+				} or nil
 				SetLoadingPhase("Activating underground wonder anomalies")
-				HeartbeatPhase("underground-activate-wonder-anomalies")
 				local wonder_anomaly_token = LoadingBegin(
 					"underground activate buried wonder anomalies", map)
 				local wonder_anomaly_ok, wonder_anomaly_stats =
@@ -19136,7 +13589,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 					error("underground wonder-anomaly reachability repair is unavailable")
 				end
 				SetLoadingPhase("Positioning buried-wonder anomalies on reachable terrain")
-				HeartbeatPhase("underground-wonder-anomaly-reachability")
 				local wonder_reachability_token = LoadingBegin(
 					"underground repair buried wonder anomaly reachability", map)
 				local wonder_reachability_ok, wonder_reachability_stats =
@@ -19153,11 +13605,29 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			-- created extra enrichments and could relocate native underground markers.
 			do
 				local deposits = SuperBigMap.DepositRules
-				if deposits and capability_context == nil
+				if deposits
 					and cfg_bool("EXPANSION_STEP_13_CALCULATE_ENRICHMENT_ADDITIONS", false) then
 					if type(deposits.BeginUndergroundTopUpWallIgnore) ~= "function"
 						or type(deposits.EndUndergroundTopUpWallIgnore) ~= "function" then
 						error("underground rubble-wall density transaction is unavailable")
+					end
+					-- Native markers displaced by a wonder must claim reachable terrain before
+					-- additions reserve it with their family repulsion. Relocating them only
+					-- after top-ups can saturate every candidate (1S158E: native Metals versus
+					-- added Metals, 51,200 world-unit exclusion). The same strict validator
+					-- runs again after additions and rubble-wall restoration below.
+					if type(deposits.RelocateUnreachableUndergroundEnrichments) ~= "function" then
+						error("underground native enrichment reachability is unavailable")
+					end
+					local native_relocation_token = LoadingBegin("underground native enrichment reachability before additions", map)
+					local native_relocation_ok, native_relocation_stats =
+						deposits.RelocateUnreachableUndergroundEnrichments(map)
+					map.SuperBigMapNativeEnrichmentReachability = native_relocation_stats
+					LoadingEnd(native_relocation_token, native_relocation_stats, native_relocation_ok == true)
+					if native_relocation_ok ~= true then
+						error("underground native enrichment reachability failed before additions: "
+							.. tostring(native_relocation_stats and (native_relocation_stats.unresolved_details
+								or native_relocation_stats.error or native_relocation_stats.unresolved)))
 					end
 					local wall_token = LoadingBegin("underground suspend removable rubble walls", map)
 					local wall_begin_ok, wall_begin_stats =
@@ -19170,7 +13640,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 					local suite_ok, suite_err = pcall(function()
 						if type(deposits.TopUpDeposits) == "function" then
 							SetLoadingPhase("Distributing underground resources and anomalies")
-							HeartbeatPhase("underground-enrichment-topups")
 							TimedSafeCall("underground top-up resources", map,
 								deposits.TopUpDeposits, map)
 						end
@@ -19203,18 +13672,9 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 						error("underground enrichment reachability audit is unavailable")
 					end
 				SetLoadingPhase("Moving underground enrichments onto reachable terrain")
-				HeartbeatPhase("underground-enrichment-relocation", {
-					deadline_ms = capability_context and capability_context.deadline_ms,
-				})
 				local reachability_token = LoadingBegin(
 					"underground relocate unreachable enrichments", map)
-				local audit_ok, audit_stats = deposits.RelocateUnreachableUndergroundEnrichments(map, {
-					deadline_ms = capability_context and capability_context.deadline_ms,
-					deadline_started_ms = capability_context
-						and capability_context.deadline_started_ms,
-					diagnostic_heartbeat = phase_heartbeat,
-				})
-				map.SuperBigMapUndergroundEnrichmentReachabilityOK = audit_ok == true
+				local audit_ok, audit_stats = deposits.RelocateUnreachableUndergroundEnrichments(map)
 				LoadingEnd(reachability_token, {
 					moved = audit_stats and audit_stats.moved,
 					unresolved = audit_stats and audit_stats.unresolved,
@@ -19244,13 +13704,13 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 						and audit_stats.topup_only_last_rejection,
 				}, audit_ok == true)
 					if audit_ok ~= true then
-						return false, "underground enrichment reachability audit left "
+						error("underground enrichment reachability audit left "
 							.. tostring(audit_stats and audit_stats.unresolved or "unknown")
 							.. " unresolved markers: classes="
 							.. tostring(audit_stats and audit_stats.unresolved_by_class or "unknown")
 							.. " resources="
 							.. tostring(audit_stats and audit_stats.unresolved_by_resource or "unknown")
-							.. " (see unresolved_details in persisted relocation debug)"
+							.. " (see unresolved_details in LoadingTiming log)")
 					end
 					if type(deposits.ResolveBadgeMarkerOverlaps) == "function" then
 						TimedSafeCall("underground resolve marker overlaps", map,
@@ -19380,7 +13840,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 							error("temporary underground enrichment reveal API is unavailable")
 						end
 						SetLoadingPhase("Revealing underground enrichments for verification")
-						HeartbeatPhase("underground-diagnostic-enrichment-reveal")
 						local reveal_ok, reveal_stats =
 							deposits.RevealAllUndergroundEnrichmentsForTesting(map)
 						if reveal_ok ~= true then
@@ -19403,14 +13862,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 					if type(deposits.ClearTopUpPlacementPool) == "function" then
 						deposits.ClearTopUpPlacementPool(map)
 					end
-				elseif deposits and capability_context ~= nil
-					and cfg_bool("EXPANSION_STEP_13_CALCULATE_ENRICHMENT_ADDITIONS", false) then
-					-- Lazy first access publishes only the off-screen physical/core transaction here.
-					-- Density additions and every dependent audit are owned by the first EXTERNAL
-					-- slot-2 request.  That request retains its loading/interaction cover and runs the
-					-- same idempotent deferred transaction before the request is released.
-					map.SuperBigMapUndergroundEnrichmentState = "pending"
-					map.SuperBigMapUndergroundEnrichmentReachabilityOK = nil
 				end
 			end
 			end
@@ -19418,12 +13869,10 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			-- buildable-floor-only pools need the live grid.)
 			-- Every buried wonder now sits at its final pose on the final grids and carries its
 			-- rare anomaly, which is the lifecycle point at which vanilla has already run the
-			-- wonder's GameInit. Eager preparation completes it here; lazy preparation preserves the
-			-- same topups-before-GameInit order inside the covered first-external-load transaction.
-			if capability_context == nil
-				or not cfg_bool("EXPANSION_STEP_13_CALCULATE_ENRICHMENT_ADDITIONS", false) then
+			-- wonder's GameInit. Complete that same spawn lifecycle before the map is reported
+			-- prepared, so the finished underground is not missing objects GameInit attaches.
+			do
 				SetLoadingPhase("Completing buried-wonder spawn effects")
-				HeartbeatPhase("underground-wonder-GameInit")
 				local wonder_gameinit_token = LoadingBegin(
 					"underground run buried wonder GameInit", map)
 				local wonder_gameinit_ok, wonder_gameinit_stats =
@@ -19436,8 +13885,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 						.. tostring(wonder_gameinit_stats and wonder_gameinit_stats.error
 							or "unknown error"))
 				end
-			else
-				map.SuperBigMapUndergroundWonderGameInitDeferredForEnrichment = true
 			end
 			-- LAST WORD ON THE GAMEPLAY GRIDS. Everything above -- the pre-anomaly buried-wonder
 			-- reseat, anomaly activation, enrichment relocation and this GameInit pass -- runs inside
@@ -19449,30 +13896,10 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			-- closed. It is idempotent and whole-map, and both call sites run the same engine sequence.
 			if cfg_bool("EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS", true) then
 				SetLoadingPhase("Finalizing underground gameplay grids")
-				HeartbeatPhase("underground-closing-canonical-grid-rebuild")
 				RebuildFinalUndergroundGameplayGrids("after last object-grid transaction")
 				WonderVerticalDiagnostics.LogAll(map, "after_closing_grid_rebuild")
 			end
 		end)
-		-- Exact audit failures return a boolean sentinel instead of relying on error().  The engine
-		-- debugger can log and continue a Lua error; a pcall would then appear successful and could
-		-- publish a half-correct underground.  Normalize both ordinary exceptions and explicit false
-		-- returns into the single sticky pipeline failure path below.
-		if ok_branch then
-			if branch_result == false then
-				ok_branch = false
-			else
-				branch_err = nil
-			end
-		else
-			branch_err = branch_result
-		end
-		if heartbeat_open_phase then
-			phase_heartbeat(map, heartbeat_open_phase,
-				ok_branch and "AFTER" or "ERROR", { reason = branch_err })
-			heartbeat_open_phase = nil
-		end
-		HeartbeatPhase("underground-pipeline-cleanup-publication")
 		-- A failure anywhere between decoration movement and marker verification must still balance
 		-- the caller-owned pass transaction before diagnostics or lifecycle cleanup touch the map.
 		if transform_pass_batch_active then
@@ -19489,6 +13916,13 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 						.. tostring(cleanup_err)
 				end
 			end
+		end
+		if terrain_stretch_error then
+			ok_branch, branch_err = false, terrain_stretch_error
+		end
+		if map.SuperBigMapForcedImpassDeferred == true then
+			ok_branch = false
+			branch_err = "deferred underground forced impassability was not applied"
 		end
 		LoadingEnd(underground_pipeline_token, {
 			elevator_migrations = #elevator_migrations,
@@ -19516,6 +13950,18 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			local lifecycle = SuperBigMap.Lifecycle
 			if lifecycle and type(lifecycle.Apply) == "function" then SafeCall(lifecycle.Apply, map, true) end
 			map.SuperBigMapStretchPipelinePending = false
+		end
+		if ok_branch then
+			local final_ok,final_report=pcall(function()
+				local validation=SuperBigMap.DecorationValidation
+				if validation then validation.Run("Validate",map,"underground final placement") end
+				local seating=SuperBigMap.DecorationSeating
+				return seating and seating.RunUnderground(map)
+			end)
+			if not final_ok or (final_report and final_report.error) then
+				ok_branch=false
+				branch_err="underground decoration correction failed: "..tostring(final_ok and final_report.error or final_report)
+			end
 		end
 		if ok_branch then
 			-- Same derived-object record as the surface, for the underground CityInit spawns
@@ -19547,13 +13993,20 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 			map.SuperBigMapSkipNextLifecycleBoundsRebuild = nil
 		end
 		map.SuperBigMapUndergroundStretchRunning = false
+		if resume_passage_failure then
+			local report = map.SuperBigMapPassageFailureRecovery
+			report.status = ok_branch and "complete" or "failed"
+			report.error = not ok_branch and tostring(branch_err) or nil
+		end
 		local msg = Global("Msg")
 		if type(msg) == "function" then
 			local restore_token = ok_branch and Global("CurrentMap") == map
 				and CurrentElevatorRestoreToken(map) or nil
-			if restore_token then
+			-- An already-current map gets no subsequent CurrentMapChangeDone, even
+			-- when it has no player-built Elevator. Finalize wonders in that case too.
+			if ok_branch and Global("CurrentMap") == map then
 				pcall(msg, "SuperBigMapUndergroundSupplyReady", map,
-					restore_token.token_id, "already-current pipeline complete")
+					restore_token and restore_token.token_id, "already-current pipeline complete")
 			end
 			pcall(msg, "SuperBigMapUndergroundExpansionDone", map, ok_branch, branch_err)
 		end
@@ -19568,7 +14021,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 				error = ok_branch and "" or tostring(branch_err),
 			}, ok_branch)
 		end
-		FinishHeartbeat(ok_branch, branch_err)
 		return ok_branch == true, branch_err
 	end
 	if force_now == true then
@@ -19576,252 +14028,6 @@ local function RunUndergroundStretchIfEnabled(map, force_now, materialization_ca
 	end
 	create_thread(run_pipeline)
 	return true
-end
-
--- Runs only from Lazy.EnsureUndergroundFirstLoadReady after the physical/core map transaction is
--- complete and while the authoritative external slot-2 request still owns its loading and
--- interaction cover.  No native generation, terrain stretch, passage placement, or shared RNG is
--- reachable here.  Every mutating enrichment family is idempotent by exact current-vs-target
--- deficit, and every selected coordinate is revalidated against the live grids immediately before
--- commit by DepositRules.
-function SuperBigMap.RunDeferredUndergroundEnrichment(map, options)
-	options = type(options) == "table" and options or {}
-	local capability = options.capability
-	local capability_ok, authorized, owner = false, false, nil
-	if type(capability) == "table"
-		and capability.schema == "smr.sbm.lazy-underground-enrichment-capability.v1"
-		and type(capability.authorize) == "function" then
-		capability_ok, authorized, owner = pcall(
-			capability.authorize, capability, map, options.plan_id)
-	end
-	if capability_ok ~= true or authorized ~= true or type(owner) ~= "table"
-		or owner.underground ~= map or owner.plan_id ~= options.plan_id
-		or owner.capability ~= capability then
-		return false, {
-			schema = "smr.sbm.lazy-underground-enrichment-result.v1",
-			plan_id = tostring(options.plan_id or ""), final_audit_ok = false,
-			error = "private deferred enrichment capability was rejected",
-			candidate_samples = 0, validation_calls = 0, private_final_state = 0,
-		}
-	end
-	local deposits = SuperBigMap.DepositRules
-	local heartbeat = type(options.diagnostic_heartbeat) == "function"
-		and options.diagnostic_heartbeat or SuperBigMap.DiagnosticPhaseHeartbeat
-	local function emit(phase, boundary, fields)
-		if type(heartbeat) == "function" then pcall(heartbeat, map, phase, boundary, fields) end
-	end
-	local function result_failure(reason, budget_stats)
-		return false, {
-			schema = "smr.sbm.lazy-underground-enrichment-result.v1",
-			plan_id = tostring(options.plan_id or ""), final_audit_ok = false,
-			error = tostring(reason or "unknown deferred enrichment failure"):sub(1, 768),
-			candidate_samples = budget_stats and budget_stats.candidate_samples or 0,
-			validation_calls = budget_stats and budget_stats.validation_calls or 0,
-			expensive_validation_calls = budget_stats
-				and budget_stats.expensive_validation_calls or 0,
-			expensive_validation_by_deficit = budget_stats
-				and budget_stats.expensive_validation_by_deficit or "",
-			commits = budget_stats and budget_stats.commits or 0,
-			private_final_state = budget_stats and budget_stats.private_final_state or 0,
-			rejection_histogram = budget_stats and budget_stats.rejection_histogram or "",
-			first_rejections = budget_stats and budget_stats.first_rejections or "",
-		}
-	end
-	if not map or not map.mapdata or map.mapdata.Environment ~= "Underground"
-		or map.SuperBigMapUndergroundPrepared ~= true
-		or map.SuperBigMapUndergroundStretchDone ~= true then
-		return result_failure("deferred enrichment target/core state is invalid")
-	end
-	local required = {
-		"BeginBoundedUndergroundEnrichment", "SetBoundedUndergroundEnrichmentPhase",
-		"EndBoundedUndergroundEnrichment", "BeginUndergroundTopUpWallIgnore",
-		"EndUndergroundTopUpWallIgnore", "TopUpDeposits", "TopUpAnomalies",
-		"TopUpEffectDeposits", "RegisterClonedMarkers",
-		"RelocateUnreachableUndergroundEnrichments", "ResolveBadgeMarkerOverlaps",
-		"VerifyUndergroundWonderEnrichmentExclusion",
-		"EnsureDeferredUndergroundWonderAnomaliesReachable", "AuditTopUpVanillaRepulsion",
-	}
-	if type(deposits) ~= "table" then return result_failure("deposit rules are unavailable") end
-	for _, name in ipairs(required) do
-		if type(deposits[name]) ~= "function" then
-			return result_failure("deferred enrichment API is unavailable: " .. name)
-		end
-	end
-	local budget, budget_reason = deposits.BeginBoundedUndergroundEnrichment(
-		map, options.plan_id, options.private_seed, {
-			duration_ms = options.duration_ms,
-			phase_duration_ms = options.phase_duration_ms,
-			maximum_candidates = options.maximum_candidates,
-			maximum_validations = options.maximum_validations,
-			maximum_expensive_validations_per_deficit =
-				options.maximum_expensive_validations_per_deficit,
-			progress_batch = options.progress_batch,
-			progress_callback = heartbeat,
-		})
-	if not budget then return result_failure(budget_reason) end
-	local wall_owned, wall_stats = false, nil
-	local function set_phase(name)
-		local ok, reason = deposits.SetBoundedUndergroundEnrichmentPhase(budget, name)
-		if ok ~= true then error(reason) end
-		emit("underground-deferred-enrichment-" .. name, "BEFORE", {
-			plan_id = options.plan_id, trigger = options.trigger_kind,
-			attempt = options.attempt,
-		})
-	end
-	local call_ok, call_result = pcall(function()
-		set_phase("wall-suspension")
-		local ok, stats = deposits.BeginUndergroundTopUpWallIgnore(map)
-		if ok ~= true then
-			error("underground rubble-wall suspension failed: "
-				.. tostring(stats and stats.error or "unknown"))
-		end
-		wall_owned, wall_stats = true, stats
-		set_phase("resource-topups")
-		deposits.TopUpDeposits(map)
-		set_phase("anomaly-topups")
-		deposits.TopUpAnomalies(map)
-		set_phase("effect-topups")
-		deposits.TopUpEffectDeposits(map)
-		set_phase("wall-restoration")
-		local wall_restore_ok, wall_restore = deposits.EndUndergroundTopUpWallIgnore(map)
-		if wall_restore_ok ~= true then
-			error("underground rubble-wall restoration failed: "
-				.. tostring(wall_restore and wall_restore.error or "unknown"))
-		end
-		wall_owned = false
-		set_phase("register-markers")
-		deposits.RegisterClonedMarkers(map)
-		set_phase("reachability-relocation")
-		local relocation_ok, relocation = deposits.RelocateUnreachableUndergroundEnrichments(
-			map, {
-				deadline_ms = budget.deadline_ms,
-				deadline_started_ms = budget.started_ms,
-				diagnostic_heartbeat = heartbeat,
-			})
-		if relocation_ok ~= true then
-			error("reachability relocation left "
-				.. tostring(relocation and relocation.unresolved or "unknown")
-				.. " unresolved markers")
-		end
-		map.SuperBigMapUndergroundEnrichmentReachabilityOK = true
-		set_phase("overlap-resolution")
-		deposits.ResolveBadgeMarkerOverlaps(map, "deferred underground enrichment")
-		set_phase("wonder-exclusion-audit")
-		local exclusion_ok, exclusion = deposits.VerifyUndergroundWonderEnrichmentExclusion(
-			map, "deferred underground enrichment final")
-		if exclusion_ok ~= true then
-			error("wonder/enrichment exclusion failed: "
-				.. tostring(exclusion and exclusion.error or "unknown"))
-		end
-		local wonder_reach_ok, wonder_reach =
-			deposits.EnsureDeferredUndergroundWonderAnomaliesReachable(map, false)
-		if wonder_reach_ok ~= true then
-			error("wonder anomaly reachability audit failed: "
-				.. tostring(wonder_reach and wonder_reach.unresolved or "unknown"))
-		end
-		set_phase("repulsion-density-audit")
-		local repulsion_ok, repulsion = deposits.AuditTopUpVanillaRepulsion(
-			map, "deferred underground enrichment final")
-		if repulsion_ok ~= true then
-			error("final density/repulsion audit failed: density="
-				.. tostring(repulsion and repulsion.density_failures or "unknown")
-				.. " duplicate="
-				.. tostring(repulsion and repulsion.duplicate_hex_pairs or "unknown")
-				.. " spacing="
-				.. tostring(repulsion and repulsion.enrichment_spacing_violations or "unknown"))
-		end
-		local status = map.SuperBigMapEnrichmentTopUpStatus
-		for _, kind in ipairs({ "resources", "anomalies", "effects" }) do
-			local entry = type(status) == "table" and status[kind] or nil
-			if type(entry) ~= "table" or entry.complete ~= true
-				or tonumber(entry.remaining_shortfall) ~= 0 then
-				error("final " .. kind .. " top-up census is incomplete")
-			end
-		end
-		set_phase("closing-gameplay-grid-rebuild")
-		if map.SuperBigMapUndergroundWonderGameInitDeferredForEnrichment == true then
-			local wonder_gameinit_ok, wonder_gameinit_stats =
-				WonderVerticalDiagnostics.RunDeferredUndergroundWonderGameInit(
-					map, "after deferred enrichment placement")
-			if wonder_gameinit_ok ~= true then
-				error("deferred underground wonder GameInit failed: "
-					.. tostring(wonder_gameinit_stats and wonder_gameinit_stats.error
-						or "unknown"))
-			end
-			map.SuperBigMapUndergroundWonderGameInitDeferredForEnrichment = nil
-		end
-		local grids = SuperBigMap.GenerationGrids
-		if type(grids) ~= "table" or type(grids.RebuildFinal) ~= "function" then
-			error("final gameplay-grid rebuild API is unavailable")
-		end
-		grids.RebuildFinal(map, "after deferred underground enrichment transaction")
-		set_phase("post-rebuild-revalidation")
-		local final_relocation_ok, final_relocation =
-			deposits.RelocateUnreachableUndergroundEnrichments(map, {
-				deadline_ms = budget.deadline_ms,
-				deadline_started_ms = budget.started_ms,
-				diagnostic_heartbeat = heartbeat,
-			})
-		if final_relocation_ok ~= true
-			or tonumber(final_relocation and final_relocation.unresolved) ~= 0 then
-			error("post-rebuild enrichment reachability revalidation failed")
-		end
-		local final_repulsion_ok, final_repulsion = deposits.AuditTopUpVanillaRepulsion(
-			map, "deferred underground enrichment post-rebuild")
-		if final_repulsion_ok ~= true then
-			error("post-rebuild density/repulsion revalidation failed: "
-				.. tostring(final_repulsion and final_repulsion.first_repulsion_violation
-					or "unknown"))
-		end
-		return true
-	end)
-	local cleanup_errors = {}
-	if wall_owned then
-		local wall_ok, wall_result = deposits.EndUndergroundTopUpWallIgnore(map)
-		if wall_ok ~= true then
-			cleanup_errors[#cleanup_errors + 1] = "rubble-wall restoration failed: "
-				.. tostring(wall_result and wall_result.error or "unknown")
-		end
-		wall_owned = false
-	end
-	if type(deposits.ClearTopUpPlacementPool) == "function" then
-		local clear_ok, clear_error = pcall(deposits.ClearTopUpPlacementPool, map)
-		if not clear_ok then cleanup_errors[#cleanup_errors + 1] = tostring(clear_error) end
-	end
-	local budget_ok, budget_stats = deposits.EndBoundedUndergroundEnrichment(budget)
-	if budget_ok ~= true then cleanup_errors[#cleanup_errors + 1] = tostring(budget_stats) end
-	local failure = not call_ok and call_result or nil
-	if #cleanup_errors > 0 then
-		failure = tostring(failure or "") .. (#tostring(failure or "") > 0 and " | " or "")
-			.. table.concat(cleanup_errors, " | ")
-	end
-	if failure then
-		emit("underground-deferred-enrichment", "ERROR", { reason = failure })
-		return result_failure(failure, budget_stats)
-	end
-	local final = {
-		schema = "smr.sbm.lazy-underground-enrichment-result.v1",
-		plan_id = tostring(options.plan_id), trigger_kind = tostring(options.trigger_kind),
-		attempt = tonumber(options.attempt) or 0, final_audit_ok = true,
-		wall_ignore_owned = wall_stats ~= nil,
-		candidate_samples = budget_stats.candidate_samples,
-		validation_calls = budget_stats.validation_calls,
-		expensive_validation_calls = budget_stats.expensive_validation_calls,
-		expensive_validation_by_deficit = budget_stats.expensive_validation_by_deficit,
-		rng_calls = budget_stats.rng_calls,
-		commits = budget_stats.commits,
-		private_final_state = budget_stats.private_final_state,
-		elapsed_ms = budget_stats.elapsed_ms,
-		phase_sequence = budget_stats.phase_sequence,
-		phase_candidate_samples = budget_stats.phase_candidate_samples,
-		phase_validation_calls = budget_stats.phase_validation_calls,
-		rejection_histogram = budget_stats.rejection_histogram,
-		first_rejections = budget_stats.first_rejections,
-		error = "",
-	}
-	map.SuperBigMapUndergroundEnrichmentBoundedStats = final
-	emit("underground-deferred-enrichment", "AFTER", final)
-	return true, final
 end
 
 -- Persistent readiness handoff used by lifecycle completion events. PostNewMapLoaded may run
@@ -19842,14 +14048,6 @@ local function NotifyGenerationMilestone(map, milestone, source)
 	if milestone == "MapGenerated" then
 		map.SuperBigMapNativeGenerationComplete = true
 		map.SuperBigMapNativeGenerationCompleteSource = tostring(source or milestone)
-		if cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-			or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false) then
-			local feasibility = SuperBigMap.LazyUndergroundFeasibility
-			if type(feasibility) == "table"
-				and type(feasibility.ObservePublishedUnderground) == "function" then
-				pcall(feasibility.ObservePublishedUnderground, map)
-			end
-		end
 	elseif milestone == "CityInitialized" then
 		map.SuperBigMapCityInitializationComplete = true
 	else
@@ -19860,7 +14058,7 @@ local function NotifyGenerationMilestone(map, milestone, source)
 	map.SuperBigMapGenerationReadinessVersion = SuperBigMap.GenerationReadiness.VERSION
 	SignalExpansionReadinessChanged(map, tostring(milestone) .. ": " .. tostring(source or milestone))
 
-	local env = map.mapdata and map.mapdata.Environment
+	local env = map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 	if env == "Surface" then
 		if is_mod_map and map.SuperBigMapVanillaSourceMigration ~= true then
 			return RunSurfaceStretchIfEnabled(map, source)
@@ -19873,21 +14071,14 @@ local function NotifyGenerationMilestone(map, milestone, source)
 	return true
 end
 
-if type(SuperBigMap.LazyUndergroundFeasibility) == "table" then
-	SuperBigMap.LazyUndergroundFeasibility.RunDeferredPipeline = RunUndergroundStretchIfEnabled
-	SuperBigMap.LazyUndergroundFeasibility.RunDeferredEnrichment =
-		SuperBigMap.RunDeferredUndergroundEnrichment
-end
-
 local function NeedsDeferredUndergroundPreparation(map)
-	if not map or not map.mapdata or map.mapdata.Environment ~= "Underground" then
+	if not map or not map.mapdata or Engine.MapDataEnvironment(map.mapdata) ~= "Underground" then
 		return false, "target is not an underground map"
 	end
 	if not cfg_bool("STRETCH_UNDERGROUND", false) then
 		return false, "underground stretch is disabled"
 	end
 	RestoreDeferredUndergroundGeometry(map)
-	SuperBigMap.GenerationReadiness.RevokeDeferredUndergroundFalseCompletion(map)
 	local desired = map.SuperBigMapDesiredWidthTiles
 	local generator = map.SuperBigMapGeneratorWidthTiles
 	if not (type(desired) == "number" and type(generator) == "number" and desired > generator) then
@@ -19910,7 +14101,7 @@ local deferred_elevator_access_by_unit = setmetatable({}, { __mode = "k" })
 local function DeferredUndergroundTargetForElevator(elevator)
 	local other = elevator and elevator.other or nil
 	local target = TraversalObjectMap(other)
-	if target and target.mapdata and target.mapdata.Environment == "Underground" then
+	if target and target.mapdata and Engine.MapDataEnvironment(target.mapdata) == "Underground" then
 		return target
 	end
 	return nil
@@ -20304,9 +14495,6 @@ end
 
 local function PrepareDeferredUndergroundForElevator(unit, elevator, target)
 	local State = SuperBigMap.State
-	local lazy = SuperBigMap.LazyUndergroundFeasibility
-	local lazy_pending = type(lazy) == "table" and lazy.PendingForElevator(elevator) == true
-	local target_slot = target and target.slot or (lazy_pending and 2 or nil)
 	local gate = State.change_current_map_slot_wrapper
 	local create_thread = Global("CreateRealTimeThread")
 	local wait_msg = Global("WaitMsg")
@@ -20316,7 +14504,7 @@ local function PrepareDeferredUndergroundForElevator(unit, elevator, target)
 		or type(wait_msg) ~= "function" or type(msg) ~= "function" then
 		return false, "required first-access engine functions are unavailable"
 	end
-	if target_slot == nil then
+	if not target or target.slot == nil then
 		return false, "the linked underground map slot is unavailable"
 	end
 	if not return_map or return_map.slot == nil then
@@ -20331,7 +14519,7 @@ local function PrepareDeferredUndergroundForElevator(unit, elevator, target)
 	local request = { done = false, ok = false }
 	ElevatorTraversalAudit("FIRST_ACCESS_BEGIN", {
 		request = request_id, unit = tostring(unit), elevator = tostring(elevator),
-		target = tostring(target), target_slot = tostring(target_slot),
+		target = tostring(target), target_slot = tostring(target.slot),
 		return_map = tostring(return_map), return_slot = tostring(return_map.slot),
 	}, TraversalObjectMap(unit))
 
@@ -20379,13 +14567,11 @@ local function PrepareDeferredUndergroundForElevator(unit, elevator, target)
 		end
 		-- Our persistent custom dialog already covers both internal switches, so suppress the
 		-- vanilla map-switch artwork that would otherwise replace it for a frame.
-		local call_ok, call_result = pcall(gate, target_slot, false, "idChangeCurrentMapSlot")
+		local call_ok, call_result = pcall(gate, target.slot, false, "idChangeCurrentMapSlot")
 		request.call_ok = call_ok
 		request.call_result = call_result
-		local maps = Global("Maps")
-		target = type(maps) == "table" and maps[target_slot] or target
 		local target_ready = call_ok and call_result ~= false
-			and target and target.SuperBigMapUndergroundPrepared == true
+			and target.SuperBigMapUndergroundPrepared == true
 			and target.SuperBigMapUndergroundStretchDone == true
 			and Global("CurrentMap") == target
 		local return_ok, return_result = false, nil
@@ -20420,7 +14606,7 @@ local function PrepareDeferredUndergroundForElevator(unit, elevator, target)
 		request.ok = target_ready and return_ok and return_darkness_ok and camera_ok
 		request.reason = request.ok and "prepared underground and restored original view"
 			or (not call_ok and tostring(call_result))
-			or (target and target.SuperBigMapUndergroundStretchFailed)
+			or target.SuperBigMapUndergroundStretchFailed
 			or (target_ready and not return_darkness_ok and tostring(return_darkness_reason))
 			or (return_ok and not camera_ok and tostring(camera_reason))
 			or (target_ready and "the original map view could not be restored")
@@ -20461,10 +14647,10 @@ local function PrepareDeferredUndergroundForElevator(unit, elevator, target)
 	end
 	ElevatorTraversalAudit("FIRST_ACCESS_END", {
 		request = request_id, unit = tostring(unit), elevator = tostring(elevator),
-		target = tostring(target), target_slot = tostring(target_slot),
+		target = tostring(target), target_slot = tostring(target.slot),
 		ok = tostring(request.ok == true), done = tostring(request.done == true),
 		current_map = tostring(Global("CurrentMap")),
-		prepared = tostring(target and target.SuperBigMapUndergroundPrepared == true),
+		prepared = tostring(target.SuperBigMapUndergroundPrepared == true),
 		view_restored = tostring(Global("CurrentMap") == return_map),
 		return_map = tostring(return_map), return_slot = tostring(return_map.slot),
 		camera_restored = tostring(request.camera_ok == true),
@@ -20543,11 +14729,7 @@ local function PatchDeferredUndergroundElevatorAccess(source)
 					return UseElevatorWithRoverCloseRangeFallback(original, unit, elevator, ...)
 				end
 				local target = DeferredUndergroundTargetForElevator(elevator)
-				local lazy = SuperBigMap.LazyUndergroundFeasibility
-				local lazy_pending = type(lazy) == "table"
-					and lazy.PendingForElevator(elevator) == true
-				local needs_prepare = lazy_pending
-					or (target and NeedsDeferredUndergroundPreparation(target))
+				local needs_prepare = target and NeedsDeferredUndergroundPreparation(target)
 				if needs_prepare ~= true then
 					return UseElevatorWithRoverCloseRangeFallback(original, unit, elevator, ...)
 				end
@@ -20656,13 +14838,7 @@ local function PatchDeferredUndergroundHudAccess(source)
 		local original_press = frame.OnPress
 		frame.OnPress = function(button, gamepad)
 			local target, entry, entry_source = ResolveHudUndergroundTarget(button)
-			local requested_slot = target and target.slot
-				or entry and (entry.map_slot or entry.slot or entry.MapSlot)
-			local lazy = SuperBigMap.LazyUndergroundFeasibility
-			local lazy_pending = type(lazy) == "table"
-				and lazy.PendingForSlot(requested_slot) == true
 			local needs_prepare, reason = NeedsDeferredUndergroundPreparation(target)
-			needs_prepare = lazy_pending or needs_prepare
 			if not needs_prepare then
 				return original_press(button, gamepad)
 			end
@@ -20676,8 +14852,8 @@ local function PatchDeferredUndergroundHudAccess(source)
 			button.SuperBigMapUndergroundAccessClickRunning = true
 			create_thread(function()
 				local gate = State.change_current_map_slot_wrapper
-				if type(gate) == "function" and requested_slot then
-					gate(requested_slot, true, "idChangeCurrentMapSlot")
+				if type(gate) == "function" and target and target.slot then
+					gate(target.slot, true, "idChangeCurrentMapSlot")
 				end
 				button.SuperBigMapUndergroundAccessClickRunning = false
 			end)
@@ -20699,7 +14875,9 @@ end
 -- across the eventual switch. The committed entrance footprint is naturally valid before the
 -- native passage-pad preparation runs; final alignment never turns an invalid candidate into one.
 local function PatchDeferredUndergroundAccess(source)
-	if not cfg_bool("EXPANSION_STEP_02_STRETCH_AND_TRANSFORM_VANILLA_SOURCE", false) then return false end
+	if not cfg_bool("EXPANSION_STEP_02_STRETCH_AND_TRANSFORM_VANILLA_SOURCE", false) then
+		return false
+	end
 	PatchSupplyGridOverlayCopyGuard(source)
 	PatchElevatorSupplyTransactionBoundary(source)
 	SuperBigMap.ElevatorSupplyRepair.PatchConsumerConnection(source)
@@ -20710,24 +14888,6 @@ local function PatchDeferredUndergroundAccess(source)
 		end
 	end
 	local State = SuperBigMap.State
-	local lazy = SuperBigMap.LazyUndergroundFeasibility
-	if type(lazy) == "table" and lazy.IMPLEMENTATION == true then
-		local live_surface = lazy.StateSurface()
-		SuperBigMap.OptimizationTrace.Before("lazy persisted-state live re-entry validation",
-			live_surface)
-		local persisted_ok, persisted_reason = lazy.ValidatePersistedState(live_surface)
-		local live_report = live_surface
-			and live_surface.SuperBigMapLazyUndergroundFeasibilityReport or nil
-		if persisted_ok == true then
-			SuperBigMap.OptimizationTrace.After(
-				"lazy persisted-state live re-entry validation", live_surface, live_report)
-		else
-			SuperBigMap.OptimizationTrace.Error(
-				"lazy persisted-state live re-entry validation", live_surface,
-				persisted_reason, live_report)
-		end
-		lazy.PatchConstructionRoutes()
-	end
 	local current = Global("ChangeCurrentMapSlot")
 	if type(current) ~= "function" then
 		PatchDeferredUndergroundHudAccess(source)
@@ -20739,9 +14899,6 @@ local function PatchDeferredUndergroundAccess(source)
 		and State.underground_access_patch_version == GENERATOR_PATCH_VERSION then
 		PatchDeferredUndergroundHudAccess(source)
 		PatchDeferredUndergroundElevatorAccess(source)
-		if type(lazy) == "table" and lazy.IMPLEMENTATION == true then
-			lazy.PatchConstructionRoutes()
-		end
 		reapply_removed_diagnostics()
 		return true
 	end
@@ -20763,21 +14920,15 @@ local function PatchDeferredUndergroundAccess(source)
 		local maps = Global("Maps")
 		local target = type(maps) == "table" and maps[map_slot] or nil
 		RestoreDeferredUndergroundGeometry(target)
-		local env = target and target.mapdata and target.mapdata.Environment
-		local lazy = SuperBigMap.LazyUndergroundFeasibility
-		local lazy_pending, lazy_surface = false, nil
-		if type(lazy) == "table" then
-			lazy_pending, lazy_surface = lazy.PendingForSlot(map_slot)
-		end
+		local env = target and target.mapdata and Engine.MapDataEnvironment(target.mapdata)
 		local needs_prepare, decision = NeedsDeferredUndergroundPreparation(target)
-		needs_prepare = lazy_pending or needs_prepare
 		if not needs_prepare then
 			return original(map_slot, loading_screen, loading_screen_id)
 		end
 
 		-- A second switch request can arrive while the first caller is preparing the map. Wait for
 		-- that authoritative run rather than launching a second one over partially changed grids.
-		if target and target.SuperBigMapUndergroundStretchRunning == true then
+		if target.SuperBigMapUndergroundStretchRunning == true then
 			local wait_msg = Global("WaitMsg")
 			if type(wait_msg) == "function" then
 				wait_msg("SuperBigMapUndergroundExpansionDone", 120000)
@@ -20798,8 +14949,9 @@ local function PatchDeferredUndergroundAccess(source)
 			end
 		end
 
-		if target and (target.SuperBigMapUndergroundStretchFailed
-			or target.SuperBigMapUndergroundPreparationFailed == true) then
+		if (target.SuperBigMapUndergroundStretchFailed
+			or target.SuperBigMapUndergroundPreparationFailed == true)
+			and not SuperBigMap.GenerationReadiness.CanResumePassageFailure(target) then
 			show_failure(target.SuperBigMapUndergroundStretchFailed
 				or "A previous underground preparation attempt failed")
 			return false
@@ -20840,72 +14992,16 @@ local function PatchDeferredUndergroundAccess(source)
 		end
 
 		SetLoadingPhase("Preparing the underground map for first access")
-		local ok, err = true, nil
-		if lazy_pending then
-			local heartbeat = State.lazy_diagnostic_heartbeat_emitter
-			local authorize_heartbeat = State.lazy_diagnostic_heartbeat_authorize
-			local heartbeat_authorized = type(heartbeat) == "function"
-				and type(authorize_heartbeat) == "function"
-				and authorize_heartbeat(heartbeat) == true
-			if State.lazy_diagnostic_heartbeat_required == true
-				and not heartbeat_authorized then
-				err = "required diagnostic heartbeat capability was lost before materialization"
-				target = nil
-			else
-				heartbeat = heartbeat_authorized and heartbeat or nil
-				if heartbeat and not heartbeat(lazy_surface,
-					"lazy-wrapper-materialize-call", "BEFORE", {
-						route = "change-current-map-slot",
-					}) then
-					err = "required diagnostic wrapper heartbeat publication failed"
-					target = nil
-				else
-					target, err = lazy.Materialize(
-						lazy_surface, "change-current-map-slot", heartbeat)
-					if heartbeat then
-						heartbeat(target or lazy_surface, "lazy-wrapper-materialize-call",
-							target and "AFTER" or "ERROR", { reason = err })
-					end
-				end
-			end
-			ok = target ~= nil
-		else
-			ok, err = RunUndergroundStretchIfEnabled(target, true)
-		end
-		if ok == true and lazy_pending then
-			-- This wrapper is the authoritative first EXTERNAL slot-2 request. Generate/stretch may
-			-- internally reload modules or publish Maps[2], but those callbacks never reach this
-			-- trigger. Elevator preparation marks its hidden round trip before invoking this same
-			-- wrapper; all other authorized map-view/load routes share the view-switch identity.
-			local trigger_kind = State.deferred_elevator_hidden_roundtrip_active
-				and "elevator-transfer" or "view-switch"
-			local enrichment_heartbeat = State.lazy_diagnostic_heartbeat_emitter
-			local enrichment_authorize = State.lazy_diagnostic_heartbeat_authorize
-			if type(enrichment_heartbeat) ~= "function"
-				or type(enrichment_authorize) ~= "function"
-				or enrichment_authorize(enrichment_heartbeat) ~= true then
-				enrichment_heartbeat = nil
-			end
-			local enrichment_ok, enrichment_result =
-				lazy.EnsureUndergroundFirstLoadReady(
-					trigger_kind, lazy_surface, target,
-					enrichment_heartbeat)
-			if enrichment_ok ~= true then
-				ok = false
-				err = type(enrichment_result) == "table" and enrichment_result.error
-					or enrichment_result
-			end
-		end
+		local ok, err = RunUndergroundStretchIfEnabled(target, true)
 		if ok ~= true then
 			if screen_open then
 				if type(close_screen) == "function" then close_screen(screen_id, map_slot) end
 				if type(wait_render) == "function" then wait_render("scene") end
 			end
 			release_first_access_cover()
-			show_failure(err or (target and target.SuperBigMapUndergroundStretchFailed)
-				or "Preparation did not complete")
+			show_failure(err or target.SuperBigMapUndergroundStretchFailed or "Preparation did not complete")
 			LoadingFinish("underground first-access preparation failed", target,
-				{ error = tostring(err or (target and target.SuperBigMapUndergroundStretchFailed)) }, false)
+				{ error = tostring(err or target.SuperBigMapUndergroundStretchFailed) }, false)
 			return false
 		end
 		-- The loading cover is already owned. Make the destination's vanilla blanket state a
@@ -20967,8 +15063,9 @@ local function PatchDeferredUndergroundAccess(source)
 		local lifecycle_failed = after_token and after_token.status == "failed"
 		local lifecycle_missed = after_token and after_token.status == "queued"
 		local wonder_reseat_failure = target.SuperBigMapWonderLifecycleReseatFailed
-		if lifecycle_failed or lifecycle_missed or wonder_reseat_failure then
+		if lifecycle_failed or lifecycle_missed or wonder_reseat_failure or renderer_settled ~= true then
 			local restored_result = wonder_reseat_failure
+				or (renderer_settled ~= true and tostring(renderer_result))
 				or after_token and after_token.failure or
 				"CurrentMapChangeDone did not consume Elevator restore token "
 				.. tostring(switch_restore_token_id)
@@ -20999,9 +15096,6 @@ local function PatchDeferredUndergroundAccess(source)
 	State.underground_access_patch_version = GENERATOR_PATCH_VERSION
 	PatchDeferredUndergroundHudAccess(source)
 	PatchDeferredUndergroundElevatorAccess(source)
-	if type(lazy) == "table" and lazy.IMPLEMENTATION == true then
-		lazy.PatchConstructionRoutes()
-	end
 	reapply_removed_diagnostics()
 	return true
 end
@@ -21043,6 +15137,11 @@ local function HandleDeferredUndergroundMapChange(map_slot, map)
 			else
 				renderer_settled, renderer_result = SettleUndergroundSceneResources(
 					map, "already-current underground recovery completed")
+				if renderer_settled ~= true or map.SuperBigMapWonderLifecycleReseatFailed then
+					ok, err = false, tostring(map.SuperBigMapWonderLifecycleReseatFailed or renderer_result)
+					map.SuperBigMapUndergroundPreparationFailed = true
+					map.SuperBigMapUndergroundStretchFailed = err
+				end
 			end
 		end
 		if screen_open and type(close_screen) == "function" then
@@ -21137,16 +15236,6 @@ MapGeneration.RecoverLoadedUndergroundReadiness =
 	SuperBigMap.GenerationReadiness.RecoverLoadedUnderground
 MapGeneration.ReinvalidateExpandedTerrain = ReinvalidateExpandedTerrain
 MapGeneration.RestorePreparedMapDataForVanillaSession = RestorePreparedMapDataForVanillaSession
-if (cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-	or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false))
-	and type(SuperBigMap.LazyUndergroundFeasibility) == "table" then
-	MapGeneration.BuildLazyUndergroundCapsulePlanForTest =
-		SuperBigMap.LazyUndergroundFeasibility.BuildCapsulePlan
-	MapGeneration.LazyUndergroundDescriptorIsPrimitiveForTest =
-		SuperBigMap.LazyUndergroundFeasibility.PrimitiveTree
-	MapGeneration.ReconstructLazyUndergroundRecipeValuesForTest =
-		SuperBigMap.LazyUndergroundFeasibility.ReconstructRecipeValues
-end
 
 function MapGeneration.ApplyModBehavior()
 	local generate_source = cfg_bool("EXPANSION_STEP_01_GENERATE_AND_CAPTURE_VANILLA_SOURCE", false)
@@ -21195,14 +15284,6 @@ function MapGeneration.RestoreVanillaBehavior()
 	end
 	RestoreElevatorTraversalDiagnostics()
 	RestoreDeferredUndergroundElevatorAccess()
-	local lazy_restore = State.lazy_underground_runtime_restore
-	if type(lazy_restore) == "function" then
-		local restore_ok, restored = pcall(lazy_restore, "RestoreVanillaBehavior")
-		if not restore_ok or restored ~= true then
-			State.lazy_underground_runtime_restore_error =
-				"RestoreVanillaBehavior could not complete lazy runtime teardown"
-		end
-	end
 	RestoreExpandedElevatorPowerGate()
 	-- Restore process-shared MapData presets as part of the domain teardown too,
 	-- not only through the main-menu convenience path. This covers config disable,
@@ -21295,13 +15376,6 @@ function MapGeneration.RestoreVanillaBehavior()
 	State.change_current_map_slot_wrapper = nil
 	State.original_change_current_map_slot = nil
 	State.underground_access_patch_version = nil
-	State.lazy_diagnostic_heartbeat_emitter = nil
-	State.lazy_diagnostic_heartbeat_authorize = nil
-	State.lazy_diagnostic_heartbeat_required = nil
-	State.lazy_diagnostic_ready_target = nil
-	DiagnosticHeartbeat.sink = nil
-	DiagnosticHeartbeat.write_capability = nil
-	DiagnosticHeartbeat.clock_capability = nil
 	local hud_class = Engine.ClassTable and Engine.ClassTable("HUDButtonMapSwitch")
 	if type(hud_class) == "table" and State.underground_hud_init_wrapper
 		and hud_class.Init == State.underground_hud_init_wrapper

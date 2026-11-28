@@ -10,11 +10,58 @@ if type(SuperBigMap) ~= "table" then
 end
 
 local Engine = SuperBigMap.Engine
+local type,rawget,pcall,tostring,ipairs,pairs=type,rawget,pcall,tostring,ipairs,pairs
 local Global = Engine.Global
 local SafeCall = Engine.SafeCall
 local TryCall = Engine.TryCall
 local IsKindOfSafe = Engine.IsKindOf
+local FirstKindOfSafe = Engine.FirstKindOf
+-- Older/custom Engine tables retain the original ordered scalar behavior.
+if type(FirstKindOfSafe) ~= "function" then
+	FirstKindOfSafe = function(obj, classes, single_kind)
+		local last_value
+		for i = 1, #classes do
+			last_value = single_kind(obj, classes[i])
+			if last_value then return classes[i], last_value end
+		end
+		return nil, last_value
+	end
+end
 local ObjectPosition = Engine.ObjectPos
+
+-- Only immutable string matching is memoized, never an object's classification.
+-- Live class/parent/entity fields and every native kind predicate remain live.
+-- A replaced string.find keeps the original ordered calls, including side effects.
+local native_find = string.find
+local dump = string.dump
+local native_find_ok = false
+if type(dump) == "function" then
+	local lua_ok = pcall(dump, function() end)
+	local c_ok, c_error = pcall(dump, pcall)
+	local find_ok, find_error = pcall(dump, native_find)
+	native_find_ok = lua_ok and not c_ok and not find_ok and find_error == c_error
+end
+local function NameMatcher(patterns)
+	local cache, size = {}, 0
+	return function(value)
+		local library = string
+		if native_find_ok and library.find == native_find then
+			local matched = cache[value]
+			if matched ~= nil then return matched end
+			matched = false
+			for i = 1, #patterns do
+				if native_find(value, patterns[i], 1, true) then matched = patterns[i]; break end
+			end
+			if size >= 4096 then cache, size = {}, 0 end
+			cache[value], size = matched, size + 1
+			return matched
+		end
+		for i = 1, #patterns do
+			if string.find(value, patterns[i], 1, true) then return patterns[i] end
+		end
+		return false
+	end
+end
 
 -- Cached generation traversals can retain Lua wrappers after their native game objects have been
 -- destroyed (notably when underground enrichment markers are staged between decor annotation and
@@ -89,42 +136,31 @@ local underground_access_name_patterns = {
 -- stone" -- Marsgate, and any mystery-named class/controller) must never be
 -- cloned or repositioned: leave the player's mystery content completely alone.
 local mystery_name_patterns = { "BlackCube", "Marsgate", "Mystery" }
+local MatchMysteryName = NameMatcher(mystery_name_patterns)
+local MatchAccessName = NameMatcher(underground_access_name_patterns)
 local mystery_kinds = {
 	"MysteryBase",
 	"BlackCubeStockpileBase",
 	"BlackCubeMonolithBase",
 	"BlackCubeDumpSite",
 }
-local function IsMysteryRelatedObject(obj)
+local function IsMysteryRelatedObject(obj, excludes_kinds)
 	if not obj then
 		return false
 	end
 	local class = obj.class
 	if type(class) == "string" then
-		for i = 1, #mystery_name_patterns do
-			if string.find(class, mystery_name_patterns[i], 1, true) then
-				return true
-			end
-		end
+		if MatchMysteryName(class) then return true end
 	end
-	for i = 1, #mystery_kinds do
-		if IsKindOfSafe(obj, mystery_kinds[i]) then
-			return true
-		end
-	end
-	return false
+	return not excludes_kinds and FirstKindOfSafe(obj, mystery_kinds, IsKindOfSafe) ~= nil
 end
 
 local function MatchUndergroundAccessName(field, value)
 	if type(value) ~= "string" then
 		return false
 	end
-	for i = 1, #underground_access_name_patterns do
-		local pattern = underground_access_name_patterns[i]
-		if string.find(value, pattern, 1, true) then
-			return true, field, pattern
-		end
-	end
+	local pattern = MatchAccessName(value)
+	if pattern then return true, field, pattern end
 	return false
 end
 
@@ -157,17 +193,13 @@ local function ObjectMatchesUndergroundAccessName(obj)
 	return false
 end
 
-local function IsUndergroundAccessObject(obj)
+local function IsUndergroundAccessObject(obj, excludes_kinds)
 	if not IsLiveGameObject(obj) then
 		return false
 	end
 
-	for i = 1, #underground_access_clone_kinds do
-		local kind = underground_access_clone_kinds[i]
-		if IsKindOfSafe(obj, kind) then
-			return true, "kind", kind
-		end
-	end
+	local kind = not excludes_kinds and FirstKindOfSafe(obj, underground_access_clone_kinds, IsKindOfSafe)
+	if kind then return true, "kind", kind end
 
 	local matched, field, pattern = ObjectMatchesUndergroundAccessName(obj)
 	if matched then
@@ -177,12 +209,8 @@ local function IsUndergroundAccessObject(obj)
 	if type(obj.GetParent) == "function" then
 		local parent = SafeCall(obj.GetParent, obj)
 		if parent and parent ~= obj then
-			for i = 1, #underground_access_clone_kinds do
-				local kind = underground_access_clone_kinds[i]
-				if IsKindOfSafe(parent, kind) then
-					return true, "parent_kind", kind
-				end
-			end
+			local kind = FirstKindOfSafe(parent, underground_access_clone_kinds, IsKindOfSafe)
+			if kind then return true, "parent_kind", kind end
 
 			matched, field, pattern = ObjectMatchesUndergroundAccessName(parent)
 			if matched then
@@ -197,10 +225,22 @@ end
 -- Resource deposit MARKERS we copy: surface, subsurface (incl. deep), concrete/terrain.
 -- We copy the invisible MARKERS (which spawn the real deposit on scan), NOT spawned deposit
 -- objects -- and NO anomalies/effects (siblings under DepositMarker but not these classes).
+local resource_marker_kinds = { "SurfaceDepositMarker", "SubsurfaceDepositMarker", "TerrainDepositMarker" }
+local spawned_deposit_kinds = { "Deposit", "SubsurfaceAnomaly", "SubsurfaceAnomalyMarker", "EffectDepositMarker" }
 local function IsResourceDepositMarker(obj)
-	return IsKindOfSafe(obj, "SurfaceDepositMarker")
-		or IsKindOfSafe(obj, "SubsurfaceDepositMarker")
-		or IsKindOfSafe(obj, "TerrainDepositMarker")
+	local _, matched = FirstKindOfSafe(obj, resource_marker_kinds, IsKindOfSafe)
+	return matched
+end
+
+local transform_exclusion_kinds = {}
+do
+	local seen={}
+	for _,list in ipairs({mystery_kinds,underground_access_clone_kinds,
+		resource_marker_kinds,spawned_deposit_kinds,skip_clone_kinds}) do
+		for _,kind in ipairs(list) do if not seen[kind] then
+			seen[kind]=true;transform_exclusion_kinds[#transform_exclusion_kinds+1]=kind
+		end end
+	end
 end
 
 local function ShouldSkipObject(obj)
@@ -211,39 +251,36 @@ local function ShouldSkipObject(obj)
 	if obj.SuperBigMapEnrichmentClone then
 		return true
 	end
+	-- Most scatter objects match none of the gameplay/mystery/access classes.
+	-- One native union query proves all those negatives for this synchronous
+	-- classification. Live names and parent ownership must still be inspected.
+	local excludes_kinds = type(Engine.ExcludesKinds)=="function"
+		and Engine.ExcludesKinds(obj,transform_exclusion_kinds,IsKindOfSafe)
 
 	-- Never touch mystery content.
-	if IsMysteryRelatedObject(obj) then
+	if IsMysteryRelatedObject(obj, excludes_kinds) then
 		return true
 	end
 
 	-- Never clone underground entrance/access markers, symbols, or decoration. Game
 	-- references: UndergroundPassage.lua defines SurfaceUndergroundTunnelMarker /
 	-- Sign, and SurfacePassageRocks.lua uses ElevatorBuildIndicator_UndergroundRocks.
-	local underground = IsUndergroundAccessObject(obj)
+	local underground = IsUndergroundAccessObject(obj, excludes_kinds)
 	if underground then
 		return true
 	end
+	if excludes_kinds then return false end
 
 	-- Marker-based deposit copy: do NOT clone spawned deposit OBJECTS (we copy the markers
 	-- instead, which spawn on scan), and never copy anomalies or effect-deposit markers --
 	-- only resource deposit markers are wanted.
 	if not IsResourceDepositMarker(obj) then
-		if IsKindOfSafe(obj, "Deposit")
-			or IsKindOfSafe(obj, "SubsurfaceAnomaly")
-			or IsKindOfSafe(obj, "SubsurfaceAnomalyMarker")
-			or IsKindOfSafe(obj, "EffectDepositMarker") then
+		if FirstKindOfSafe(obj, spawned_deposit_kinds, IsKindOfSafe) then
 			return true
 		end
 	end
 
-	for i = 1, #skip_clone_kinds do
-		if IsKindOfSafe(obj, skip_clone_kinds[i]) then
-			return true
-		end
-	end
-
-	return false
+	return FirstKindOfSafe(obj, skip_clone_kinds, IsKindOfSafe) ~= nil
 end
 
 -- Resource deposit markers are ALWAYS cloned (never thinned by the decor skip-Nth cap,
@@ -366,6 +403,7 @@ local scale_stretch_allowlist = {
 	BottomlessPit = true,
 	JumboCave = true,
 }
+local MatchScaleKeepName = NameMatcher(scale_keep_kinds)
 
 -- True when this class name is expected to grow by the stretch ratio. Name-based, matching
 -- the parity gate `class-scale-expected`, so the mod and the gate cannot drift apart.
@@ -379,12 +417,7 @@ local function ClassScalesWithTerrain(cls)
 	if scale_keep_exact[cls] then
 		return false
 	end
-	for i = 1, #scale_keep_kinds do
-		if string.find(cls, scale_keep_kinds[i], 1, true) then
-			return false
-		end
-	end
-	return true
+	return not MatchScaleKeepName(cls)
 end
 
 local function ObjectScalesWithTerrain(obj)

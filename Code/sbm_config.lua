@@ -16,30 +16,36 @@ local config = {}
 -- disabled in published builds.
 config.DebugLoggingEnabled = false
 config.DebugLoadingTimings = false
+-- Temporary 1.1 compatibility investigation; enable only for diagnostic sessions.
+config.DebugCompatibility = false
 config.DebugEnrichmentAudit = false
 config.DebugElevatorTraversal = false
 config.DebugElevatorSupply = false
 config.DebugElevatorLogistics = false
+config.DebugElevatorRocks = false
 config.DebugZoom = false
 config.DebugOverviewCamera = false
 config.DebugSectorInteraction = false
 config.DebugOverviewGridVisuals = false
 config.DebugUndergroundDecorationPositions = false
+-- Exhaustive investigation on BOTH surface and underground. Explicitly disabled
+-- for release-configuration timing/lifecycle tests; enable for diagnostic campaigns.
+-- This gates exhaustive source/final/load/switch/spawn audits, not production
+-- placement fixes or their scoped transactional safety checks. Time the final
+-- release configuration separately (underground preparation must be <60 s).
+config.DecorationValidation = false
 -- Focused temporary parity trace: scalar-only and independent from the broad release-debug gate.
--- Keep enabled until the fresh vanilla/expanded twin isolates reservation versus consumer drift.
-config.TraceUndergroundSeedReservation = true
--- Focused trace for the underground entrance oracle: which blank map was picked, the two
--- authored marker positions, and where the stretch puts them. Keep on while entrances move.
-config.TraceUndergroundOracle = true
+-- Enable only during explicit native/expanded seed-parity investigations.
+config.TraceUndergroundSeedReservation = false
 -- Focused outer-ring terrain-crease trace. It records only detector/repair scalars and is
 -- independent from the broad release-debug gate.
-config.TraceTerrainCreaseRepair = true
+config.TraceTerrainCreaseRepair = false
 -- Focused one-run audit of the bounded failed-footprint retry.  It records only
 -- prior/current site provenance and patch construction, independent of broad debug logging.
-config.TraceOuterResourceRetryProvenance = true
+config.TraceOuterResourceRetryProvenance = false
 -- Diagnostic: record what the native source actually produced, at migration time, so a run can
 -- prove nothing was destroyed after transfer without needing a second reproducible vanilla process.
-config.NativeSourceManifest = true
+config.NativeSourceManifest = false
 -- Focused one-run parity trace. This is deliberately default-off; the Ralph harness may enable the
 -- runtime constant before fresh twins to compare every stock generator procedure and rock delta.
 config.TraceUndergroundRockParity = false
@@ -174,11 +180,11 @@ config.PreventLandingPadFlatten = true
 -- any Elevator cursor/site fallback through the no-flatten path on Super Big Map maps.
 config.PreventElevatorFlatten = true
 
--- TEMP test aids: show bottom-right buttons that (1) open the normal Elevator placement cursor,
--- unlock and quick-build the next placed Elevator, (2) follow the normal underground map switch
--- path, (3) reveal every surface sector, and (4) reveal all underground resources, anomalies,
--- effects, buried wonders, and darkness for inspection.
-config.PlaceElevatorButtonEnabled = true
+-- Test aids, off in published builds: bottom-right buttons that (1) open the normal Elevator
+-- placement cursor, unlock and quick-build the next placed Elevator, (2) follow the normal
+-- underground map switch path, (3) reveal every surface sector, and (4) reveal all underground
+-- resources, anomalies, effects, buried wonders, and darkness for inspection.
+config.PlaceElevatorButtonEnabled = false
 
 -- Impassable edge border (WORLD UNITS) kept around the expanded map. DEFAULT is full
 -- passability (0) so a rover unloaded from a rocket that lands anywhere -- including near
@@ -247,9 +253,11 @@ config.TopUpSectorBalancedPlacement = true
 -- every fallback marker a meaningful distance from every other enrichment. Candidate sampling
 -- continues until this hard axial-hex clearance is met; it never drops to adjacent unique hexes.
 config.UndergroundFallbackMinimumHexDistance = 6
--- Surface anomaly density additions use the final physical perimeter. The placement code derives
--- that band from the live final sector geometry; this value is only its general width.
-config.TopUpAnomalyOuterRingSectors = 2
+-- Width of the perimeter band that surface anomaly top-ups were once confined to (2026-08-23).
+-- Owner ruling 2026-09-26: 0, so anomaly top-ups use the whole-map, sector-balanced placement of
+-- the deposit top-ups with vanilla repulsion; one per "oasis" cluster slot is then moved into its
+-- cluster (OuterResourceClusterAnomalyPercent).
+config.TopUpAnomalyOuterRingSectors = 0
 config.TopUpAnomalyLowAreaPercent = 35
 -- Emphasize mountain bases in the added population rather than treating them as a rare tie-breaker.
 -- This percentage of each surface anomaly shortfall is selected first from strict flat/buildable
@@ -260,7 +268,10 @@ config.TopUpAnomalyMountainBaseMinimumPercent = 75
 -- Sample every unscanned sector evenly instead of relying on the ordinary whole-map random pool to
 -- hit those bands by chance. Only the strongest few base candidates per sector enter the reserved
 -- mountain-base selector, preventing broad central flats from overwhelming narrow mountain feet.
-config.TopUpAnomalySurfaceSamplesPerSector = 64
+-- Owner ruling 2026-09-26 put anomaly top-ups back on this whole-map path; 64 samples in each of
+-- ~400 sectors cost 2.4 s of START-to-T1 at 61N136W for ~28 placements; 16 still cost 0.76 s. 8
+-- (the minimum) still gives every sector candidates (a few thousand in total).
+config.TopUpAnomalySurfaceSamplesPerSector = 8
 config.TopUpAnomalyMountainBaseCandidatesPerSector = 8
 -- Ignore tiny rolling-ground height differences: at least one surrounding sample must rise this
 -- many metres above the flat candidate, and relief must appear in at least two ring samples.
@@ -285,10 +296,9 @@ config.MountainBaseOutermostResourceMinimumPercent = 60
 -- the eventual resource type is not known yet.
 config.MountainBaseQuotaMinimumHexDistance = 3
 config.TopUpEnrichmentMinimumHexDistance = 3
--- The final surface spacing audit retains the exact marker order, pair counters, predicates, and
--- first-violation order while a conservative dual spatial index omits pairs that are provably too
--- far apart to affect any rule. Underground retains the literal quadratic audit, and any failed
--- coverage certificate falls back to it on the surface as well.
+-- Preserve the final surface spacing audit's exact marker order, counters, predicates, and
+-- first-violation order while a conservative dual index omits only pairs beyond every hard
+-- world/axial threshold. A failed coverage certificate is fatal rather than a quadratic fallback.
 config.OptimizeTopUpHardSpacingSpatialIndex = true
 -- A two-sector ring has materially less natural flat foothill area than the prior three-sector
 -- policy. Retain only the smallest extra set of deterministic low-slope foothills needed to
@@ -296,10 +306,6 @@ config.OptimizeTopUpHardSpacingSpatialIndex = true
 config.MountainBaseApronMaximumCount = 288
 config.MountainBaseApronCoreRadiusHexes = 4
 config.MountainBaseApronFeatherRadiusHexes = 20
--- Evaluate the broad organic apron feather on bounded native grids. Each patch snapshots its
--- exact preimage before copyback; a later failure restores those snapshots in reverse before the
--- literal legacy raster is allowed to run.
-config.OptimizeMountainBaseApronNativeRaster = true
 
 -- Once resource top-ups have chosen their final coordinates, prepare only the terrain that their
 -- gameplay actually needs in the physical outer two-sector band.  Subsurface and terrain deposits
@@ -313,39 +319,6 @@ config.OptimizeMountainBaseApronNativeRaster = true
 -- safety margin stay perfectly level. This avoids the smooth artificial terrace left by flattening
 -- the full rebuild guard. The rule is geometry-only and contains no scenario or sector-name cases.
 config.PrepareOuterResourceTerrain = true
--- Preserve the terrain formula and patch order while evaluating its broad organic feather on a
--- bounded coarse mask and applying the millions of height blends with native grid arithmetic.
--- Any unavailable/failed native primitive discards the working compute grid and reruns the exact
--- legacy rasterizer from the untouched source height grid.
-config.OptimizeOuterResourceTerrainNativeRaster = true
--- Resource terrain edits are confined to the physical outer two-sector ring. Rebuild passability
--- only for that ring (plus the stock two-pass-tile dependency margin) before the resource audit;
--- later whole-map final rebuilds remain unchanged and authoritative.
-config.OptimizeOuterResourceTerrainRingRebuild = true
--- The two outer passage pads are the only terrain writes after the authoritative outer-ring
--- rebuild. Retain their exact native-raster visit disks and rebuild just those disks before the
--- depth-zero planner and after publication. Any incomplete provenance, unexpected object extent,
--- height mutation, API failure, or transaction-order mismatch invokes the former whole-map
--- canonical rebuild at the affected boundary (both boundaries when preplan proof is unavailable).
-config.OptimizeSurfaceSingleFlushFinalization = true
--- Plan every Surface enrichment before terrain shaping, then publish the resource and Elevator-pad
--- height edits through the same outer-ring passability/buildable transaction.  The capsule planner
--- can reuse that exact fresh-grid certificate and only rebuild after its two object publications.
-config.OptimizeSurfaceCoalescedOuterRingPublication = true
--- On the initial pass, retain the broad natural feather, then settle connected components containing
--- a high-relief extractor or landing pad once with the minimum transition width. This mirrors the
--- successful post-rebuild repair geometry without discarding the seamless outer blend.
-config.OptimizeOuterResourceTerrainNativePrecondition = true
--- Mountain-relief samples do not participate in rocket-pad candidate scoring. Preserve the
--- candidate table shape with neutral placeholders, then evaluate the identical eight-direction
--- relief predicate only for each selected group winner. Disabling this flag restores the literal
--- eager per-candidate sampling path.
-config.OptimizeOuterResourceRocketReliefDeferral = true
--- Rocket-pad coordinates are policy outputs rather than vanilla content. Visit the unchanged
--- exhaustive offset disk through a map-seeded private permutation and retain the unchanged score's
--- best valid candidate from a fixed sample. Every group must complete before any pad patch is
--- published; otherwise the exact exhaustive scorer reruns from an untouched journal and mask.
-config.OptimizeOuterResourceRocketBoundedPlanner = true
 config.OuterResourceExtractorCoreRadiusHexes = 3
 config.OuterResourceExtractorFeatherRadiusHexes = 7
 config.OuterResourceSurfaceCoreRadiusHexes = 1
@@ -364,13 +337,29 @@ config.OuterResourceClusterMaximumExtractorDeposits = 3
 -- five members in one cluster.
 config.OuterResourceClusterMaximumTotalMembers = 5
 config.OuterResourceClusterRadiusHexes = 12
-config.OuterResourceClusterMinimumCount = 6
-config.OuterResourceClusterMaximumAnomalies = 3
+-- The number of outer-ring resource clusters is drawn per map from the mod's private
+-- seed-derived placement stream, uniformly over this inclusive range, so the same map seed
+-- always yields the same count. Every cluster keeps its rocket landing pad, so the pad maximum
+-- must cover the cluster maximum.
+config.OuterResourceClusterMinimumCount = 8
+config.OuterResourceClusterMaximumCount = 12
+-- Owner ruling 2026-09-26: every cluster is an "oasis" of varied rewards. No badge repeats inside
+-- a cluster (each resource kind, the anomaly and the dome bonus appear at most once), so a cluster
+-- holds at most one anomaly. This share of clusters gets one; the rest of the anomaly top-ups use
+-- the whole-map, sector-balanced placement of the deposit top-ups (TopUpAnomalyOuterRingSectors=0).
+config.OuterResourceClusterMaximumAnomalies = 1
+config.OuterResourceClusterAnomalyPercent = 75
+-- This share of clusters also gets one dome bonus (vista or research site) from the dome-effect
+-- top-up budget, placed inside the cluster so players are drawn to build a dome there.
+config.OuterResourceClusterDomeBonusPercent = 33
+config.OuterResourceClusterDomeBonusTypes = { "BeautyEffectDeposit", "ResearchEffectDeposit" }
 config.OuterResourceRocketPadExtraFeatherHexes = 6
-config.OuterResourceRocketPadMaximumCount = 10
--- A dome-effect top-up may enter the otherwise excluded perimeter only at a newly modified,
--- engine-verified mountain rocket pad.  Ordinary perimeter terrain remains excluded.
-config.MountainRocketPadsAllowDomeEffects = true
+config.OuterResourceRocketPadMaximumCount = 12
+-- A dome-effect top-up could once enter the otherwise excluded perimeter at a newly modified,
+-- engine-verified mountain rocket pad. Owner ruling 2026-09-26: off. Dome effects in clusters are
+-- now the planned oasis dome bonus (OuterResourceClusterDomeBonusPercent); unplanned pad effects
+-- would overfill clusters and could repeat a badge. Ordinary perimeter terrain remains excluded.
+config.MountainRocketPadsAllowDomeEffects = false
 
 -- RESOURCE TOP-UP (sbm_deposits.lua TopUpDeposits). The generator places the native (Big) deposit
 -- count; over the larger 20x20 that is below vanilla density. When true, extra source resource
@@ -419,7 +408,7 @@ config.ExpansionStep01GenerateAndCaptureVanillaSource = true
 -- InitBuildableGrid, ProcessBuildableGrid, MaskBuildableGrid, GetPlayableArea, and native enrichment
 -- placement therefore all consume the same backing and object state as pure vanilla. Only after that
 -- transaction finishes are its terrain and generated objects migrated into the expanded destination.
-config.GenerateVanillaSourceOnTemporaryBacking = false
+config.GenerateVanillaSourceOnTemporaryBacking = true
 -- 02: Stretch the source terrain, transform each captured enrichment proportionally, align it
 -- to the final hex/terrain height, verify the result, and rebuild the final gameplay grids.
 config.ExpansionStep02StretchAndTransformVanillaSource = true
@@ -501,62 +490,30 @@ config.StretchRelocateStartSector = true
 -- the pair by object reference -- equal transforms on both maps preserve that correspondence).
 -- Underground enrichment density is restored after the final buildable grid exists.
 config.StretchUnderground = true
--- Preserve the cheap generated underground source/plan at START. The existing first-access gate
--- completes the proportional transformation, wonders, passages, markers, and decorations only
--- when the player presses Place Elevator.
+-- Preserve the cheap generated underground source/plan at START. The first-access gate completes
+-- the proportional transformation, wonders, passages, markers, and decorations on the first
+-- switch to the underground.
 config.DeferUndergroundExpansionUntilFirstAccess = true
--- v965 feasibility seam for deferring the *native underground allocation and source generation*
--- as well as its existing stretch. This is deliberately diagnostic-only and default-off: it
--- captures a saveable primitive generation descriptor and computes the two deterministic surface
--- passage capsules that a future lazy transaction would publish, but it does not suppress
--- GenerateNextMap or alter the v964 lifecycle. Runtime seed/capsule/save-load/access-route proof is
--- required before a separate compiled implementation flag may exist.
-config.LazyUndergroundSourceGenerationFeasibility = false
--- v966-v970 functional lazy-underground implementation. This remains a separate default-off switch so
--- the v965 descriptor/capsule probe can still be run without suppressing the stock second map.
--- When enabled before module load, the Surface persists the exact primitive GenerateNextMap recipe,
--- publishes two deterministic passage capsules, and materializes the complete Underground map under
--- the foreground first-access cover. Once stock GenerateNextMap has been suppressed, any failure is
--- sticky and access remains blocked; the implementation never exposes a partial map.
-config.LazyUndergroundSourceGeneration = true
--- v968 exact-center capsule planner. The enclosing lazy-underground implementation remains default-off;
--- when explicitly enabled, each private candidate gets one stock-compatible native validation at
--- depth 0: its snapped center is either accepted or rejected and neighbours are never searched.
--- Each selected center receives one fresh depth-0 publication validation before any object is created.
-config.LazyUndergroundBoundedCapsulePlanner = true
--- v969-v970 fresh-grid capsule publication order. The lazy implementation remains default-off; when it
--- is explicitly enabled, never spend capsule-planner work against the known stale pre-final grids.
--- Publish one canonical Surface pass/buildable epoch first, plan and publish the two capsules on
--- those fresh grids, then close their terrain/object mutations with one final canonical rebuild.
-config.LazyUndergroundFreshGridCapsulePlanning = true
--- v970 post-canonical stock capsule search. The enclosing lazy implementation remains default-off;
--- when enabled with fresh-grid planning, use the engine's unchanged nearest-buildable search only
--- after the first canonical Surface pass/buildable publication. A private start/angle stream is
--- capped at eight stock calls per deterministic main/replay plan, so the prior 512-footprint scan
--- cannot recur. Failure at the cap is sticky and publishes no capsule.
-config.LazyUndergroundPostCanonicalStockCapsuleSearch = true
--- RETIRED by LazyUndergroundOracleEntrances. Underground entrances are never in the outer ring:
--- the ring is for rocket landing clusters, resources, anomalies and deposits. The authored
--- underground markers land in the playable interior, and the outer-terrain journal physically
--- cannot serve them -- it treats the central 16x16 sectors as a hard no-write zone and restores
--- that rectangle after every raster pass, so an interior pad would be carved and then reverted.
--- Left in place, and still honoured, only so the previous ring behaviour can be restored by
--- turning LazyUndergroundOracleEntrances off.
-config.LazyUndergroundOuterPassagePads = false
--- Place both surface entrances on their underground twins. The two SurfacePassageMarker objects are
--- authored into every BlankUnderground_0X map, so the positions are read with a bare map load and no
--- generation (sbm_underground_oracle), then stretched onto the expanded map. Each entrance stays
--- glued to its twin unless that ground cannot take the Elevator footprint -- uneven, unbuildable or
--- blocked -- in which case the stock FindBuildableAreaAround walks out to the nearest tile that can.
-config.LazyUndergroundOracleEntrances = true
--- How far the entrance relocation may walk, in hexes, and how many full Elevator-footprint checks
--- it may spend doing so. The walk is nearest-first, so a small answer is found immediately; the caps
--- only bound the pathological case where the authored position sits in genuinely hostile terrain.
-config.LazyUndergroundEntranceSearchRadiusHexes = 256
-config.LazyUndergroundEntranceShapeCheckBudget = 20000
 -- TEMP test aid: remove the underground darkness blanket on any underground gameplay map,
 -- including vanilla-mode tests, and restore the previous value on surface/menu transitions.
 config.UndergroundRevealAllDarkness = false
+-- Expanded undergrounds paint the unexplored area completely black: darkness strength 100 plus
+-- the shipped reflection shaders (Shaders/, ShaderCache/) that keep the reflection composite
+-- from adding wall glints there while leaving explored pixels untouched. Falls back to the
+-- vanilla strength when the shaders cannot be mounted. Everywhere else (vanilla sessions, the
+-- surface, the menus) those shaders run their vanilla code paths. See
+-- Code/sbm_underground_darkness.lua.
+config.UndergroundCompleteDarkness = true
+-- The game build whose compiled-shader cache the shipped ShaderCache/ bypass entries name
+-- (LuaRevision / AssetsRevision as the game reports them). Any other build disables the override.
+config.UndergroundCompleteDarknessLuaRevision = 405907
+config.UndergroundCompleteDarknessAssetsRevision = 33225
+-- The complete darkness would be pointless if the overview rollover still told how much open cave
+-- a dark sector holds. On expanded undergrounds the rollover's "Buildable area" reads "?" until
+-- this share of the sector's reachable ground has been lit at least once (by vehicles, buildings,
+-- cables or pipes); the survey is kept per sector in the save. See Code/sbm_underground_survey.lua.
+config.UndergroundBuildableAreaNeedsSurvey = true
+config.UndergroundSurveyFraction = 0.5
 -- TEMP test aid: after underground stretching, top-ups, and reachability correction, invoke
 -- vanilla RevealDeposits for every final underground enrichment.
 config.RevealAllUndergroundEnrichmentsForTesting = false
@@ -585,6 +542,9 @@ config.StretchScaleHeights = true
 -- embedding (half-buried stays proportionally half-buried) and absorbs resample smoothing --
 -- the plain SetTerrainZ snap (used as fallback / when off) forces every base onto the surface.
 config.StretchReliefAwareDecor = true
+-- Lower only decorative rocks whose sampled native support was lost because their mesh grows
+-- more in Z than height-capped terrain. Never reshape terrain or resize/rotate gameplay objects.
+config.StretchGroundUnsupportedRocks = true
 -- STAMP OUT-OF-BOX SOURCE OBJECTS (sbm_terrain_copy AnnotateDecorRelief). Native generation puts a
 -- few objects just BEYOND the source rect, and the stretch passes enumerate that rect only, so
 -- those objects are never stamped with their immutable native transform. The surface path is immune
@@ -620,6 +580,34 @@ config.StretchMoveEntranceVisuals = true
 -- objects), but that clone burst noticeably slows the load. OFF by default -- the spread decor is
 -- usually dense enough; set true if the map feels sparse and you'll accept the slower load.
 config.StretchDecorTopUp = false
+-- ENGINE DECOR PASS (sbm_decor_topup). Vanilla stamps DecorationRatio% of the authored decor
+-- sites; the stretch spreads those groups over area_factor more ground. Re-run vanilla's decor
+-- stage over the sites it left unused, sized to the deficit (D * (area_factor - 1)), with a
+-- private seed-derived stream: same seed, same decor, no engine RNG draw. Existing decor is
+-- never touched. Restores the decor-pass share to vanilla density; decor baked into terrain
+-- prefabs stays spread. Surface only unless the underground switch is on.
+config.StretchDecorEnginePass = true
+-- The same pass on the stretched underground, at the same point of the first-access pipeline. It
+-- restores the same share it restores on the surface: whatever vanilla's decor STAGE placed there.
+config.StretchDecorEnginePassUnderground = true
+config.StretchDecorEnginePassMaxPlacements = 4000
+-- Synthetic sites for the same pass: when the authored sites run out, borrow a used site's filters
+-- and stamp at a seeded position 100%-JitterMaxPercent% of its radius away on the same terrain
+-- type. Attempts are bounded per missing group. The search stops the moment the target is reached,
+-- so this bound only ever spends time on a site the pass cannot otherwise fill: at 14N134W it takes
+-- 687 of its 3,960 attempts, while 15S67E spent all 10,800 at 120/group and finished one group
+-- short (98 of 99) at an 0.82% success rate. 200 buys that group and costs nothing elsewhere.
+config.StretchDecorEnginePassSyntheticSites = true
+config.StretchDecorEnginePassSyntheticAttemptsPerGroup = 200
+-- After this many consecutive no-room misses (the mountain obstruct circles, or ground already
+-- decorated) a template's search WIDENS instead of the template being dropped: its jitter reach
+-- doubles and the counter resets, so a hemmed-in template escapes its apron and a saturated one
+-- reaches open ground. It is retired only once its reach is already at the cap below -- otherwise a
+-- decor-dense site retires nearly every template and the whole attempt budget falls on the few
+-- survivors' saturated annuli (15S67E: 135 of 136 templates retired, 67 of 99 groups placed).
+config.StretchDecorEnginePassSyntheticTemplatePatience = 24
+config.StretchDecorEnginePassSyntheticJitterMaxPercent = 350
+config.StretchDecorEnginePassSyntheticJitterReachCapPercent = 2800
 -- LOADING OPTIMIZATIONS. Defer the provisional blank-map buildability
 -- calculation until native ResolveBuildable has generated terrain, and defer MapGenerated's
 -- full-map bounds/buildable/passability rebuild because the stretch changes those grids moments
@@ -630,10 +618,6 @@ config.OptimizeStretchDeferredRebuilds = true
 -- performing the same low-level height/type/passability rebuilds separately. Falls back to the
 -- legacy sequence automatically if the consolidated engine call is unavailable or fails.
 config.OptimizeStretchRevalidation = true
--- The first real-time-thread boundary after the surface pipeline already performs the canonical
--- final passability/buildable rebuild required by T1. Skip the identical immediate rebuild at the
--- end of the protected pipeline; its result is otherwise overwritten before gameplay is exposed.
-config.OptimizeDeferImmediateSurfaceFinalGridRebuild = true
 -- Reuse the object list collected while recording pre-stretch decoration relief, avoiding a
 -- second full MapForEach traversal immediately after the terrain stretch.
 config.OptimizeStretchDecorTraversal = true
@@ -659,20 +643,10 @@ config.OptimizeTopUpPlacementPools = true
 -- Every selected coordinate still runs the complete terrain, obstruction, and vanilla-repulsion
 -- checks.
 config.OptimizeSurfaceResourceSectorSampling = true
--- Convert each pseudorandom surface resource draw to a nearby buildable hex through the engine's
--- bounded native search before applying the complete passability, flatness, obstruction, terrain,
--- repulsion, spacing, and census rules. This avoids spending most attempts on known-unbuildable
--- pixels without enumerating the expanded grid or changing any final acceptance predicate.
-config.OptimizeSurfaceResourceBuildableSnap = true
--- Guaranteed surface clusters no longer need to precompute quota candidates across all 144
--- perimeter sectors. Visit those sectors in a scenario-seeded deterministic order, validate the
--- unchanged local terrain/obstruction/repulsion predicates, and stop each of the outermost and
--- adjacent perimeter bands once it has a bounded reserve for its already-planned cluster quotas.
-config.OptimizeSurfaceResourceCandidateFirst = true
--- Build each guaranteed outer-ring resource cluster directly from a deterministic, bounded set of
--- fully validated hexes around the already-selected natural mountain-base centers. The complete
--- candidate-first perimeter scan remains a fail-closed fallback and runs before any clone is made.
-config.OptimizeSurfaceResourceStreamingClusters = true
+-- Build each guaranteed surface resource cluster from a bounded number of candidates drawn from
+-- the map-seeded private placement stream. Exhaustion is a loud generation failure; the removed
+-- eager perimeter-pool planner is never used as a fallback.
+config.OptimizeDirectSeededSurfaceClusters = true
 -- The sequential surface resource pass changes sector loads only when it commits a clone. Keep
 -- that table live across selector rebuilds instead of rescanning every DepositMarker per clone.
 config.OptimizeSurfaceResourceSelectorLoadCache = true
@@ -683,10 +657,10 @@ config.OptimizeAnomalyCandidateSearch = true
 -- Reuse class-invariant DepositMarker property metadata and the immutable XYZ captured by stage 01
 -- while serializing native enrichment records from the temporary source.
 config.OptimizeNativeEnrichmentRecordCapture = true
--- Experimental only. Although the temporary surface source's passability grid is never consumed,
--- this engine asserts from map destruction unless every suspended PassEdits reason was resumed.
--- Keep the required flush enabled; disabling it is not a valid optimization on the retail build.
-config.OptimizeDiscardTemporarySourcePassEdits = false
+-- Defer the temporary source's final migration edit batch until its backing is released.
+-- The native source is still retained for the passage-query bridge; do not remove that bridge.
+-- The destination has its own committed pass/build grids and final passage validation.
+config.OptimizeDiscardTemporarySourcePassEdits = true
 -- Experimental deferred reachability was slower in runtime testing because most candidates chosen
 -- by the spacing selectors were unreachable, forcing hundreds of rejected ConnectivityCheck calls.
 -- Keep reachability in the original candidate-validation path used by v658/308d89c.
@@ -798,36 +772,10 @@ config.StretchAdaptiveZScale = true
 -- interpolation. Outer relief survives without flat shelves, caps, or synthetic smooth strips; the
 -- central 16 x 16 sectors and ordinary broken mountain cliffs are untouched.
 config.StretchRepairInternalHeightStep = true
--- Reuse the exact four/six-value neighbourhood while refining a detected height-step row. This
--- changes only how often the native grid is read; candidate order, comparisons, and writes are
--- identical. The legacy branch remains available as a fail-closed diagnostic fallback.
-config.OptimizeHeightStepRefineRollingWindow = true
--- Build a read-only native destination-crease candidate index. U16 operands, signed differences,
--- doubled flanks, and thresholds are all represented exactly in f32; accepted (perp,width,jump)
--- records are sorted back into the legacy loop order before the unchanged Lua offer/track/refine
--- path consumes them. Any native API, allocation, or enumeration failure falls back to the
--- unchanged rolling Lua scan before a terrain write can occur.
-config.OptimizeHeightStepNativeDiscoveryIndex = true
--- The source crease detector visits only every eighth row in the two-sector perimeter and accepts
--- either jump direction. Compact exactly those sampled rows into bounded native slabs, apply the
--- unchanged U16 difference/flank predicate there, then restore the legacy perpendicular order before
--- the existing track qualification and scalar per-row refinement. The source grid remains read-only;
--- any allocation, native operation, enumeration, or cleanup failure falls back before repair writes.
-config.OptimizeHeightStepNativeSourceDiscoveryIndex = true
--- After the unchanged destination detector qualifies exact per-row translations, batch each
--- straight edge track through native compute-grid replication/add/clamp operations. Scalar Lua is
--- retained for the narrow slope-matched feather only. A failure before the one-shot copy commit
--- falls back to the original scalar translation; no partially written grid is retried.
-config.OptimizeHeightStepNativeDestinationTranslation = true
--- Resynthesize the unchanged per-row quintic join in compact native bands. Endpoint samples,
--- local slopes, quintic weights, rounding, clamping, and the rows selected by refinement remain
--- identical to the scalar path. The final terrain write is one-shot; any earlier native failure
--- falls back to scalar feathering on top of the already completed translation.
-config.OptimizeHeightStepNativeDestinationFeather = true
--- Reuse the exact destination-discovery records during per-row refinement. A compact interval
--- certificate tracks every earlier translated/feathered row and falls back to live scalar reads
--- whenever a later refinement window could intersect a prior write, preserving sequential behavior.
-config.OptimizeHeightStepNativeRefinementIndex = true
+-- The destination pass above leaves short pieces and raised edge strips on vanilla's near-edge
+-- seam lines (they read as straight ridges now the border is playable). Bend only the narrow
+-- edge-side strip of those pieces onto the inner surface, at vanilla resolution, before resampling.
+config.StretchRepairNearEdgeSeams = true
 -- INVALIDATE BEFORE EVERY FINAL PASSABILITY REBUILD, on the surface and the underground alike
 -- (sbm_map_generation, expansion step 11). The engine rebuilds passability only over regions that
 -- were INVALIDATED first -- its own generator always calls terrain.InvalidateHeight +
@@ -851,7 +799,8 @@ config.StretchHeightGridDumpPath = ""
 -- RevealVanillaStartSectors). Vanilla's OWN InitialReveal runs while the native source markers
 -- still exist, and its first 10x10 winner is recorded. After stretching, only 20x20 sectors that
 -- intersect the proportionally transformed winner box are candidates; vanilla InitialReveal runs
--- again over that small set and exactly its first result is revealed. This replaces legacy
+-- again over that small set for spawn decisions; only the sector containing the transformed
+-- start center is revealed. This replaces legacy
 -- start-sector relocation and never preserves vanilla's optional second concrete sector.
 config.StretchVanillaStartSector = true
 -- WHOLE-FOOTPRINT INITIAL DEPOSITS (sbm_sector_exploration RevealVanillaStartSectors). Destination
@@ -957,10 +906,12 @@ C.ENABLE_MOD = true
 local debug_logging_enabled = as_bool(config.DebugLoggingEnabled)
 C.DEBUG_LOGGING_ENABLED = debug_logging_enabled
 C.DEBUG_LOADING_TIMINGS = debug_logging_enabled and as_bool(config.DebugLoadingTimings)
+C.DEBUG_COMPATIBILITY = debug_logging_enabled and as_bool(config.DebugCompatibility)
 C.DEBUG_ENRICHMENT_AUDIT = debug_logging_enabled and as_bool(config.DebugEnrichmentAudit)
 C.DEBUG_ELEVATOR_TRAVERSAL = debug_logging_enabled and as_bool(config.DebugElevatorTraversal)
 C.DEBUG_ELEVATOR_SUPPLY = debug_logging_enabled and as_bool(config.DebugElevatorSupply)
 C.DEBUG_ELEVATOR_LOGISTICS = debug_logging_enabled and as_bool(config.DebugElevatorLogistics)
+C.DEBUG_ELEVATOR_ROCKS = debug_logging_enabled and as_bool(config.DebugElevatorRocks)
 C.DEBUG_ZOOM = debug_logging_enabled and as_bool(config.DebugZoom)
 C.DEBUG_OVERVIEW_CAMERA = debug_logging_enabled and as_bool(config.DebugOverviewCamera)
 C.DEBUG_SECTOR_INTERACTION = debug_logging_enabled and as_bool(config.DebugSectorInteraction)
@@ -968,7 +919,6 @@ C.DEBUG_OVERVIEW_GRID_VISUALS = debug_logging_enabled and as_bool(config.DebugOv
 C.DEBUG_UNDERGROUND_DECORATION_POSITIONS = debug_logging_enabled
 	and as_bool(config.DebugUndergroundDecorationPositions)
 C.TRACE_UNDERGROUND_SEED_RESERVATION = as_bool(config.TraceUndergroundSeedReservation)
-C.TRACE_UNDERGROUND_ORACLE = as_bool(config.TraceUndergroundOracle)
 C.TRACE_TERRAIN_CREASE_REPAIR = as_bool(config.TraceTerrainCreaseRepair)
 C.TRACE_OUTER_RESOURCE_RETRY_PROVENANCE = as_bool(config.TraceOuterResourceRetryProvenance)
 C.NATIVE_SOURCE_MANIFEST = as_bool(config.NativeSourceManifest)
@@ -1038,24 +988,7 @@ C.MOUNTAIN_BASE_APRON_CORE_RADIUS_HEXES = math.max(2,
 C.MOUNTAIN_BASE_APRON_FEATHER_RADIUS_HEXES = math.max(
 	C.MOUNTAIN_BASE_APRON_CORE_RADIUS_HEXES + 2,
 	as_number(config.MountainBaseApronFeatherRadiusHexes, 20))
-C.OPTIMIZE_MOUNTAIN_BASE_APRON_NATIVE_RASTER =
-	as_bool(config.OptimizeMountainBaseApronNativeRaster)
 C.PREPARE_OUTER_RESOURCE_TERRAIN = as_bool(config.PrepareOuterResourceTerrain)
-C.OPTIMIZE_OUTER_RESOURCE_TERRAIN_NATIVE_RASTER =
-	as_bool(config.OptimizeOuterResourceTerrainNativeRaster)
-C.OPTIMIZE_OUTER_RESOURCE_TERRAIN_RING_REBUILD =
-	as_bool(config.OptimizeOuterResourceTerrainRingRebuild)
-C.OPTIMIZE_SURFACE_SINGLE_FLUSH_FINALIZATION =
-	as_bool(config.OptimizeSurfaceSingleFlushFinalization)
-C.OPTIMIZE_SURFACE_COALESCED_OUTER_RING_PUBLICATION =
-	as_bool(config.OptimizeSurfaceCoalescedOuterRingPublication)
-C.OPTIMIZE_OUTER_RESOURCE_TERRAIN_NATIVE_PRECONDITION =
-	as_bool(config.OptimizeOuterResourceTerrainNativePrecondition)
-C.OPTIMIZE_OUTER_RESOURCE_ROCKET_RELIEF_DEFERRAL =
-	as_bool(config.OptimizeOuterResourceRocketReliefDeferral)
-C.OPTIMIZE_OUTER_RESOURCE_ROCKET_BOUNDED_PLANNER =
-	as_bool(config.OptimizeOuterResourceRocketBoundedPlanner)
-C.OUTER_RESOURCE_ROCKET_BOUNDED_SCORED_BUDGET_PER_GROUP = 256
 C.OUTER_RESOURCE_EXTRACTOR_CORE_RADIUS_HEXES = math.max(2,
 	as_number(config.OuterResourceExtractorCoreRadiusHexes, 3))
 C.OUTER_RESOURCE_EXTRACTOR_FEATHER_RADIUS_HEXES = math.max(
@@ -1087,13 +1020,24 @@ C.OUTER_RESOURCE_CLUSTER_MAXIMUM_TOTAL_MEMBERS = math.max(
 C.OUTER_RESOURCE_CLUSTER_RADIUS_HEXES = math.max(4,
 	math.floor(as_number(config.OuterResourceClusterRadiusHexes, 12)))
 C.OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT = math.max(0,
-	math.floor(as_number(config.OuterResourceClusterMinimumCount, 6)))
+	math.floor(as_number(config.OuterResourceClusterMinimumCount, 8)))
+C.OUTER_RESOURCE_CLUSTER_MAXIMUM_COUNT = math.max(
+	C.OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT,
+	math.floor(as_number(config.OuterResourceClusterMaximumCount, 12)))
 C.OUTER_RESOURCE_CLUSTER_MAXIMUM_ANOMALIES = math.max(0,
-	math.floor(as_number(config.OuterResourceClusterMaximumAnomalies, 3)))
+	math.floor(as_number(config.OuterResourceClusterMaximumAnomalies, 1)))
+C.OUTER_RESOURCE_CLUSTER_ANOMALY_PERCENT = math.max(0, math.min(100,
+	math.floor(as_number(config.OuterResourceClusterAnomalyPercent, 75))))
+C.OUTER_RESOURCE_CLUSTER_DOME_BONUS_PERCENT = math.max(0, math.min(100,
+	math.floor(as_number(config.OuterResourceClusterDomeBonusPercent, 33))))
+C.OUTER_RESOURCE_CLUSTER_DOME_BONUS_TYPES = type(config.OuterResourceClusterDomeBonusTypes) == "table"
+	and config.OuterResourceClusterDomeBonusTypes or { "BeautyEffectDeposit", "ResearchEffectDeposit" }
 C.OUTER_RESOURCE_ROCKET_PAD_EXTRA_FEATHER_HEXES = math.max(3,
 	as_number(config.OuterResourceRocketPadExtraFeatherHexes, 6))
-C.OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT = math.max(0,
-	math.floor(as_number(config.OuterResourceRocketPadMaximumCount, 10)))
+-- One pad per cluster: the pad ceiling can never sit below the cluster ceiling.
+C.OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT = math.max(
+	C.OUTER_RESOURCE_CLUSTER_MAXIMUM_COUNT,
+	math.floor(as_number(config.OuterResourceRocketPadMaximumCount, 12)))
 C.MOUNTAIN_ROCKET_PADS_ALLOW_DOME_EFFECTS =
 	as_bool(config.MountainRocketPadsAllowDomeEffects)
 C.DEPOSIT_COUNT_SCALE_OVERRIDE = (type(config.DepositCountScaleOverride) == "number" and config.DepositCountScaleOverride > 0)
@@ -1200,22 +1144,12 @@ C.STRETCH_RELOCATE_START_SECTOR = as_bool(config.StretchRelocateStartSector)
 C.STRETCH_UNDERGROUND = expansion_step_07
 	and as_bool(config.StretchUnderground)
 C.DEFER_UNDERGROUND_EXPANSION_UNTIL_FIRST_ACCESS = as_bool(config.DeferUndergroundExpansionUntilFirstAccess)
-C.LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY =
-	as_bool(config.LazyUndergroundSourceGenerationFeasibility)
-C.LAZY_UNDERGROUND_SOURCE_GENERATION = as_bool(config.LazyUndergroundSourceGeneration)
-C.LAZY_UNDERGROUND_BOUNDED_CAPSULE_PLANNER =
-	as_bool(config.LazyUndergroundBoundedCapsulePlanner)
-C.LAZY_UNDERGROUND_FRESH_GRID_CAPSULE_PLANNING =
-	as_bool(config.LazyUndergroundFreshGridCapsulePlanning)
-C.LAZY_UNDERGROUND_POST_CANONICAL_STOCK_CAPSULE_SEARCH =
-	as_bool(config.LazyUndergroundPostCanonicalStockCapsuleSearch)
-C.LAZY_UNDERGROUND_OUTER_PASSAGE_PADS = as_bool(config.LazyUndergroundOuterPassagePads)
-C.LAZY_UNDERGROUND_ORACLE_ENTRANCES = as_bool(config.LazyUndergroundOracleEntrances)
-C.LAZY_UNDERGROUND_ENTRANCE_SEARCH_RADIUS_HEXES =
-	as_number(config.LazyUndergroundEntranceSearchRadiusHexes)
-C.LAZY_UNDERGROUND_ENTRANCE_SHAPE_CHECK_BUDGET =
-	as_number(config.LazyUndergroundEntranceShapeCheckBudget)
 C.UNDERGROUND_REVEAL_ALL_DARKNESS = as_bool(config.UndergroundRevealAllDarkness)
+C.UNDERGROUND_COMPLETE_DARKNESS = as_bool(config.UndergroundCompleteDarkness)
+C.UNDERGROUND_COMPLETE_DARKNESS_LUA_REVISION = config.UndergroundCompleteDarknessLuaRevision
+C.UNDERGROUND_COMPLETE_DARKNESS_ASSETS_REVISION = config.UndergroundCompleteDarknessAssetsRevision
+C.UNDERGROUND_BUILDABLE_AREA_NEEDS_SURVEY = as_bool(config.UndergroundBuildableAreaNeedsSurvey)
+C.UNDERGROUND_SURVEY_FRACTION = config.UndergroundSurveyFraction
 C.UNDERGROUND_REVEAL_ALL_ENRICHMENTS_FOR_TESTING =
 	as_bool(config.RevealAllUndergroundEnrichmentsForTesting)
 C.UNDERGROUND_OVERVIEW_ENABLED = as_bool(config.UndergroundOverviewEnabled)
@@ -1224,13 +1158,25 @@ C.STRETCH_MOVE_ENTRANCE_VISUALS = expansion_step_08
 	and as_bool(config.StretchMoveEntranceVisuals)
 C.STRETCH_SCALE_HEIGHTS = as_bool(config.StretchScaleHeights)
 C.STRETCH_RELIEF_AWARE_DECOR = as_bool(config.StretchReliefAwareDecor)
+C.STRETCH_GROUND_UNSUPPORTED_ROCKS = as_bool(config.StretchGroundUnsupportedRocks)
+C.DECORATION_VALIDATION_ENABLED = as_bool(config.DecorationValidation)
 C.STRETCH_STAMP_OUT_OF_BOX_SOURCES = as_bool(config.StretchStampOutOfBoxSources)
 C.STRETCH_DESPAWN_OUT_OF_BOX_CONTENT = as_bool(config.StretchDespawnOutOfBoxContent)
 C.STRETCH_DECOR_TOPUP = as_bool(config.StretchDecorTopUp)
+C.STRETCH_DECOR_ENGINE_PASS = as_bool(config.StretchDecorEnginePass)
+C.STRETCH_DECOR_ENGINE_PASS_UNDERGROUND = as_bool(config.StretchDecorEnginePassUnderground)
+C.STRETCH_DECOR_ENGINE_PASS_MAX_PLACEMENTS = as_number(config.StretchDecorEnginePassMaxPlacements, 4000)
+C.STRETCH_DECOR_ENGINE_PASS_SYNTHETIC_SITES = as_bool(config.StretchDecorEnginePassSyntheticSites)
+C.STRETCH_DECOR_ENGINE_PASS_SYNTHETIC_ATTEMPTS_PER_GROUP =
+	as_number(config.StretchDecorEnginePassSyntheticAttemptsPerGroup, 200)
+C.STRETCH_DECOR_ENGINE_PASS_SYNTHETIC_TEMPLATE_PATIENCE =
+	as_number(config.StretchDecorEnginePassSyntheticTemplatePatience, 24)
+C.STRETCH_DECOR_ENGINE_PASS_SYNTHETIC_JITTER_MAX_PERCENT =
+	as_number(config.StretchDecorEnginePassSyntheticJitterMaxPercent, 350)
+C.STRETCH_DECOR_ENGINE_PASS_SYNTHETIC_JITTER_REACH_CAP_PERCENT =
+	as_number(config.StretchDecorEnginePassSyntheticJitterReachCapPercent, 2800)
 C.OPTIMIZE_STRETCH_DEFERRED_REBUILDS = as_bool(config.OptimizeStretchDeferredRebuilds)
 C.OPTIMIZE_STRETCH_REVALIDATION = as_bool(config.OptimizeStretchRevalidation)
-C.OPTIMIZE_DEFER_IMMEDIATE_SURFACE_FINAL_GRID_REBUILD =
-	as_bool(config.OptimizeDeferImmediateSurfaceFinalGridRebuild)
 C.OPTIMIZE_STRETCH_DECOR_TRAVERSAL = as_bool(config.OptimizeStretchDecorTraversal)
 C.OPTIMIZE_POSTLOAD_DEFERRED_BOUNDS = as_bool(config.OptimizePostLoadDeferredBounds)
 C.OPTIMIZE_MAP_GRID_DIRECT_COPY = as_bool(config.OptimizeMapGridDirectCopy)
@@ -1239,12 +1185,8 @@ C.OPTIMIZE_DIRECT_SOURCE_TERRAIN_STRETCH =
 C.OPTIMIZE_TOPUP_PLACEMENT_POOLS = as_bool(config.OptimizeTopUpPlacementPools)
 C.OPTIMIZE_SURFACE_RESOURCE_SECTOR_SAMPLING =
 	as_bool(config.OptimizeSurfaceResourceSectorSampling)
-C.OPTIMIZE_SURFACE_RESOURCE_BUILDABLE_SNAP =
-	as_bool(config.OptimizeSurfaceResourceBuildableSnap)
-C.OPTIMIZE_SURFACE_RESOURCE_CANDIDATE_FIRST =
-	as_bool(config.OptimizeSurfaceResourceCandidateFirst)
-C.OPTIMIZE_SURFACE_RESOURCE_STREAMING_CLUSTERS =
-	as_bool(config.OptimizeSurfaceResourceStreamingClusters)
+C.OPTIMIZE_DIRECT_SEEDED_SURFACE_CLUSTERS =
+	as_bool(config.OptimizeDirectSeededSurfaceClusters)
 C.OPTIMIZE_SURFACE_RESOURCE_SELECTOR_LOAD_CACHE =
 	as_bool(config.OptimizeSurfaceResourceSelectorLoadCache)
 C.OPTIMIZE_ANOMALY_CANDIDATE_SEARCH = as_bool(config.OptimizeAnomalyCandidateSearch)
@@ -1277,18 +1219,7 @@ C.UNDERGROUND_MARK_GRID_BACKING_SCALE = expansion_step_01
 C.STRETCH_SHIFT_HEIGHTS_DOWN = as_bool(config.StretchShiftHeightsDown)
 C.STRETCH_ADAPTIVE_Z_SCALE = as_bool(config.StretchAdaptiveZScale)
 C.STRETCH_REPAIR_INTERNAL_HEIGHT_STEP = as_bool(config.StretchRepairInternalHeightStep)
-C.OPTIMIZE_HEIGHT_STEP_REFINE_ROLLING_WINDOW =
-	as_bool(config.OptimizeHeightStepRefineRollingWindow)
-C.OPTIMIZE_HEIGHT_STEP_NATIVE_DISCOVERY_INDEX =
-	as_bool(config.OptimizeHeightStepNativeDiscoveryIndex)
-C.OPTIMIZE_HEIGHT_STEP_NATIVE_SOURCE_DISCOVERY_INDEX =
-	as_bool(config.OptimizeHeightStepNativeSourceDiscoveryIndex)
-C.OPTIMIZE_HEIGHT_STEP_NATIVE_DESTINATION_TRANSLATION =
-	as_bool(config.OptimizeHeightStepNativeDestinationTranslation)
-C.OPTIMIZE_HEIGHT_STEP_NATIVE_DESTINATION_FEATHER =
-	as_bool(config.OptimizeHeightStepNativeDestinationFeather)
-C.OPTIMIZE_HEIGHT_STEP_NATIVE_REFINEMENT_INDEX =
-	as_bool(config.OptimizeHeightStepNativeRefinementIndex)
+C.STRETCH_REPAIR_NEAR_EDGE_SEAMS = as_bool(config.StretchRepairNearEdgeSeams)
 C.FINAL_PASSABILITY_INVALIDATE = expansion_step_11
 	and as_bool(config.FinalPassabilityInvalidate)
 C.STRETCH_HEIGHT_GRID_DUMP_PATH = type(config.StretchHeightGridDumpPath) == "string"

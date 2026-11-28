@@ -25,14 +25,6 @@ local function Enabled()
 	return Config().DEBUG_LOGGING_ENABLED == true
 end
 
--- The optimization trace is installed later by sbm_map_generation. Resolve it dynamically so the
--- normal diagnostics module remains inert and file-I/O-free unless a staged trace session is active.
-local function OptimizationTrace()
-	local trace = SuperBigMap.OptimizationTrace
-	return type(trace) == "table" and type(trace.IsActive) == "function"
-		and trace.IsActive() == true and trace or nil
-end
-
 local function Now()
 	local fn = Global("GetPreciseTicks") or Global("RealTime")
 	if type(fn) == "function" then
@@ -47,7 +39,7 @@ local function MapData(map)
 	if type(map) ~= "table" and type(map) ~= "userdata" then return data end
 	local mapdata = map.mapdata
 	data.map = tostring(type(mapdata) == "table" and mapdata.id or map.name or "?")
-	data.environment = tostring(type(mapdata) == "table" and mapdata.Environment or "?")
+	data.environment = tostring(type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata) or "?")
 	data.slot = tostring(map.slot)
 	data.map_ref = tostring(map)
 	data.mapdata_size = tostring(type(mapdata) == "table" and mapdata.Width or nil)
@@ -95,6 +87,52 @@ end
 
 local Diagnostics = {}
 
+-- Whole-grid digests and full object correspondence exist only to collect
+-- validation evidence. Keep this separate from required placement/grid work.
+function Diagnostics.GenerationAuditEnabled()
+	local c = Config()
+	return c.DECORATION_VALIDATION_ENABLED == true or c.NATIVE_SOURCE_MANIFEST == true
+		or c.TRACE_UNDERGROUND_ROCK_PARITY == true
+		or (Enabled() and (c.DEBUG_LOADING_TIMINGS == true or c.DEBUG_COMPATIBILITY == true
+			or c.DEBUG_ENRICHMENT_AUDIT == true))
+end
+
+-- Temporary, observational breadcrumbs. No native connectivity queries are made:
+-- the failing constructor can leave its internal structure uninitialized.
+function Diagnostics.CompatibilityEnabled()
+	return Enabled() and Config().DEBUG_COMPATIBILITY == true
+end
+
+function Diagnostics.Compatibility(event, data, map)
+	if not Diagnostics.CompatibilityEnabled() then return false end
+	local out = CopyData(data, map)
+	out.ticks = Now()
+	return Print("Compatibility", event, out)
+end
+
+function Diagnostics.CompatibilityMap(event, map)
+	if not Diagnostics.CompatibilityEnabled() then return false end
+	local constants = Global("const") or {}
+	local md = map and map.mapdata or {}
+	local tile, pass_tile = constants.HeightTileSize, constants.PassTileSize
+	local patch = constants.ConnectivityPatchSize
+	local data = { width_tiles = md.Width, height_tiles = md.Height,
+		pass_border = md.PassBorder, height_tile = tile, pass_tile = pass_tile,
+		connectivity_patch_cells = patch, lua_revision = Global("LuaRevision") }
+	if type(md.Width) == "number" and type(md.Height) == "number"
+		and type(tile) == "number" and type(pass_tile) == "number" and pass_tile > 0
+		and type(patch) == "number" and patch > 0 then
+		local columns = math.ceil(md.Width * tile / pass_tile / patch)
+		local rows = math.ceil(md.Height * tile / pass_tile / patch)
+		local stride = 1
+		while stride < columns do stride = stride * 2 end
+		-- Full backing estimate, not a claim about native allocation/pass-border treatment.
+		data.full_backing_patch_columns, data.full_backing_patch_rows = columns, rows
+		data.full_backing_layer_slots = stride * rows
+	end
+	return Diagnostics.Compatibility(event, data, map)
+end
+
 function Diagnostics.LoadingEnabled()
 	return Enabled() and Config().DEBUG_LOADING_TIMINGS == true
 end
@@ -117,6 +155,10 @@ end
 
 function Diagnostics.ElevatorLogisticsEnabled()
 	return Enabled() and Config().DEBUG_ELEVATOR_LOGISTICS == true
+end
+
+function Diagnostics.ElevatorRocksEnabled()
+	return Enabled() and Config().DEBUG_ELEVATOR_ROCKS == true
 end
 
 function Diagnostics.ZoomEnabled()
@@ -173,6 +215,11 @@ end
 function Diagnostics.ElevatorLogistics(event, data, map)
 	if not Diagnostics.ElevatorLogisticsEnabled() then return false end
 	return Print("ElevatorLogistics", event, CopyData(data, map))
+end
+
+function Diagnostics.ElevatorRocks(event, data, map)
+	if not Diagnostics.ElevatorRocksEnabled() then return false end
+	return Print("ElevatorRocks", event, CopyData(data, map))
 end
 
 function Diagnostics.Zoom(event, data, map)
@@ -272,9 +319,7 @@ local function AddTotal(name, duration)
 end
 
 function Diagnostics.LoadingStep(name, data, map)
-	local trace = OptimizationTrace()
-	local traced = trace and trace.Step("loading.step: " .. tostring(name), map, data) == true
-	if not Diagnostics.LoadingEnabled() then return traced == true end
+	if not Diagnostics.LoadingEnabled() then return false end
 	EnsureLoading(name, map)
 	local now = Now()
 	loading.sequence = loading.sequence + 1
@@ -301,9 +346,7 @@ local function ClosePhase(now, map, ok)
 end
 
 function Diagnostics.LoadingPhase(name, map, data)
-	local trace = OptimizationTrace()
-	local traced = trace and trace.Step("loading.phase: " .. tostring(name), map, data) == true
-	if not Diagnostics.LoadingEnabled() then return traced == true end
+	if not Diagnostics.LoadingEnabled() then return false end
 	EnsureLoading(name, map)
 	local now = Now()
 	ClosePhase(now, map, true)
@@ -319,31 +362,15 @@ function Diagnostics.LoadingPhase(name, map, data)
 end
 
 function Diagnostics.LoadingBegin(name, map, data)
-	local trace = OptimizationTrace()
-	local traced = trace and trace.Before(tostring(name), map, data) == true
-	if not Diagnostics.LoadingEnabled() then
-		return traced and { name = tostring(name), map = map, optimization_trace = true } or false
-	end
+	if not Diagnostics.LoadingEnabled() then return false end
 	EnsureLoading(name, map)
 	local token = { name = tostring(name), at = Now(), map = map, session = loading.session }
-	if traced == true then token.optimization_trace = true end
 	Diagnostics.LoadingStep("BEGIN " .. token.name, data, map)
 	return token
 end
 
 function Diagnostics.LoadingEnd(token, data, ok)
-	if type(token) ~= "table" then return false end
-	local trace = OptimizationTrace()
-	local traced = false
-	if token.optimization_trace == true and trace then
-		if ok == false then
-			traced = trace.Error(token.name, token.map,
-				type(data) == "table" and data.error or "operation returned failure", data) == true
-		else
-			traced = trace.After(token.name, token.map, data) == true
-		end
-	end
-	if not Diagnostics.LoadingEnabled() then return traced == true end
+	if type(token) ~= "table" or not Diagnostics.LoadingEnabled() then return false end
 	local now = Now()
 	local duration = now - (token.at or now)
 	AddTotal(token.name, duration)
@@ -355,9 +382,7 @@ function Diagnostics.LoadingEnd(token, data, ok)
 end
 
 function Diagnostics.LoadingFinish(reason, map, data, ok)
-	local trace = OptimizationTrace()
-	local traced = trace and trace.Step("loading.finish: " .. tostring(reason), map, data) == true
-	if not Diagnostics.LoadingEnabled() or not loading.active then return traced == true end
+	if not Diagnostics.LoadingEnabled() or not loading.active then return false end
 	local now = Now()
 	ClosePhase(now, map, ok)
 	local ranked = {}

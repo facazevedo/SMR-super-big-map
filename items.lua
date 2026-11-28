@@ -12,8 +12,24 @@ return {
 		'CodeFileName', "Code/sbm_engine.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_mod_compat",
+		'CodeFileName', "Code/sbm_mod_compat.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_mod_compat_legacy",
+		'CodeFileName', "Code/sbm_mod_compat_legacy.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_diagnostics",
 		'CodeFileName', "Code/sbm_diagnostics.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_underground_darkness",
+		'CodeFileName', "Code/sbm_underground_darkness.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_legacy_pathfinder",
+		'CodeFileName', "Code/sbm_legacy_pathfinder.lua",
 	}),
 	PlaceObj('ModItemCode', {
 		'name', "sbm_pregame_toggle",
@@ -68,16 +84,48 @@ return {
 		'CodeFileName', "Code/sbm_provenance.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_rock_grounding",
+		'CodeFileName', "Code/sbm_rock_grounding.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_decoration_known_poses",
+		'CodeFileName', "Code/sbm_decoration_known_poses.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_decoration_geometry",
+		'CodeFileName', "Code/sbm_decoration_geometry.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_decoration_validation",
+		'CodeFileName', "Code/sbm_decoration_validation.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_decoration_seating",
+		'CodeFileName', "Code/sbm_decoration_seating.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_terrain_copy",
 		'CodeFileName', "Code/sbm_terrain_copy.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_decor_topup",
+		'CodeFileName', "Code/sbm_decor_topup.lua",
 	}),
 	PlaceObj('ModItemCode', {
 		'name', "sbm_pass_border",
 		'CodeFileName', "Code/sbm_pass_border.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_anomaly_quota",
+		'CodeFileName', "Code/sbm_anomaly_quota.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_map_generation",
 		'CodeFileName', "Code/sbm_map_generation.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_elevator_debug",
+		'CodeFileName', "Code/sbm_elevator_debug.lua",
 	}),
 	PlaceObj('ModItemCode', {
 		'name', "sbm_place_elevator_button",
@@ -94,6 +142,10 @@ return {
 	PlaceObj('ModItemCode', {
 		'name', "sbm_heat_safety",
 		'CodeFileName', "Code/sbm_heat_safety.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_underground_survey",
+		'CodeFileName', "Code/sbm_underground_survey.lua",
 	}),
 	PlaceObj('ModItemCode', {
 		'name', "sbm_loading_ui",

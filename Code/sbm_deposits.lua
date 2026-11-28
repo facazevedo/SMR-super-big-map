@@ -11,6 +11,8 @@ if type(SuperBigMap) ~= "table" then
 end
 
 local Engine = SuperBigMap.Engine
+local math,string,table=math,string,table
+local type,tonumber,tostring,ipairs,pairs,pcall,next=type,tonumber,tostring,ipairs,pairs,pcall,next
 local Global = Engine.Global
 local SafeCall = Engine.SafeCall
 
@@ -24,10 +26,47 @@ local function AuditEnabled()
 		and diagnostics.EnrichmentEnabled() == true
 end
 
+local function LoadingDiagnosticsEnabled()
+	return cfg().DEBUG_LOGGING_ENABLED == true and cfg().DEBUG_LOADING_TIMINGS == true
+end
+
 local function AuditEmit(event, data, map)
 	local diagnostics = SuperBigMap.Diagnostics
 	if diagnostics and type(diagnostics.Audit) == "function" then
 		diagnostics.Audit(event, data, map)
+	end
+end
+
+-- Ported optimizations must never fall back silently when their coverage certificate fails.
+-- Preserve the failure in shared state for the rules probe, print it unconditionally, and show
+-- the player an unmistakable notice after the loading screen closes. The caller raises the Lua
+-- error after recording this state so a half-verified map cannot become a valid result.
+local function OptimizationFailure(unit, reason, map)
+	local State = SuperBigMap.State or {}
+	SuperBigMap.State = State
+	State.optimization_failures = State.optimization_failures or {}
+	State.optimization_failures[#State.optimization_failures + 1] = {
+		unit = tostring(unit), reason = tostring(reason), map = map and tostring(map.name) or nil,
+	}
+	local print_fn = Global("print")
+	if type(print_fn) == "function" then
+		print_fn("[Super Big Map][OptimizationFailure] " .. tostring(unit) .. ": " .. tostring(reason))
+	end
+	local create_thread = Global("CreateRealTimeThread")
+	local create_box = Global("CreateMessageBox")
+	if type(create_thread) == "function" and type(create_box) == "function" then
+		create_thread(function()
+			local sleep = Global("Sleep")
+			local get_loading_screen = Global("GetLoadingScreenDialog")
+			for _ = 1, 1200 do
+				local ok_ls, ls = type(get_loading_screen) == "function" and pcall(get_loading_screen)
+				if not (ok_ls and ls) then break end
+				if type(sleep) == "function" then sleep(500) else break end
+			end
+			pcall(create_box, nil, "Super Big Map: map generation failed",
+				tostring(unit) .. "\n\n" .. tostring(reason)
+					.. "\n\nThis map is not valid. Please start a new game.")
+		end)
 	end
 end
 
@@ -78,9 +117,18 @@ local underground_reachability_by_map = setmetatable({}, { __mode = "k" })
 local underground_topup_sampling_by_map = setmetatable({}, { __mode = "k" })
 -- Stage 01 cannot keep the generated marker OBJECTS alive: they belong to the temporary vanilla
 -- map slot and are destroyed when that slot is unloaded. Retain an independent value-only record
--- set until stage 02 has stretched the destination terrain and recreated the markers there. Weak
--- map keys ensure an abandoned generation cannot leak the (potentially large) property snapshots.
-local pending_native_enrichment_records_by_map = setmetatable({}, { __mode = "k" })
+-- set until stage 02 has stretched the destination terrain and recreated the markers there. The
+-- running pipeline can hold an old DepositRules instance across a module reload, so keep this
+-- weak-keyed cache in shared mod state. Both module instances then verify and clear the same
+-- records, while abandoned maps still release their (potentially large) property snapshots.
+SuperBigMap.State = SuperBigMap.State or {}
+local pending_native_enrichment_records_by_map =
+	SuperBigMap.State.pending_native_enrichment_records_by_map
+if type(pending_native_enrichment_records_by_map) ~= "table" then
+	pending_native_enrichment_records_by_map = setmetatable({}, { __mode = "k" })
+	SuperBigMap.State.pending_native_enrichment_records_by_map =
+		pending_native_enrichment_records_by_map
+end
 -- Buried wonders are selected while the vanilla underground still exists but are materialized
 -- only after the terrain and native enrichments have been transformed. Cache their final scaled
 -- visual footprints up front so both native reconstruction and all three top-up families can
@@ -88,7 +136,6 @@ local pending_native_enrichment_records_by_map = setmetatable({}, { __mode = "k"
 -- a game/module class rebuild inside first-access preparation: that rebuild replaces
 -- SuperBigMap.DepositRules while the running pipeline still holds the preceding module instance.
 -- Keep the weak-keyed table in shared mod state so both instances resolve the same reservation.
-SuperBigMap.State = SuperBigMap.State or {}
 local underground_wonder_reserved_hexes_by_map =
 	SuperBigMap.State.underground_wonder_reserved_hexes_by_map
 if type(underground_wonder_reserved_hexes_by_map) ~= "table" then
@@ -163,7 +210,7 @@ end
 -- (Declared early: RegisterClonedMarkers and both top-ups below use it.)
 local function IsUndergroundMap(map)
 	local mapdata = map and map.mapdata
-	return type(mapdata) == "table" and mapdata.Environment == "Underground"
+	return type(mapdata) == "table" and Engine.MapDataEnvironment(mapdata) == "Underground"
 end
 
 local function SetRevealedState(obj, revealed)
@@ -226,294 +273,65 @@ end
 
 local MapWorldSize = Engine.MapWorldSize
 
-local DepositRules = {}
--- Hex coordinates on an expanded map span roughly -1024..1024; the offset keeps the packed key
--- positive and the stride exceeds any reachable row, so the mapping stays collision-free.
-local HEX_KEY_OFFSET = 32768
-local HEX_KEY_STRIDE = 131072
-local SharedRandInt = Engine.RandInt
-
--- The deferred underground enrichment transaction must not consume the simulation's shared RNG.
--- Keep the active stream process-local and scoped to one synchronous, fail-closed transaction.
--- Its persisted plan carries only primitive identity/seed fields; this mutable table is never
--- copied onto a map or save.  The Park-Miller stream matches the private capsule-planner family
--- and stays exact in Lua 5.3 integer arithmetic.
-local active_underground_enrichment_budget
-
-local function PublishUndergroundEnrichmentBudgetProgress(budget, reason, extra)
-	if type(budget) ~= "table" or type(budget.progress_callback) ~= "function" then return end
-	local fields = {
-		reason = tostring(reason or "progress"),
-		phase = tostring(budget.phase or "unknown"),
-		candidate_samples = budget.candidate_samples or 0,
-		validation_calls = budget.validation_calls or 0,
-		expensive_calls = budget.expensive_validation_calls or 0,
-		commits = budget.commits or 0,
-		rejection_histogram = CountMapString(budget.rejection_histogram or {}),
-	}
-	if type(extra) == "table" then
-		for key, value in pairs(extra) do
-			if type(value) == "boolean" or type(value) == "number" or type(value) == "string" then
-				fields[tostring(key):sub(1, 48)] = value
-			end
-		end
-	end
-	pcall(budget.progress_callback, budget.map,
-		"underground-enrichment-bounded-progress", "AFTER", fields)
-end
-
-local function EnrichmentBudgetNow()
-	local clock = Global("GetPreciseTicks")
-	if type(clock) ~= "function" then return nil end
-	local ok, value = pcall(clock)
-	return ok and type(value) == "number" and value or nil
-end
-
-local function CheckUndergroundEnrichmentBudget(map, kind, detail)
-	local budget = active_underground_enrichment_budget
-	if type(budget) ~= "table" or budget.map ~= map then return true end
-	local now = EnrichmentBudgetNow()
-	if type(now) ~= "number" or now >= budget.deadline_ms
-		or (type(budget.phase_deadline_ms) == "number" and now >= budget.phase_deadline_ms) then
-		error("bounded underground enrichment deadline expired in " .. tostring(kind))
-	end
-	if kind == "candidate" then
-		budget.candidate_samples = budget.candidate_samples + 1
-		budget.phase_candidate_samples[budget.phase] =
-			(budget.phase_candidate_samples[budget.phase] or 0) + 1
-		if budget.candidate_samples > budget.maximum_candidates then
-			error("bounded underground enrichment candidate cap exceeded")
-		end
-	elseif kind == "validation" then
-		budget.validation_calls = budget.validation_calls + 1
-		budget.phase_validation_calls[budget.phase] =
-			(budget.phase_validation_calls[budget.phase] or 0) + 1
-		if budget.validation_calls > budget.maximum_validations then
-			error("bounded underground enrichment validation cap exceeded")
-		end
-	elseif kind == "expensive" then
-		budget.expensive_validation_calls = budget.expensive_validation_calls + 1
-		local deficit = tostring(detail or "unclassified"):sub(1, 64)
-		budget.expensive_validation_by_deficit[deficit] =
-			(budget.expensive_validation_by_deficit[deficit] or 0) + 1
-		if budget.expensive_validation_by_deficit[deficit]
-			> budget.maximum_expensive_validations_per_deficit then
-			error("bounded underground enrichment expensive validation cap exceeded for "
-				.. deficit)
-		end
-		if budget.expensive_validation_calls % budget.progress_batch == 0 then
-			PublishUndergroundEnrichmentBudgetProgress(budget, "expensive-validation-batch", {
-				deficit = deficit,
-				deficit_expensive_calls = budget.expensive_validation_by_deficit[deficit],
-			})
-		end
-	end
-	return true
-end
-
-local function NoteUndergroundEnrichmentCandidatePoint(map, x, y)
-	local budget = active_underground_enrichment_budget
-	if type(budget) ~= "table" or budget.map ~= map then return end
-	budget.last_candidate_x, budget.last_candidate_y = x, y
-	if budget.candidate_samples % budget.progress_batch == 0 then
-		PublishUndergroundEnrichmentBudgetProgress(budget, "candidate-batch", {
-			last_candidate = budget.candidate_samples,
-			last_candidate_x = x, last_candidate_y = y,
-		})
-	end
-end
-
-local function NoteUndergroundEnrichmentDecision(map, kind, reason, pt)
-	local budget = active_underground_enrichment_budget
-	if type(budget) ~= "table" or budget.map ~= map then return end
-	reason = tostring(reason or "unknown"):sub(1, 64)
-	if kind == "commit" then
-		budget.commits = budget.commits + 1
-		return
-	end
-	budget.rejection_histogram[reason] =
-		(budget.rejection_histogram[reason] or 0) + 1
-	if #budget.first_rejections >= 16 then return end
-	local x, y
-	if pt and type(pt.xy) == "function" then
-		local ok, px, py = pcall(pt.xy, pt)
-		if ok then x, y = px, py end
-	end
-	budget.first_rejections[#budget.first_rejections + 1] = table.concat({
-		tostring(budget.phase), reason, tostring(x), tostring(y),
-	}, "@"):sub(1, 192)
-end
-
--- Deterministic placement stream. Engine.RandInt prefers AsyncRand, whose sequence is reseeded
--- per session, so top-up candidate positions differed on every run from byte-identical terrain:
--- measured at 14N134W, the same gen_hash produced marker-set digests 287334137 vs 1492257784,
--- 27 vs 51 outer-resource retries and a 52s vs 76s T0-to-T1. It also consumed the global RNG at
--- points vanilla never does, which shifts the shared stream. Derive the stream from the map's
--- own generator seed instead: reproducible per landing site, and no global draw. Same Lehmer
--- constants the underground budget path already uses.
+-- Deterministic placement stream (rule `seed-parity`). Engine.RandInt prefers AsyncRand
+-- (sbm_engine.lua:184-191), whose sequence is reseeded per session, so every mod-added candidate
+-- position differed run to run from byte-identical terrain -- measured at 14N134W, ten same-seed
+-- cold runs produced ten distinct enrichment-marker digests -- and every draw also consumed the
+-- engine's shared stream at points vanilla never draws at. Derive placement randomness from the
+-- map's own generator seed instead, tagged per phase so phases do not share a sequence; on the
+-- underground that seed is the reservation the mod makes where vanilla makes it, so the same
+-- reserved seed reproduces the same underground marker set. Lehmer stream, the constants the
+-- decor stream uses. Reference: `main` a2ba28b.
 local deterministic_placement_rng = nil
 local function SeedDeterministicPlacement(map, tag)
-	local generator = map and map.RandomMapGenObject
-	local numeric = tonumber(generator and generator.Seed)
-	if not numeric then deterministic_placement_rng = nil return false end
+	local generator = type(map) == "table" and map.RandomMapGenObject or nil
+	if type(generator) ~= "table" then
+		local get_generator = Global("GetRandomMapGenerator")
+		if type(get_generator) == "function" then generator = SafeCall(get_generator, map) end
+	end
+	local numeric = tonumber(type(generator) == "table" and generator.Seed or nil)
+	-- RandomMapGenObject is deliberately transient (see FindResourceRepulsionValues): deferred
+	-- underground passes can first run once it is gone, so keep the resolved seed on the map.
+	if type(map) == "table" then
+		if numeric then
+			map.SuperBigMapPlacementSeed = numeric
+		else
+			numeric = tonumber(map.SuperBigMapPlacementSeed)
+		end
+	end
+	if not numeric then
+		deterministic_placement_rng = nil
+		return false
+	end
 	local state = math.abs(math.floor(numeric)) % 2147483647
-	for index = 1, #tostring(tag or "") do
-		state = (state * 31 + string.byte(tostring(tag), index)) % 2147483647
+	tag = tostring(tag or "")
+	for index = 1, #tag do
+		state = (state * 31 + string.byte(tag, index)) % 2147483647
 	end
 	if state == 0 then state = 1 end
-	deterministic_placement_rng = { state = state, calls = 0, tag = tostring(tag or "") }
+	deterministic_placement_rng = { state = state, calls = 0, tag = tag, seed = numeric }
+	if type(map) == "table" then
+		local report = type(map.SuperBigMapPlacementSeedReport) == "table"
+			and map.SuperBigMapPlacementSeedReport or { seed = numeric }
+		report.seed = numeric
+		if #report < 32 then report[#report + 1] = deterministic_placement_rng end
+		map.SuperBigMapPlacementSeedReport = report
+	end
 	return true
 end
 
 local function RandInt(limit)
-	local budget = active_underground_enrichment_budget
-	if type(budget) ~= "table" then
-		local rng = deterministic_placement_rng
-		if type(rng) == "table" then
-			limit = math.floor(tonumber(limit) or 0)
-			if limit <= 0 then return 0 end
-			rng.calls = rng.calls + 1
-			rng.state = (rng.state * 48271) % 2147483647
-			return rng.state % limit
-		end
-		return SharedRandInt(limit)
+	local rng = deterministic_placement_rng
+	if type(rng) ~= "table" then
+		-- Missing placement evidence is not permission to consume vanilla's
+		-- session-global RNG. Abort this placement phase explicitly instead.
+		error("Super Big Map private placement RNG has no map seed")
 	end
 	limit = math.floor(tonumber(limit) or 0)
 	if limit <= 0 then return 0 end
-	budget.rng_calls = budget.rng_calls + 1
-	budget.rng_state = (budget.rng_state * 48271) % 2147483647
-	return budget.rng_state % limit
-end
-
--- The first external Underground load is bounded by interaction-cover latency, not map area.
--- Preserve the exact source-derived deficit proportions with deterministic largest-remainder
--- allocation, while limiting how many new objects one synchronous transaction can require.
--- Surface generation and non-lazy callers retain their historical area-scaled targets.
-local function BoundDeferredUndergroundDeficits(map, current, target, maximum_additions)
-	local budget = active_underground_enrichment_budget
-	if type(budget) ~= "table" or budget.map ~= map then return 0, false end
-	local keys, raw_total = {}, 0
-	for key, wanted in pairs(target or {}) do
-		keys[#keys + 1] = key
-		raw_total = raw_total + math.max(0,
-			math.floor(tonumber(wanted) or 0) - math.floor(tonumber(current[key]) or 0))
-	end
-	table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-	local bounded_total = math.min(raw_total, math.max(0, math.floor(maximum_additions or 0)))
-	if raw_total <= bounded_total then return raw_total, false end
-	local residual, allocated = {}, 0
-	for _, key in ipairs(keys) do
-		local present = math.floor(tonumber(current[key]) or 0)
-		local deficit = math.max(0, math.floor(tonumber(target[key]) or 0) - present)
-		local scaled = bounded_total * deficit
-		local whole = math.floor(scaled / raw_total)
-		target[key] = present + whole
-		allocated = allocated + whole
-		residual[#residual + 1] = { key = key, remainder = scaled % raw_total }
-	end
-	table.sort(residual, function(a, b)
-		if a.remainder == b.remainder then return tostring(a.key) < tostring(b.key) end
-		return a.remainder > b.remainder
-	end)
-	for index = 1, bounded_total - allocated do
-		local entry = residual[index]
-		if entry then target[entry.key] = (target[entry.key] or 0) + 1 end
-	end
-	return bounded_total, true
-end
-
-function DepositRules.BeginBoundedUndergroundEnrichment(map, plan_id, seed, options)
-	if not IsUndergroundMap(map) then
-		return nil, "bounded enrichment target is not Underground"
-	end
-	if active_underground_enrichment_budget ~= nil then
-		return nil, "another bounded enrichment transaction is already active"
-	end
-	if type(plan_id) ~= "string" or plan_id == "" or #plan_id > 192 then
-		return nil, "bounded enrichment plan identity is invalid"
-	end
-	seed = math.floor(tonumber(seed) or 0) % 2147483647
-	if seed <= 0 then return nil, "bounded enrichment private seed is invalid" end
-	options = type(options) == "table" and options or {}
-	local started = EnrichmentBudgetNow()
-	local duration = math.floor(tonumber(options.duration_ms) or 180000)
-	local phase_duration = math.floor(tonumber(options.phase_duration_ms) or 60000)
-	local maximum_candidates = math.floor(tonumber(options.maximum_candidates) or 256)
-	local maximum_validations = math.floor(tonumber(options.maximum_validations) or 1024)
-	local maximum_expensive = math.floor(
-		tonumber(options.maximum_expensive_validations_per_deficit) or 64)
-	local progress_batch = math.floor(tonumber(options.progress_batch) or 16)
-	if type(started) ~= "number" or duration < 1000 or duration >= 240000
-		or phase_duration < 1000 or phase_duration > 60000 or phase_duration > duration
-		or maximum_candidates < 1 or maximum_candidates > 256
-		or maximum_validations < maximum_candidates or maximum_validations > 2048
-		or maximum_expensive < 1 or maximum_expensive > 64
-		or progress_batch < 1 or progress_batch > 32 then
-		return nil, "bounded enrichment limits/clock are invalid"
-	end
-	local token = {
-		schema = "smr.sbm.underground-enrichment-budget.v1",
-		map = map, plan_id = plan_id, rng_seed = seed, rng_state = seed,
-		started_ms = started, deadline_ms = started + duration,
-		phase_duration_ms = phase_duration, phase_deadline_ms = started + phase_duration,
-		maximum_candidates = maximum_candidates,
-		maximum_validations = maximum_validations,
-		maximum_expensive_validations_per_deficit = maximum_expensive,
-		progress_batch = progress_batch,
-		candidate_samples = 0, validation_calls = 0, rng_calls = 0,
-		expensive_validation_calls = 0, expensive_validation_by_deficit = {},
-		commits = 0, rejection_histogram = {}, first_rejections = {},
-		phase = "initialization", phase_candidate_samples = {},
-		phase_validation_calls = {}, phase_sequence = "initialization",
-		progress_callback = type(options.progress_callback) == "function"
-			and options.progress_callback or nil,
-	}
-	active_underground_enrichment_budget = token
-	return token
-end
-
-function DepositRules.SetBoundedUndergroundEnrichmentPhase(token, phase)
-	if token ~= active_underground_enrichment_budget then
-		return false, "bounded enrichment token identity mismatch"
-	end
-	phase = tostring(phase or "")
-	if phase == "" or #phase > 64 then return false, "bounded enrichment phase is invalid" end
-	CheckUndergroundEnrichmentBudget(token.map, "phase")
-	token.phase = phase
-	local phase_started = EnrichmentBudgetNow()
-	if type(phase_started) ~= "number" then
-		return false, "bounded enrichment phase clock is unavailable"
-	end
-	token.phase_deadline_ms = math.min(token.deadline_ms,
-		phase_started + token.phase_duration_ms)
-	token.phase_sequence = token.phase_sequence .. ">" .. phase
-	PublishUndergroundEnrichmentBudgetProgress(token, "phase-start", { phase_name = phase })
-	return true
-end
-
-function DepositRules.EndBoundedUndergroundEnrichment(token)
-	if token ~= active_underground_enrichment_budget then
-		return false, "bounded enrichment token identity mismatch"
-	end
-	local finished = EnrichmentBudgetNow()
-	active_underground_enrichment_budget = nil
-	if type(finished) ~= "number" then
-		return false, "bounded enrichment completion clock is unavailable"
-	end
-	return true, {
-		schema = token.schema, plan_id = token.plan_id,
-		elapsed_ms = math.max(0, finished - token.started_ms),
-		candidate_samples = token.candidate_samples,
-		validation_calls = token.validation_calls, rng_calls = token.rng_calls,
-		expensive_validation_calls = token.expensive_validation_calls,
-		expensive_validation_by_deficit = CountMapString(token.expensive_validation_by_deficit),
-		commits = token.commits,
-		private_final_state = token.rng_state, phase_sequence = token.phase_sequence,
-		phase_candidate_samples = CountMapString(token.phase_candidate_samples),
-		phase_validation_calls = CountMapString(token.phase_validation_calls),
-		rejection_histogram = CountMapString(token.rejection_histogram),
-		first_rejections = table.concat(token.first_rejections, "|"),
-	}
+	rng.calls = rng.calls + 1
+	rng.state = (rng.state * 48271) % 2147483647
+	return rng.state % limit
 end
 
 local function RunPaused(reason, fn)
@@ -606,8 +424,7 @@ local function IsBuildableAt(map, pt, strict, context)
 	return result, q, r
 end
 
-local function IsUnobstructedAt(map, pt, strict, context, known_q, known_r,
-	cheap_center_snapshot)
+local function IsUnobstructedAt(map, pt, strict, context, known_q, known_r)
 	if not map or not pt then return strict ~= true end
 	context = type(context) == "table" and context.map == map and context or nil
 	local hex_grid = context and context.object_hex_grid or (map and map.object_hex_grid)
@@ -638,8 +455,7 @@ local function IsUnobstructedAt(map, pt, strict, context, known_q, known_r,
 	local const_tbl = not context and Global("const") or nil
 	local radius = context and context.deposit_obstruct_radius
 		or (type(const_tbl) == "table" and tonumber(const_tbl.DepositObstructMaxRadius) or nil)
-	if cheap_center_snapshot ~= true and type(is_deposit_obstructed) == "function"
-		and type(radius) == "number"
+	if type(is_deposit_obstructed) == "function" and type(radius) == "number"
 		and type(pt.xy) == "function" then
 		local x, y = pt:xy()
 		if type(x) == "number" and type(y) == "number" then
@@ -664,17 +480,20 @@ local function IsUnobstructedAt(map, pt, strict, context, known_q, known_r,
 	if not ok_o then
 		return strict ~= true
 	end
-	if type(obstructions) ~= "table" then return strict ~= true end
-	return #obstructions == 0
+	return not obstructions or #obstructions == 0
 end
 
 local function BuildUndergroundReachability(map)
 	if not IsUndergroundMap(map) then return nil end
+	local pass_version = map.PassVersion
+	local legacy_pass_version = (SuperBigMap.State or {}).legacy_pathfinder_pass_version
 	local cached = underground_reachability_by_map[map]
-	if cached then return cached end
+	if cached and cached.pass_version == pass_version
+		and cached.legacy_pass_version == legacy_pass_version then return cached end
 	local state = {
 		seeds = {}, results = {}, checks = 0, reachable = 0, rejected = 0,
 		failures = 0, method = "unavailable",
+		pass_version = pass_version, legacy_pass_version = legacy_pass_version,
 	}
 	underground_reachability_by_map[map] = state
 	local connectivity_check = Global("ConnectivityCheck")
@@ -724,7 +543,82 @@ local function BuildUndergroundReachability(map)
 		end
 	end
 	state.available = #state.seeds > 0 and state.method ~= "unavailable"
+	-- Reachability is an OR over entrance seeds. If a retained entrance has a real
+	-- path to another seed, every destination reachable from that seed is also
+	-- reachable from the retained entrance. Keep only undominated seeds, in native
+	-- order. This uses directed path evidence; proximity, shared cavern appearance
+	-- and the reverse direction alone never justify removing an entrance. On the
+	-- legacy pathfinder this avoids flooding the same cavern once per entrance for
+	-- every rejected placement. Failed/unknown checks retain the seed.
+	state.original_seeds = #state.seeds
+	state.seed_checks, state.redundant_seeds = 0, 0
+	if state.available and #state.seeds > 1 then
+		local retained = {}
+		for _, seed in ipairs(state.seeds) do
+			local covered = false
+			for _, representative in ipairs(retained) do
+				state.seed_checks = state.seed_checks + 1
+				local ok, result
+				if state.method == "ConnectivityCheck" then
+					ok, result = pcall(connectivity_check, map, representative, seed, 1, 0)
+				else
+					ok, result = pcall(pf_api.HasPosPath, map, representative, seed, 1)
+				end
+				if ok and (result == true or type(result) == "number" and result >= 0) then
+					covered = true
+					break
+				elseif not ok then
+					state.failures = state.failures + 1
+				end
+			end
+			if covered then state.redundant_seeds = state.redundant_seeds + 1
+			else retained[#retained + 1] = seed end
+		end
+		state.query_seeds = retained
+	end
 	return state
+end
+
+-- A failed native ranged path query proves that no destination inside its
+-- arrival sphere is reachable. Reuse that negative evidence for nearby samples,
+-- never a guessed connected component. The normal exact query still decides
+-- every point outside those spheres. All evidence lives in the same pass/tunnel
+-- versioned state as the entrance proofs above.
+local function InUnreachableUndergroundRegion(state, target)
+	if type(target.xyz) ~= "function" then return false end
+	local x, y, z = target:xyz()
+	if type(z) ~= "number" then return false end
+	for _, region in ipairs(state.negative_regions or {}) do
+		local dx, dy, dz = x-region.x, y-region.y, z-region.z
+		if dx*dx+dy*dy+dz*dz <= region.radius*region.radius then
+			state.region_hits = (state.region_hits or 0) + 1
+			return true
+		end
+	end
+	return false
+end
+
+local function RememberUnreachableUndergroundRegion(map, state, target)
+	local pf_api = state.pf_api
+	if map.SuperBigMapLegacyPathfinder ~= true or type(pf_api) ~= "table"
+		or type(pf_api.PosPathLen) ~= "function" or type(target.xyz) ~= "function" then return end
+	local x, y, z = target:xyz()
+	if type(z) ~= "number" then return end
+	local radius = 16000
+	local key = tostring(math.floor(x/radius)) .. ":" .. tostring(math.floor(y/radius))
+		.. ":" .. tostring(math.floor(z/radius))
+	state.region_probes = state.region_probes or {}
+	if state.region_probes[key] then return end
+	state.region_probes[key] = true
+	for _, seed in ipairs(state.query_seeds or state.seeds) do
+		state.region_checks = (state.region_checks or 0) + 1
+		local ok, reachable = pcall(pf_api.PosPathLen, map, seed, target, 1, radius)
+		-- Only an explicit successful negative answer is evidence. API errors or
+		-- unknown return shapes leave the exact per-point path checks in place.
+		if not ok or reachable ~= false then return end
+	end
+	state.negative_regions = state.negative_regions or {}
+	state.negative_regions[#state.negative_regions+1] = {x=x,y=y,z=z,radius=radius}
 end
 
 local function IsReachableFromUndergroundEntrance(map, pt, known_q, known_r)
@@ -755,7 +649,8 @@ local function IsReachableFromUndergroundEntrance(map, pt, known_q, known_r)
 	local connectivity_check = state.connectivity_check
 	local pf_api = state.pf_api
 	local reachable = false
-	for _, seed in ipairs(state.seeds) do
+	local region_rejected = InUnreachableUndergroundRegion(state, target)
+	for _, seed in ipairs(not region_rejected and (state.query_seeds or state.seeds) or {}) do
 		local ok, result
 		if state.method == "ConnectivityCheck" and type(connectivity_check) == "function" then
 			ok, result = pcall(connectivity_check, map, seed, target, 1, 0)
@@ -763,12 +658,16 @@ local function IsReachableFromUndergroundEntrance(map, pt, known_q, known_r)
 			and type(pf_api.HasPosPath) == "function" then
 			ok, result = pcall(pf_api.HasPosPath, map, seed, target, 1)
 		end
-		if ok and result == true then
+		-- 1.1 ConnectivityCheck returns a distance (including zero), not true.
+		if ok and (result == true or type(result) == "number" and result >= 0) then
 			reachable = true
 			break
 		elseif not ok then
 			state.failures = state.failures + 1
 		end
+	end
+	if not reachable and not region_rejected then
+		RememberUnreachableUndergroundRegion(map, state, target)
 	end
 	state.results[key] = reachable
 	if reachable then state.reachable = state.reachable + 1 else state.rejected = state.rejected + 1 end
@@ -793,12 +692,12 @@ local function EvaluateDepositTerrain(map, pt, context, defer_reachability)
 	-- queries on both maps. The accepted set is the same conjunction as before; only failed points
 	-- short-circuit sooner.
 	buildable, q, r = IsBuildableAt(map, pt, true, context)
-	if not buildable then return false, false, 0, false, q, r end
+	if not buildable then return false, false, 0, false, q, r, "buildable" end
 	local passable = PassableAt(map, pt, context)
-	if not passable then return false, passable, 0, false end
+	if not passable then return false, passable, 0, false, nil, nil, "passable" end
 	local flatness = FlatnessAt(map, pt, context) or 0
 	if flatness < (context and context.flatness_minimum or TopUpFlatnessMinimum()) then
-		return false, passable, flatness, false
+		return false, passable, flatness, false, nil, nil, "flatness"
 	end
 	-- UNDERGROUND: only the cavern floor is real accessible terrain; the surrounding rock/
 	-- void passes the passable+flat tests (the whole map is passable since the expansion
@@ -808,7 +707,7 @@ local function EvaluateDepositTerrain(map, pt, context, defer_reachability)
 	-- every top-up/respace/even-out pool samples only the playable floor.
 	if defer_reachability ~= true and underground then
 		if not IsReachableFromUndergroundEntrance(map, pt, q, r) then
-			return false, passable, flatness, buildable, q, r
+			return false, passable, flatness, buildable, q, r, "reachability"
 		end
 	end
 	return true, passable, flatness, buildable, q, r
@@ -818,9 +717,7 @@ local function CanReceiveDepositTerrain(map, pt, context)
 	return EvaluateDepositTerrain(map, pt, context)
 end
 
-local function CanReceiveDeposit(map, pt, context, defer_reachability,
-	force_exact_obstruction)
-	CheckUndergroundEnrichmentBudget(map, "validation")
+local function CanReceiveDeposit(map, pt, context, defer_reachability)
 	context = type(context) == "table" and context.map == map and context or nil
 	-- Vanilla DepositMarker placement does not accept an obstructed coordinate: it searches for a
 	-- replacement through FindUnobstructedDepositPos. Top-up candidates are final coordinates, so
@@ -828,23 +725,16 @@ local function CanReceiveDeposit(map, pt, context, defer_reachability,
 	local terrain_ok, passable, flatness, buildable, q, r =
 		EvaluateDepositTerrain(map, pt, context, true)
 	if not terrain_ok then
-		NoteUndergroundEnrichmentDecision(map, "reject", "terrain", pt)
 		return false, passable, flatness, buildable, q, r, nil
 	end
-	local bounded_cheap = force_exact_obstruction ~= true and defer_reachability == true
-		and type(active_underground_enrichment_budget) == "table"
-		and active_underground_enrichment_budget.map == map
-	local unobstructed = IsUnobstructedAt(
-		map, pt, true, context, q, r, bounded_cheap)
+	local unobstructed = IsUnobstructedAt(map, pt, true, context, q, r)
 	if not unobstructed then
-		NoteUndergroundEnrichmentDecision(map, "reject", "obstruction", pt)
 		return false, passable, flatness, buildable, q, r, false
 	end
 	local underground = (context and context.underground == true)
 		or (not context and IsUndergroundMap(map))
 	if underground and defer_reachability ~= true
 		and not IsReachableFromUndergroundEntrance(map, pt, q, r) then
-		NoteUndergroundEnrichmentDecision(map, "reject", "reachability", pt)
 		return false, passable, flatness, buildable, q, r, unobstructed
 	end
 	return true, passable, flatness, buildable, q, r, unobstructed
@@ -863,7 +753,6 @@ local function UndergroundCandidateReachable(map, candidate, context)
 	if candidate._sbm_underground_reachable ~= nil then
 		return candidate._sbm_underground_reachable == true, false
 	end
-	CheckUndergroundEnrichmentBudget(map, "validation")
 	local point_fn = Global("point")
 	if type(point_fn) ~= "function" or type(candidate.x) ~= "number"
 		or type(candidate.y) ~= "number" then
@@ -872,10 +761,6 @@ local function UndergroundCandidateReachable(map, candidate, context)
 	end
 	local reachable = IsReachableFromUndergroundEntrance(
 		map, point_fn(candidate.x, candidate.y), candidate.q, candidate.r) == true
-	if not reachable then
-		NoteUndergroundEnrichmentDecision(
-			map, "reject", "deferred-reachability", point_fn(candidate.x, candidate.y))
-	end
 	candidate._sbm_underground_reachable = reachable
 	return reachable, true
 end
@@ -1061,61 +946,28 @@ local function NewSectorBalancedCandidateSelector(map, candidates, label, candid
 		local terrain_capacity = terrain_key and capacity_by_terrain[terrain_key] or nil
 		local source_candidates = terrain_key and candidates_by_terrain[terrain_key] or candidates
 		if not source_candidates then return nil end
-		-- The winner is the filter-passing candidate with the smallest load/capacity ratio, ties
-		-- collected in iteration order and one drawn with RandInt. The ratio is cheap and the
-		-- filter (repulsion.CanPlace) is not, so rank first and only filter in ascending ratio
-		-- order until a tie-group yields a passer: that group IS the minimum among passers, so the
-		-- resulting best set, its order and the RandInt draw are all identical. Previously every
-		-- placement filtered the whole pool - measured 20,588 ms over 377 calls, 20.6s of a 23.6s
-		-- step, for 232 placements.
-		local ranked, ranked_n = {}, 0
-		for index, candidate in ipairs(source_candidates) do
+		local best, best_load, best_capacity = {}, nil, nil
+		for _, candidate in ipairs(source_candidates) do
 			if not candidate.used
-				and (terrain_key == nil or candidate._sbm_selector_terrain_key == terrain_key) then
+				and (terrain_key == nil or candidate._sbm_selector_terrain_key == terrain_key)
+				and (type(candidate_filter) ~= "function"
+					or candidate_filter(candidate, context) == true) then
 				local _, key = CandidateSector(map, candidate)
 				local candidate_capacity = key
 					and ((terrain_capacity and terrain_capacity[key]) or capacity[key]) or 0
 				if key and candidate_capacity > 0 then
-					ranked_n = ranked_n + 1
-					ranked[ranked_n] = { candidate = candidate, order = index,
-						load = loads[key] or 0, capacity = candidate_capacity }
-				end
-			end
-		end
-		if ranked_n == 0 then return nil end
-		local best = {}
-		if balanced then
-			table.sort(ranked, function(a, b)
-				local lhs, rhs = a.load * b.capacity, b.load * a.capacity
-				if lhs ~= rhs then return lhs < rhs end
-				return a.order < b.order
-			end)
-			local group_start = 1
-			while group_start <= ranked_n do
-				local head = ranked[group_start]
-				local group_end = group_start
-				while group_end < ranked_n do
-					local nxt = ranked[group_end + 1]
-					if head.load * nxt.capacity ~= nxt.load * head.capacity then break end
-					group_end = group_end + 1
-				end
-				for index = group_start, group_end do
-					local entry = ranked[index]
-					if type(candidate_filter) ~= "function"
-						or candidate_filter(entry.candidate, context) == true then
-						best[#best + 1] = entry.candidate
+					local candidate_load = loads[key] or 0
+					local better = not best_load
+						or candidate_load * best_capacity < best_load * candidate_capacity
+					local equal = best_load
+						and candidate_load * best_capacity == best_load * candidate_capacity
+					if not balanced then better, equal = best_load == nil, best_load ~= nil end
+					if better then
+						best = { candidate }
+						best_load, best_capacity = candidate_load, candidate_capacity
+					elseif equal then
+						best[#best + 1] = candidate
 					end
-				end
-				if #best > 0 then break end
-				group_start = group_end + 1
-			end
-		else
-			-- Unbalanced mode collects every passing candidate, so the whole pool is required.
-			for index = 1, ranked_n do
-				local entry = ranked[index]
-				if type(candidate_filter) ~= "function"
-					or candidate_filter(entry.candidate, context) == true then
-					best[#best + 1] = entry.candidate
 				end
 			end
 		end
@@ -1434,24 +1286,6 @@ local function IsInFinalOuterResourceWorldBand(map, x, y, ring_sectors)
 		and (x < band_x or y < band_y or x >= map_w - band_x or y >= map_h - band_y)
 end
 
--- Every planned member may later receive an extractor template, so keep its complete guarded
--- support footprint on the same side of the hard central no-write rectangle. Strict inequalities
--- reject exact tangency because the terrain raster's footprint predicates are inclusive.
-local function SurfaceExtractorFootprintWithinTerrainEditableArea(map, x, y,
-		safe_margin, ring_sectors)
-	if not IsInFinalOuterResourceWorldBand(map, x, y, ring_sectors) then return true end
-	local map_w, map_h = MapWorldSize(map)
-	if type(map_w) ~= "number" or type(map_h) ~= "number"
-		or type(x) ~= "number" or type(y) ~= "number" then return false end
-	ring_sectors = math.max(0, math.min(FINAL_EXPANDED_SECTORS_PER_AXIS,
-		math.floor(ring_sectors or 0)))
-	safe_margin = math.max(0, tonumber(safe_margin) or 0)
-	local band_x = map_w * ring_sectors / FINAL_EXPANDED_SECTORS_PER_AXIS
-	local band_y = map_h * ring_sectors / FINAL_EXPANDED_SECTORS_PER_AXIS
-	return x < band_x - safe_margin or y < band_y - safe_margin
-		or x > map_w - band_x + safe_margin or y > map_h - band_y + safe_margin
-end
-
 local function IsMountainBaseRelief(score, maximum_rise, higher_samples)
 	return (tonumber(score) or 0) > 0
 		and (tonumber(maximum_rise) or 0) >= MountainBaseMinimumRiseWorld()
@@ -1492,8 +1326,91 @@ local function ValleyScore(map, pt)
 	return score, maximum_rise, higher_samples
 end
 
--- Declared before the private enrichment RNG coordinator so its bounded transaction API can be
--- installed without exporting any temporary state through _G.
+local DepositRules = {}
+
+-- The map badge a marker shows: one per resource kind and layer, one for anomalies, one per
+-- dome-effect type. Owner ruling 2026-09-26: no badge repeats inside an outer "oasis" cluster.
+function DepositRules.ClusterBadgeKey(marker)
+	if not marker then return nil end
+	if IsKindOfSafe(marker, "SubsurfaceAnomalyMarker") then return "anomaly" end
+	if IsKindOfSafe(marker, "EffectDepositMarker") then
+		return "effect:" .. tostring(marker.deposit_type or marker.class or "?")
+	end
+	local resource = tostring(marker.resource or "?")
+	if IsKindOfSafe(marker, "SurfaceDepositMarker") then return "surface:" .. resource end
+	if IsKindOfSafe(marker, "SubsurfaceDepositMarker") then return "subsurface:" .. resource end
+	if IsKindOfSafe(marker, "TerrainDepositMarker") then return "terrain:" .. resource end
+	return "other:" .. tostring(marker.class or "?")
+end
+-- Resources whose surface generation presets allow exactly one grade. Vanilla presets always
+-- spread every resource over several grades; a mod such as More Deposits ("grade fix") sets one
+-- grade to 100% and the rest to 0. On such a map every deposit of that resource has the same
+-- grade, so the grade does not distinguish a premium deposit, and the oasis rule's "one premium
+-- per cluster" must not treat them all as premium. Returns { [resource] = true }.
+function DepositRules.SingleGradeResources(presets, grades)
+	local result = {}
+	if type(presets) ~= "table" or type(grades) ~= "table" or #grades == 0 then return result end
+	local function single(preset, keys)
+		local positive = 0
+		for _, key in ipairs(keys) do
+			local weight = tonumber(preset[key]) or 0
+			if weight > 0 then positive = positive + 1 end
+		end
+		return positive == 1
+	end
+	-- Mars surface presets only (e.g. Metals_High). Asteroid and Below & Beyond underground
+	-- presets (Metals_Underground) generate other maps and are not changed by such mods.
+	local surface_levels = { VeryLow = true, Low = true, Average = true, High = true, VeryHigh = true }
+	local seen, mixed = {}, {}
+	for id, preset in pairs(presets) do
+		local resource = type(preset) == "table" and preset.resource
+		if type(resource) == "string" and type(id) == "string"
+			and id:sub(1, #resource + 1) == resource .. "_"
+			and surface_levels[id:sub(#resource + 2)] then
+			local layers = {}
+			if resource == "Concrete" then
+				local keys = {}
+				for index = 1, #grades do keys[#keys + 1] = "TerrWeightGrade" .. index end
+				layers[1] = keys
+			else
+				for layer = 1, 2 do
+					local keys = {}
+					for _, grade in ipairs(grades) do keys[#keys + 1] = "Subs" .. layer .. "Weight" .. grade end
+					layers[#layers + 1] = keys
+				end
+			end
+			seen[resource] = true
+			for _, keys in ipairs(layers) do
+				if not single(preset, keys) then mixed[resource] = true end
+			end
+		end
+	end
+	for resource in pairs(seen) do
+		if not mixed[resource] then result[resource] = true end
+	end
+	return result
+end
+
+-- The outer resource cluster that owns hex (q, r): the nearest pad centre within radius, the lowest
+-- pad index on a tie. The final census attributes anomalies and dome effects by this same rule.
+function DepositRules.NearestClusterPadIndex(pads, q, r, radius)
+	local best, best_distance
+	for index, pad in ipairs(type(pads) == "table" and pads or {}) do
+		local cq, cr = pad.cluster_q or pad.q, pad.cluster_r or pad.r
+		if type(cq) == "number" and type(cr) == "number" then
+			local distance = AxialHexDistance(q, r, cq, cr)
+			if distance and distance <= radius and (not best_distance or distance < best_distance) then
+				best, best_distance = index, distance
+			end
+		end
+	end
+	return best
+end
+
+-- Hex coordinates on an expanded map span roughly -1024..1024. The offset keeps the packed key
+-- positive and the stride exceeds any reachable row, so the mapping remains collision-free.
+local HEX_KEY_OFFSET = 32768
+local HEX_KEY_STRIDE = 131072
 
 -- ---------------------------------------------------------------------------------------
 -- Badge collision prevention.
@@ -1870,7 +1787,72 @@ function DepositRules.BadgeHexOccupied(occupied, q, r)
 	return BadgeHexOccupied(occupied, q, r)
 end
 
+-- Starting-tech mods can invoke vanilla's gameplay resource spawner during
+-- CityInit, after the immutable native-source census. These are technology
+-- rewards, not generator markers. Run that native call once on final terrain,
+-- after enrichment/scan replay and before rock seating and entrance commitment.
+local function PatchStartupTechnologySpawns()
+	local state = SuperBigMap.State
+	local current = Global("SpawnResourceOrAnomaly")
+	if current == state.startup_technology_spawn_wrapper then
+		if state.startup_technology_spawn_version == SuperBigMap.GENERATOR_PATCH_VERSION then return true end
+		current = state.startup_technology_spawn_original
+	end
+	if type(current) ~= "function" then return false end
+	state.startup_technology_spawn_original = current
+	local function wrapper(tech, resource, environment)
+		local map = Global("MainMap")
+		local pending = map and (map.SuperBigMapStretchPipelinePending == true
+			or map.SuperBigMapSurfaceStretchScheduled == true
+			or DepositRules.HasStagedNativeEnrichmentRecords(map))
+		if pending and map.SuperBigMapSurfacePostPipelineRevalidationComplete ~= true
+			and (environment == nil or environment == "Surface")
+			and SuperBigMap.SectorGrid.IsModMap(map) then
+			if not tech or type(tech.id) ~= "string" then return current(tech, resource, environment) end
+			local queue = map.SuperBigMapDeferredStartupTechSpawns
+			if type(queue) ~= "table" then queue = {}; map.SuperBigMapDeferredStartupTechSpawns = queue end
+			queue[#queue + 1] = { tech_id = tech.id, resource = resource, environment = environment }
+			return
+		end
+		return current(tech, resource, environment)
+	end
+	state.startup_technology_spawn_wrapper = wrapper
+	state.startup_technology_spawn_version = SuperBigMap.GENERATOR_PATCH_VERSION
+	SpawnResourceOrAnomaly = wrapper
+	return true
+end
+
+function DepositRules.FlushStartupTechnologySpawns(map)
+	local queue = map and map.SuperBigMapDeferredStartupTechSpawns
+	if type(queue) ~= "table" or #queue == 0 then return true, 0 end
+	if map.SuperBigMapSurfaceStretchFailed or map.SuperBigMapSurfaceStretchDone ~= true then
+		return false, "technology rewards require completed surface terrain"
+	end
+	local original = (SuperBigMap.State or {}).startup_technology_spawn_original
+	local definitions = Global("TechDef")
+	if type(original) ~= "function" or type(definitions) ~= "table" then return false, "technology spawn API unavailable" end
+	local completed = 0
+	for _, request in ipairs(queue) do
+		if request.status ~= "complete" then
+			-- A partially executed foreign callback must not grant duplicate rewards
+			-- if generation/recovery is retried. Keep its diagnostic in the save.
+			if request.status then return false, request.error or "technology reward execution was interrupted" end
+			local tech = definitions[request.tech_id]
+			if not tech then return false, "technology definition unavailable: " .. tostring(request.tech_id) end
+			request.status = "applying"
+			local ok, err = pcall(original, tech, request.resource, request.environment)
+			if not ok then request.status, request.error = "failed", tostring(err); return false, request.error end
+			request.status = "complete"
+		end
+		completed = completed + 1
+	end
+	map.SuperBigMapDeferredStartupTechSpawns = false
+	map.SuperBigMapStartupTechnologySpawns = { completed = completed }
+	return true, completed
+end
+
 function DepositRules.ApplyModBehavior()
+	PatchStartupTechnologySpawns()
 	if not ExpansionStepEnabled(3) or not ExpansionStepEnabled(18) then
 		RestoreBadgeOverlapPrevention()
 		return false
@@ -1880,6 +1862,13 @@ end
 
 function DepositRules.RestoreVanillaBehavior()
 	RestoreBadgeOverlapPrevention()
+	local state = SuperBigMap.State or {}
+	if type(state.startup_technology_spawn_original) == "function"
+		and Global("SpawnResourceOrAnomaly") == state.startup_technology_spawn_wrapper then
+		SpawnResourceOrAnomaly = state.startup_technology_spawn_original
+	end
+	state.startup_technology_spawn_wrapper, state.startup_technology_spawn_original = nil, nil
+	state.startup_technology_spawn_version = nil
 end
 
 -- Called for every freshly-created expansion clone (no-op unless it is a scan-gated deposit).
@@ -2269,12 +2258,9 @@ local function PairRepulsionRadius(a, b)
 	return a.repulse_same + b.repulse_same
 end
 
--- Build an exact, conservative candidate journal for the final SURFACE spacing audit. The
--- journal is only an acceleration structure: every selected pair is later evaluated by the
--- unchanged predicates in the original lexicographic (i,j) order. Two independent indexes are
--- required. World buckets cover vanilla profile radii, while axial buckets cover duplicate-hex,
--- enrichment, quota, and outer-anomaly rules even when those extend beyond vanilla repulsion.
--- Any value that prevents a finite coverage proof fails closed to the literal quadratic walk.
+-- Build the exact candidate rows needed by the surface audit. World buckets cover every possible
+-- vanilla-family repulsion radius; axial buckets independently cover the enrichment, outer-anomaly,
+-- and quota rules. Their union is sorted back into the literal pair order before evaluation.
 local function BuildSurfaceHardSpacingCandidateRows(entries, minimum_enrichment_hex_distance,
 	minimum_outer_ring_anomaly_hex_distance, minimum_quota_hex_distance)
 	local function finite_number(value)
@@ -2464,10 +2450,8 @@ local function NewTopUpRepulsionTracker(map, label, ignored_markers, capture_rej
 		if type(point_fn) ~= "function" or type(world_to_hex) ~= "function" then return nil end
 		local ok, q, r = pcall(world_to_hex, point_fn(x, y))
 		if not ok or type(q) ~= "number" or type(r) ~= "number" then return nil end
-		-- Numeric hex key. can_place_minimum scans a 5x5 neighbourhood per call and formerly built
-		-- each key with tostring(q) .. ":" .. tostring(r): measured 377 selections over a ~790
-		-- candidate pool did ~298k such calls, i.e. ~7.4M string allocations, which was 20.6s of
-		-- the 23.6s surface top-up step. A packed integer keys the same table identically.
+		-- can_place_minimum probes this table millions of times during surface top-up placement.
+		-- A packed integer preserves the exact coordinate identity without allocating a string.
 		return q, r, (q + HEX_KEY_OFFSET) * HEX_KEY_STRIDE + (r + HEX_KEY_OFFSET)
 	end
 
@@ -2518,12 +2502,6 @@ local function NewTopUpRepulsionTracker(map, label, ignored_markers, capture_rej
 		return cached
 	end
 
-	-- A committed obstacle can only change a verdict computed within reach of it. Every entry
-	-- records the search radius it was decided with, and commit() drops exactly the entries the
-	-- new obstacle could affect, so a surviving entry is still exact. The previous global
-	-- obstacle_generation counter invalidated every cached pass on every commit, forcing the
-	-- sequential placement loop to re-run can_place over the whole pool once per placement:
-	-- measured 21.6s of a 23.6s top-up step for 232 placements over a 791-candidate pool.
 	local function cached_verdict(candidate, profile_key)
 		local by_profile = placement_cache[candidate]
 		local cached = by_profile and by_profile[profile_key]
@@ -2570,6 +2548,7 @@ local function NewTopUpRepulsionTracker(map, label, ignored_markers, capture_rej
 			end
 		end)
 	end
+
 	local can_place_minimum
 	local function can_place(candidate, profile)
 		stats.checks = stats.checks + 1
@@ -2598,18 +2577,14 @@ local function NewTopUpRepulsionTracker(map, label, ignored_markers, capture_rej
 			end
 			return false
 		end
-		-- Consult the verdict cache BEFORE the minimum-distance scan. That scan walks a 5x5 hex
-		-- neighbourhood, so running it ahead of the cache made every cached answer pay ~25 table
-		-- probes: ~298k calls x 25 across one generation. candidate_is_surface derives only from
-		-- the profile, which profile_cache_key already covers, so the cached verdict subsumes it.
 		local profile_key = profile_cache_key(profile)
 		local cached = cached_verdict(candidate, profile_key)
 		if cached ~= nil then return cached end
 		local candidate_is_surface = profile.layer == "surf" and profile.resource ~= "Effects"
 		if not can_place_minimum(candidate, candidate_is_surface,
 			TopUpEnrichmentMinimumHexDistance()) then
-			-- Enrichment occupancy only ever grows within a pass, so a minimum-distance rejection
-			-- can never turn into an acceptance. Cache it like every other negative verdict.
+			-- Enrichment occupancy only grows during a pass, so a minimum-distance rejection cannot
+			-- later become an acceptance. Cache it like every other permanent negative verdict.
 			return remember_verdict(candidate, profile_key, false)
 		end
 		if occupied_hexes[hkey] then
@@ -2741,11 +2716,21 @@ local function NewTopUpRepulsionTracker(map, label, ignored_markers, capture_rej
 
 	return {
 		CanPlace = can_place,
+		ForgetCandidate = function(candidate) placement_cache[candidate] = nil end,
+		HexExclusions = function(profile)
+			local circles = {}
+			for _, column in pairs(buckets) do for _, bucket in pairs(column) do
+				for _, entry in ipairs(bucket) do
+					local radius = PairRepulsionRadius(profile, entry.profile)
+					if type(radius) == "number" and radius >= 0 then
+						circles[#circles + 1] = { x = entry.x, y = entry.y, radius = radius }
+					end
+				end
+			end end
+			return DepositRules.BuildHexCircleExclusions(circles)
+		end,
 		CanPlaceUnique = can_place_unique,
 		CanPlaceMinimum = can_place_minimum,
-		-- Seed a non-enrichment gameplay footprint (an outer passage pad) as a hard spacing
-		-- obstacle, so CanPlaceMinimum enforces the same clearance the audit verifies.
-		ReserveHex = reserve_enrichment_hex,
 		Commit = commit,
 		Stats = function() return stats end,
 	}
@@ -3162,6 +3147,31 @@ local function NativePropertyValuesEqual(actual, expected)
 		if ok then return equal == true end
 	end
 	return false
+end
+
+-- Constructor fields do not necessarily invoke native property setters. Preserve
+-- the captured portable values even when Init resets a field or its getter reads
+-- engine storage instead of the constructor table. Never relax the later audit.
+local function RestoreNativeMarkerProperties(marker, properties)
+	local restored, first = 0, nil
+	for id, expected in pairs(properties or {}) do
+		local ok, actual = pcall(marker.GetProperty, marker, id)
+		if not ok then return false, "cannot read native property " .. tostring(id) end
+		if not NativePropertyValuesEqual(actual, expected) then
+			if type(marker.SetProperty) ~= "function" then return false, "native property setter unavailable: " .. tostring(id) end
+			local metadata = type(marker.GetPropertyMetadata) == "function" and marker:GetPropertyMetadata(id) or { id = id }
+			local value = CloneNativePropertyValue(marker, expected, metadata)
+			local set_ok, set_error = pcall(marker.SetProperty, marker, id, value)
+			if not set_ok then return false, "cannot restore native property " .. tostring(id) .. ": " .. tostring(set_error) end
+			local read_ok, restored_value = pcall(marker.GetProperty, marker, id)
+			if not read_ok or not NativePropertyValuesEqual(restored_value, expected) then
+				return false, "native property restoration did not stick: " .. tostring(id)
+			end
+			restored = restored + 1
+			first = first or { class = marker.class, property = tostring(id), expected = tostring(expected), actual = tostring(actual) }
+		end
+	end
+	return true, restored, first
 end
 
 local function NativeRecordBaseGeometry(map, record)
@@ -3620,6 +3630,10 @@ function DepositRules.VerifyRecreatedNativeEnrichments(map, records, reason)
 					local ok_value, actual_value = pcall(marker.GetProperty, marker, id)
 					if not ok_value or not NativePropertyValuesEqual(actual_value, expected_value) then
 						stats.property_mismatches = stats.property_mismatches + 1
+						stats.first_property_mismatch = stats.first_property_mismatch or {
+							class = marker.class, property = tostring(id),
+							expected = tostring(expected_value), actual = tostring(actual_value),
+						}
 					end
 				end
 			end
@@ -3816,6 +3830,10 @@ function DepositRules.RecreateStagedNativeEnrichments(map, reason)
 				and type(marker.SetCollectionIndex) == "function" then
 				marker:SetCollectionIndex(record.collection_index)
 			end
+			local properties_ok, property_count, first_property = RestoreNativeMarkerProperties(marker, record.properties)
+			if not properties_ok then error("record " .. tostring(i) .. ": " .. tostring(property_count)) end
+			stats.properties_restored = (stats.properties_restored or 0) + property_count
+			stats.first_property_restored = stats.first_property_restored or first_property
 			marker.SuperBigMapNativeSourceX = record.source_x
 			marker.SuperBigMapNativeSourceY = record.source_y
 			marker.SuperBigMapNativeSourceZ = record.source_z
@@ -3877,6 +3895,7 @@ function DepositRules.RecreateStagedNativeEnrichments(map, reason)
 	map.SuperBigMapNativeEnrichmentCaptureCount = #records
 	map.SuperBigMapNativeEnrichmentRecordSignature = NativeRecordSignature(records)
 	map.SuperBigMapNativeEnrichmentRecreatedCount = #records
+	map.SuperBigMapNativePropertyRestoration = { count = stats.properties_restored or 0, first = stats.first_property_restored }
 	return true, stats
 end
 
@@ -4066,7 +4085,7 @@ local function BuildUndergroundTopUpSectorCache(map)
 	state.buildable_sectors = buildable_count
 	state.empty_sectors = empty_count
 	state.unknown_sectors = unknown_count
-	local print_fn = cfg().DEBUG_LOADING_TIMINGS == true and Global("print") or nil
+	local print_fn = LoadingDiagnosticsEnabled() and Global("print") or nil
 	if type(print_fn) == "function" then
 		print_fn("[Super Big Map][UndergroundTopUpCandidateCache] sectors="
 			.. tostring(state.sectors and #state.sectors or 0)
@@ -4079,16 +4098,6 @@ local function BuildUndergroundTopUpSectorCache(map)
 end
 
 local function SampleUndergroundTopUpPosition(map, lo_x, lo_y, span_x, span_y)
-	CheckUndergroundEnrichmentBudget(map, "candidate")
-	-- The bounded first-load stream must remain O(1) per draw. In particular, do not build or
-	-- enumerate the 20x20 sector eligibility corpus: the cheap buildable/passable/flat/obstruction
-	-- conjunction below rejects an ineligible draw, and the private stream immediately advances.
-	if type(active_underground_enrichment_budget) == "table"
-		and active_underground_enrichment_budget.map == map then
-		local x, y = lo_x + RandInt(span_x), lo_y + RandInt(span_y)
-		NoteUndergroundEnrichmentCandidatePoint(map, x, y)
-		return x, y, nil, nil
-	end
 	if cfg().OPTIMIZE_TOPUP_PLACEMENT_POOLS ~= true then
 		return lo_x + RandInt(span_x), lo_y + RandInt(span_y), nil, nil
 	end
@@ -4110,33 +4119,6 @@ local function SampleUndergroundTopUpPosition(map, lo_x, lo_y, span_x, span_y)
 	end
 	state.whole_map_samples = state.whole_map_samples + 1
 	return lo_x + RandInt(span_x), lo_y + RandInt(span_y), nil, nil
-end
-
-local function RevalidateBoundedUndergroundCandidateAtCommit(map, candidate, context, deficit)
-	local budget = active_underground_enrichment_budget
-	if type(budget) ~= "table" or budget.map ~= map then return true end
-	if type(candidate) ~= "table" or type(candidate.x) ~= "number"
-		or type(candidate.y) ~= "number" then return false end
-	local point_fn = Global("point")
-	if type(point_fn) ~= "function" then return false end
-	local pt = point_fn(candidate.x, candidate.y)
-	-- Consume the per-deficit native budget before any exact obstruction/reachability call so a
-	-- rejected 65th shortlist can never leak one extra expensive query past the declared cap.
-	CheckUndergroundEnrichmentBudget(map, "expensive", deficit)
-	local ok, _, _, _, q, r = CanReceiveDeposit(map, pt, context, true, true)
-	local exact = ok == true and type(q) == "number" and type(r) == "number"
-		and q == candidate.q and r == candidate.r
-	if exact then
-		exact = IsReachableFromUndergroundEntrance(map, pt, q, r) == true
-		if not exact then
-			NoteUndergroundEnrichmentDecision(map, "reject", "commit-reachability", pt)
-		end
-	end
-	if not exact then
-		NoteUndergroundEnrichmentDecision(
-			map, "reject", "commit-revalidation", point_fn(candidate.x, candidate.y))
-	end
-	return exact
 end
 
 local function ReserveUndergroundTopUpHex(map, q, r)
@@ -4188,7 +4170,7 @@ local function SetEnrichmentTopUpStatus(map, kind, complete, remaining_shortfall
 		AuditEmit("TOPUP_STATUS", audit, map)
 	end
 	local fallback_added = tonumber(entry.underground_density_fallback_added) or 0
-	local print_fn = (AuditEnabled() or cfg().DEBUG_LOADING_TIMINGS == true)
+	local print_fn = (AuditEnabled() or LoadingDiagnosticsEnabled())
 		and Global("print") or nil
 	if fallback_added > 0 and type(print_fn) == "function" then
 		print_fn("[Super Big Map][UndergroundTopUpFallback] kind=" .. tostring(kind)
@@ -4353,11 +4335,542 @@ end
 
 -- Breakthrough anomalies are preserved exactly from the vanilla source record set.
 
+-- DIRECT_SEEDED_CLUSTER_PLANNER_BEGIN
+-- Disjoint physical band rectangles, clipped to the source and existing safe map margin.
+function DepositRules.DirectSeededBandRegions(bounds, width, height, ring_sectors, band, margin)
+	local bx, by = width / 20, height / 20
+	local inset = band == "inner" and 1 or 0
+	local extent = band == "inner" and ring_sectors or 1
+	local x0, y0 = math.max(margin, inset * bx), math.max(margin, inset * by)
+	local x1, y1 = math.min(width - margin, width - inset * bx),
+		math.min(height - margin, height - inset * by)
+	local left, right = extent * bx, width - extent * bx
+	local top, bottom = extent * by, height - extent * by
+	local result = {}
+	local function append(a, b, c, d)
+		a, b = math.ceil(math.max(a, bounds.x0)), math.ceil(math.max(b, bounds.y0))
+		c, d = math.floor(math.min(c, bounds.x1)), math.floor(math.min(d, bounds.y1))
+		if c > a and d > b then result[#result + 1] = {x0 = a, y0 = b, x1 = c, y1 = d} end
+	end
+	append(x0, y0, math.min(left, x1), y1)
+	append(math.max(right, x0), y0, x1, y1)
+	append(math.max(left, x0), y0, math.min(right, x1), math.min(top, y1))
+	append(math.max(left, x0), math.max(bottom, y0), math.min(right, x1), y1)
+	return result
+end
+
+-- A lazy tree of native buildable-region presence, not a pool of terrain candidates.
+-- Unknown API results stay eligible; every sampled point still needs the full validator.
+function DepositRules.DirectSeededLeafLimit(bounds, leaf_size)
+	local function axis(size)
+		if size <= 0 then return 0 end
+		local count = 1
+		-- The game divides integer operands as integers; ceil(size / 2) loses odd cells.
+		while size > leaf_size do size, count = math.floor((size + 1) / 2), count * 2 end
+		return count
+	end
+	return axis(bounds.x1 - bounds.x0) * axis(bounds.y1 - bounds.y0)
+end
+
+function DepositRules.NewDirectSeededBuildableGuide(options)
+	local stats = { queries = 0, cache_reuses = 0, empty = 0, unknown = 0,
+		leaves_visited = 0, boundary_fallbacks = 0 }
+	local leaf_size = math.max(1, options.leaf_size)
+	local function eligible(node)
+		if node.checked then
+			stats.cache_reuses = stats.cache_reuses + 1
+			return node.present ~= false
+		end
+		stats.queries = stats.queries + 1
+		local ok, present = pcall(options.has_buildable, node)
+		node.checked = true
+		node.present = ok and present or nil
+		if ok and present == false then
+			node.present = false
+			stats.empty = stats.empty + 1
+		elseif node.present ~= true then
+			node.present = nil
+			stats.unknown = stats.unknown + 1
+		end
+		return node.present ~= false
+	end
+	local function sample(node)
+		if node.exhausted then return nil end
+		if node.x1 <= node.x0 or node.y1 <= node.y0
+			or not (node.conservative or eligible(node)) then
+			node.exhausted = true
+			return nil
+		end
+		if math.max(node.x1 - node.x0, node.y1 - node.y0) > leaf_size then
+			if not node.children then
+				local a = { x0 = node.x0, y0 = node.y0, x1 = node.x1, y1 = node.y1 }
+				local b = { x0 = node.x0, y0 = node.y0, x1 = node.x1, y1 = node.y1 }
+				if node.x1 - node.x0 >= node.y1 - node.y0 then
+					local mid = math.floor((node.x0 + node.x1) / 2)
+					a.x1, b.x0 = mid, mid
+				else
+					local mid = math.floor((node.y0 + node.y1) / 2)
+					a.y1, b.y0 = mid, mid
+				end
+				if node.conservative then
+					a.conservative, b.conservative = true, true
+				elseif not eligible(a) and not eligible(b) then
+					-- Rounded native child queries can lose a boundary hex. In this
+					-- subtree visit each leaf conservatively instead of resampling a parent.
+					a.conservative, b.conservative = true, true
+					stats.boundary_fallbacks = stats.boundary_fallbacks + 1
+				end
+				node.children = options.rand_int(2) == 0 and { a, b } or { b, a }
+			end
+			for _, child in ipairs(node.children) do
+				local x, y = sample(child)
+				if x then return x, y end
+			end
+			node.exhausted = true
+			return nil
+		end
+		-- The tree is an iterator: never draw the same leaf again on a later trial.
+		node.exhausted = true
+		stats.leaves_visited = stats.leaves_visited + 1
+		return node.x0 + options.rand_int(node.x1 - node.x0),
+			node.y0 + options.rand_int(node.y1 - node.y0)
+	end
+	return { Sample = sample, stats = stats }
+end
+
+-- Spacing is a relation between accepted members, not a sampling-grid stride.
+-- Visit every axial residue class so narrow buildable strips remain reachable.
+function DepositRules.BuildDirectSeededClusterOffsets(radius)
+	local offsets = { { dq = 0, dr = 0 } }
+	for dq = -radius, radius do
+		for dr = -radius, radius do
+			if (dq ~= 0 or dr ~= 0)
+				and math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr)) <= radius then
+				offsets[#offsets + 1] = { dq = dq, dr = dr }
+			end
+		end
+	end
+	return offsets
+end
+
+-- Build only the candidates needed by the already-selected cluster specifications. The caller
+-- supplies the map-specific geometry and validation callbacks so this planner remains directly
+-- regression-testable without copying its behavior into a synthetic model. Accepted candidates
+-- are retained only as one complete 1..5-member cluster; there is no map-sized reserve or fallback.
+function DepositRules.BuildDirectSeededSurfaceClusterPlans(options)
+	if type(options) ~= "table" then return nil, "planner options unavailable" end
+	local centers = options.centers
+	local offsets = options.offsets
+	local specs = options.specs
+	local rand_int = options.rand_int
+	local classify_center = options.classify_center
+	local center_priority = options.center_priority
+	local prepare_center = options.prepare_center
+	local build_candidate = options.build_candidate
+	local validate_static = options.validate_static
+	local validate_dynamic = options.validate_dynamic
+	if type(centers) ~= "table" or #centers == 0 then
+		return nil, "natural mountain-base centers unavailable"
+	end
+	if type(offsets) ~= "table" or #offsets == 0 then
+		return nil, "cluster offsets unavailable"
+	end
+	if type(specs) ~= "table" or #specs == 0 then
+		return nil, "cluster specifications unavailable"
+	end
+	if type(rand_int) ~= "function" or type(classify_center) ~= "function"
+		or type(build_candidate) ~= "function" or type(validate_static) ~= "function"
+		or type(validate_dynamic) ~= "function" then
+		return nil, "planner callbacks unavailable"
+	end
+
+	local outer_count = math.max(0, math.min(#specs,
+		math.floor(tonumber(options.outer_count) or 0)))
+	local minimum_plans = math.max(1, math.min(#specs,
+		math.floor(tonumber(options.minimum_plans) or #specs)))
+	local cluster_radius = math.max(1, math.floor(tonumber(options.cluster_radius) or 1))
+	local minimum_member_distance = math.max(1,
+		math.floor(tonumber(options.minimum_member_distance) or 1))
+	local anchor_first = options.anchor_first == true
+	local require_valid_anchor = options.require_valid_anchor == true
+	local stats = {
+		strategy = "direct_seeded_cluster_v1", centers_available = #centers,
+		centers_attempted = 0, candidate_attempts = 0, valid_candidates = 0,
+		terrain_candidate_entries = math.max(0,
+			math.floor(tonumber(options.terrain_candidate_entries) or #centers)),
+		sampling_source_entries = #centers, static_validations = 0,
+		static_cache_reuses = 0, static_rejections = 0,
+		static_rejection_reasons = {},
+		dynamic_validations = 0, dynamic_rejections = 0,
+		accepted_candidates = 0, rejected_candidates = 0,
+		plans = 0, outer_plans = 0, inner_plans = 0, plan_exhaustions = 0,
+		-- Derived geometry ceilings, not arbitrary per-cluster search cutoffs.
+		center_attempt_budget = 0, candidate_attempt_budget = 0,
+		center_candidate_budget = #offsets, sources_exhausted = 0,
+	}
+
+	local function greatest_common_divisor(a, b)
+		while b ~= 0 do a, b = b, a % b end
+		return a
+	end
+	local function seeded_permutation(count)
+		if count <= 0 then return function() return nil end end
+		local start = rand_int(count)
+		if type(start) ~= "number" or start < 0 or start >= count then
+			return nil, "private random stream returned an invalid start draw"
+		end
+		start = math.floor(start)
+		local step = 1
+		if count > 1 then
+			local draw = rand_int(count - 1)
+			if type(draw) ~= "number" or draw < 0 or draw >= count - 1 then
+				return nil, "private random stream returned an invalid step draw"
+			end
+			step = math.floor(draw) + 1
+			while greatest_common_divisor(step, count) ~= 1 do
+				step = step + 1
+				if step >= count then step = 1 end
+			end
+		end
+		local cursor = 0
+		return function()
+			if cursor >= count then return nil end
+			local index = ((start + cursor * step) % count) + 1
+			cursor = cursor + 1
+			return index
+		end
+	end
+
+	local bands = {
+		outer = { preferred = {}, general = {} },
+		inner = { preferred = {}, general = {} },
+	}
+	for index, center in ipairs(centers) do
+		local band = classify_center(center)
+		if band == "outer" or band == "inner" then
+			local priority = type(center_priority) == "function"
+				and center_priority(center) == "preferred" and "preferred" or "general"
+			local bucket = bands[band][priority]
+			local limit = type(prepare_center) == "function"
+				and type(options.source_visit_limit) == "function"
+				and options.source_visit_limit(center, band) or 1
+			if type(limit) ~= "number" or limit < 0 or limit ~= math.floor(limit)
+				or limit == math.huge then return nil, "invalid finite source limit", stats end
+			bucket[#bucket + 1] = { center = center, index = index, limit = limit, visits = 0 }
+			stats.center_attempt_budget = stats.center_attempt_budget + limit
+		end
+	end
+	stats.candidate_attempt_budget = stats.center_attempt_budget * #offsets
+	local band_orders = {}
+	local offset_rings, maximum_offset_ring = {}, 0
+	if options.near_seed_first then
+		for index, offset in ipairs(offsets) do
+			local radius = math.max(math.abs(offset.dq), math.abs(offset.dr),
+				math.abs(offset.dq + offset.dr))
+			local ring = offset_rings[radius] or {}
+			ring[#ring + 1] = index
+			offset_rings[radius] = ring
+			maximum_offset_ring = math.max(maximum_offset_ring, radius)
+		end
+	end
+	local static_verdicts = {}
+	local reserved, plans = {}, {}
+	local function finish_stats()
+		stats.rejected_candidates = math.max(0,
+			stats.candidate_attempts - stats.accepted_candidates)
+		return stats
+	end
+	local function distance(a, b)
+		local dq, dr = a.q - b.q, a.r - b.r
+		return math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr))
+	end
+	for spec_index, spec in ipairs(specs) do
+		local target = math.max(1, math.floor(tonumber(spec.resource_target) or 0))
+		local band = spec_index <= outer_count and "outer" or "inner"
+		local source = bands[band]
+		local next_center = band_orders[band]
+		if not next_center then
+			local next_preferred, order_error = seeded_permutation(#source.preferred)
+			if not next_preferred then return nil, order_error, finish_stats() end
+			local next_general
+			next_general, order_error = seeded_permutation(#source.general)
+			if not next_general then return nil, order_error, finish_stats() end
+			local preferred_left, general_left = #source.preferred, #source.general
+			local function visit(family, next_index)
+				for _ = 1, #family do
+					local index = next_index()
+					if not index then return nil, "finite source order ended prematurely" end
+					local entry = family[index]
+					if not entry.exhausted then return entry end
+				end
+			end
+			-- Repeat the same seeded source order; each source advances its own finite
+			-- leaf iterator, so a retry can never redraw a previously visited leaf.
+			local function cyclic_order(family, first_order)
+				local order, cursor = {}, 0
+				for i = 1, #family do order[i] = first_order() end
+				return function()
+					if #order == 0 then return nil end
+					cursor = cursor % #order + 1
+					return order[cursor]
+				end
+			end
+			next_preferred = cyclic_order(source.preferred, next_preferred)
+			next_general = cyclic_order(source.general, next_general)
+			local prefer_next = true
+			next_center = function()
+				while preferred_left + general_left > 0 do
+					local preferred = preferred_left > 0 and (prefer_next or general_left == 0)
+					prefer_next = not preferred
+					local entry, visit_error = visit(preferred and source.preferred or source.general,
+						preferred and next_preferred or next_general)
+					if not entry then return nil, visit_error end
+					local ready = type(prepare_center) == "function"
+						and prepare_center(entry.center, band) or nil
+					if type(prepare_center) ~= "function" then ready = entry.visits == 0 end
+					if ready then
+						entry.visits = entry.visits + 1
+						if entry.visits > entry.limit then
+							return nil, "source iterator exceeded finite geometry limit"
+						end
+						return entry
+					end
+					entry.exhausted = true
+					stats.sources_exhausted = stats.sources_exhausted + 1
+					if preferred then preferred_left = preferred_left - 1
+					else general_left = general_left - 1 end
+				end
+			end
+			band_orders[band] = next_center
+		end
+		local centers_attempted, candidate_attempts = 0, 0
+		local chosen
+		while true do
+			local center_entry, center_error = next_center()
+			if center_error then return nil, center_error, finish_stats() end
+			if not center_entry then break end
+			centers_attempted = centers_attempted + 1
+			stats.centers_attempted = stats.centers_attempted + 1
+			local next_offset, order_error
+			if options.near_seed_first then
+				local radius, next_ring = -1, nil
+				next_offset = function()
+					while true do
+						if next_ring then
+							local index = next_ring()
+							if index then return offset_rings[radius][index] end
+						end
+						radius = radius + 1
+						if radius > maximum_offset_ring then return nil end
+						local ring = offset_rings[radius] or {}
+						next_ring, order_error = seeded_permutation(#ring)
+						if not next_ring then return nil, order_error end
+					end
+				end
+			elseif anchor_first then
+				local first = true
+				local next_tail
+				next_tail, order_error = seeded_permutation(#offsets - 1)
+				next_offset = next_tail and function()
+					if first then first = false return 1 end
+					local index = next_tail()
+					return index and index + 1 or nil
+				end or nil
+			else
+				next_offset, order_error = seeded_permutation(#offsets)
+			end
+			if not next_offset then return nil, order_error, finish_stats() end
+			local trial, trial_hexes = {}, {}
+			while true do
+				local offset_index, offset_error = next_offset()
+				if offset_error then return nil, offset_error, finish_stats() end
+				if not offset_index then break end
+				local offset = offsets[offset_index]
+				candidate_attempts = candidate_attempts + 1
+				stats.candidate_attempts = stats.candidate_attempts + 1
+				local attempt_accepted = false
+				local candidate = build_candidate(center_entry.center, center_entry.index,
+					offset, band, spec, spec_index, stats.centers_attempted)
+				-- False certifies that this source has no eligible region; nil rejects only a point.
+				if candidate == false then break end
+				if candidate and type(candidate.q) == "number" and type(candidate.r) == "number" then
+					-- Terrain/buildability is coordinate-stable during this transaction,
+					-- but the complete static callback also enforces the requested physical
+					-- band. Keep that dependency in the cache key so an abandoned outer
+					-- trial cannot certify or poison the same hex for an inner plan.
+					local key = tostring(candidate.q) .. ":" .. tostring(candidate.r)
+						.. ":" .. tostring(candidate.band or band)
+					local cached = static_verdicts[key]
+					if cached then
+						stats.static_cache_reuses = stats.static_cache_reuses + 1
+						candidate.terrain_type = cached.terrain_type
+					else
+						stats.static_validations = stats.static_validations + 1
+						local valid, rejection_reason = validate_static(candidate)
+						cached = { valid = valid == true, reason = rejection_reason,
+							terrain_type = candidate.terrain_type }
+						static_verdicts[key] = cached
+					end
+					local clear = cached.valid == true
+					if not clear then
+						stats.static_rejections = stats.static_rejections + 1
+						local reason_key = band .. ":"
+							.. (candidate._sbm_mountain_base_apron and "apron:" or "sector:")
+							.. tostring(cached.reason or "unspecified")
+						stats.static_rejection_reasons[reason_key] =
+							(stats.static_rejection_reasons[reason_key] or 0) + 1
+					end
+					if clear then clear = not trial_hexes[key] end
+					if clear then
+						for _, prior in ipairs(reserved) do
+							if distance(candidate, prior) <= cluster_radius then
+								clear = false
+								break
+							end
+						end
+					end
+					if clear then
+						stats.dynamic_validations = stats.dynamic_validations + 1
+						clear = validate_dynamic(candidate) == true
+						if not clear then
+							stats.dynamic_rejections = stats.dynamic_rejections + 1
+						end
+					end
+					if clear then
+						for _, prior in ipairs(trial) do
+							if distance(candidate, prior) < minimum_member_distance then
+								clear = false
+								break
+							end
+						end
+					end
+					if clear and #trial > 0 and distance(candidate, trial[1]) > cluster_radius then
+						clear = false
+					end
+					if clear then
+						trial_hexes[key] = true
+						trial[#trial + 1] = candidate
+						attempt_accepted = true
+						stats.valid_candidates = stats.valid_candidates + 1
+						if #trial == target then
+							chosen = trial
+							break
+						end
+					end
+				end
+				if require_valid_anchor and offset_index == 1 and not attempt_accepted then break end
+			end
+			if chosen then break end
+		end
+		if not chosen then
+			local remaining_specs = #specs - spec_index
+			-- An exhausted outer band must not prevent the inner band from satisfying
+			-- the existing8..12 rule. Keep only complete plans, as the prior planner did.
+			if #plans + remaining_specs < minimum_plans then
+				return nil, "cluster " .. tostring(spec_index) .. " " .. band
+					.. " search exhausted: centers=" .. tostring(centers_attempted)
+					.. " candidates=" .. tostring(candidate_attempts)
+					.. " (finite sources exhausted)", finish_stats()
+			end
+			stats.plan_exhaustions = stats.plan_exhaustions + 1
+		else
+			local plan = {
+				id = spec_index, target = target, extractor_target = spec.extractor_target,
+				strength = spec.strength, anomaly_capacity = spec.anomaly_capacity,
+				dome_bonus = spec.dome_bonus == true,
+				reward_capacity = spec.reward_capacity, candidates = chosen,
+				outermost = band == "outer",
+			}
+			plans[#plans + 1] = plan
+			stats.plans = stats.plans + 1
+			if plan.outermost then stats.outer_plans = stats.outer_plans + 1
+			else stats.inner_plans = stats.inner_plans + 1 end
+			stats.accepted_candidates = stats.accepted_candidates + #chosen
+			for _, candidate in ipairs(chosen) do reserved[#reserved + 1] = candidate end
+		end
+	end
+	if #plans < minimum_plans then
+		return nil, "complete cluster minimum unavailable: plans=" .. tostring(#plans)
+			.. "/" .. tostring(minimum_plans), finish_stats()
+	end
+	return plans, nil, finish_stats()
+end
+
+-- Keep the exact clone-boundary selection state directly testable. Deliberate
+-- cluster members use the nil-profile dynamic path: current obstruction, unique
+-- occupancy, and universal minimum spacing remain live, while ordinary profile
+-- repulsion does not reinterpret one planned cluster as independent deposits.
+function DepositRules.BuildDirectSeededClusterSelector(options)
+	if type(options) ~= "table" or type(options.candidates) ~= "table"
+		or type(options.validate_dynamic) ~= "function" then
+		return nil, "selector options unavailable"
+	end
+	local candidates = options.candidates
+	local validate_dynamic = options.validate_dynamic
+	local stats = type(options.stats) == "table" and options.stats or {}
+	local on_commit = options.on_commit
+	local consumed = {}
+	local function remaining()
+		local count = 0
+		for _, candidate in ipairs(candidates) do
+			if not consumed[candidate] then count = count + 1 end
+		end
+		return count
+	end
+	local function take(terrain_type)
+		for _, candidate in ipairs(candidates) do
+			if not consumed[candidate]
+				and (terrain_type == nil or candidate.terrain_type == terrain_type) then
+				consumed[candidate] = true
+				stats.placement_dynamic_validations =
+					(stats.placement_dynamic_validations or 0) + 1
+				if validate_dynamic(candidate, nil) then return candidate end
+				stats.placement_dynamic_rejections =
+					(stats.placement_dynamic_rejections or 0) + 1
+			end
+		end
+		return nil
+	end
+	local function commit(candidate)
+		if not candidate then return false end
+		candidate.used = true
+		if type(on_commit) == "function" then on_commit(candidate) end
+		return true
+	end
+	return {
+		Take = take,
+		Commit = commit,
+		Remaining = remaining,
+		Stats = function() return { remaining_candidates = remaining() } end,
+	}
+end
+-- DIRECT_SEEDED_CLUSTER_PLANNER_END
+
+-- Recreated native markers carry an index from the source's coordinate-sorted
+-- record list. Spatial MapForEach order is not stable across fresh processes.
+-- A seeded random index must therefore address this canonical donor order.
+-- Only a complete, unique native-record certificate permits reordering; untouched
+-- underground/custom donors retain their existing order and behavior.
+function DepositRules.SortNativeTemplates(templates)
+	local seen = {}
+	for i = 1, #templates do
+		local index = templates[i].SuperBigMapNativeRecordIndex
+		if type(index) ~= "number" or index <= 0 or index % 1 ~= 0 or seen[index] then
+			return templates
+		end
+		seen[index] = true
+	end
+	table.sort(templates, function(a, b)
+		return a.SuperBigMapNativeRecordIndex < b.SuperBigMapNativeRecordIndex
+	end)
+	return templates
+end
+
 function DepositRules.TopUpDeposits(map)
-	SeedDeterministicPlacement(map, "deposits")
 	if cfg().TOPUP_RESOURCES ~= true then return end
 	if not ExpansionAdditionStagesReady("resource top-up") then return end
 	map = map or Global("CurrentMap")
+	SeedDeterministicPlacement(map, "deposits")
 	SetEnrichmentTopUpStatus(map, "resources", false, 0)
 	local point = Global("point")
 	local clone_fn = SuperBigMap.ObjectClone and SuperBigMap.ObjectClone.CloneObjectAtOffset
@@ -4382,8 +4895,6 @@ function DepositRules.TopUpDeposits(map)
 	surface_hex_size = type(surface_hex_size) == "number" and surface_hex_size > 0
 		and surface_hex_size or 1000
 	local surface_extractor_safe_margin = 10 * surface_hex_size
-	local surface_resource_ring_sectors = math.max(0, math.floor(
-		cfg().MOUNTAIN_BASE_APRON_OUTER_RING_SECTORS or 2))
 	local function surface_extractor_footprint_within_map(candidate)
 		if IsUndergroundMap(map) then return true end
 		local x, y = candidate and candidate.x, candidate and candidate.y
@@ -4391,17 +4902,26 @@ function DepositRules.TopUpDeposits(map)
 			and x >= surface_extractor_safe_margin and y >= surface_extractor_safe_margin
 			and x <= map_w - surface_extractor_safe_margin
 			and y <= map_h - surface_extractor_safe_margin
-			and SurfaceExtractorFootprintWithinTerrainEditableArea(map, x, y,
-				surface_extractor_safe_margin, surface_resource_ring_sectors)
 	end
 	local resource_cluster_minimum_count = not IsUndergroundMap(map)
-		and math.max(0, math.floor(cfg().OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT or 6)) or 0
+		and math.max(0, math.floor(cfg().OUTER_RESOURCE_CLUSTER_MINIMUM_COUNT or 8)) or 0
 	local resource_cluster_maximum_count = not IsUndergroundMap(map)
 		and math.max(resource_cluster_minimum_count,
-			math.floor(cfg().OUTER_RESOURCE_ROCKET_PAD_MAXIMUM_COUNT or 10)) or 0
+			math.floor(cfg().OUTER_RESOURCE_CLUSTER_MAXIMUM_COUNT or 12)) or 0
+	-- Rule `ring-content`: the count is uniform over [minimum, maximum] inclusive and is drawn from
+	-- the map-seed-derived placement stream seeded above, never from the engine RNG, so the same
+	-- seed reproduces the same count. Record the range and the stream position that produced it so
+	-- the gate is provable from the map record instead of inferred from the placed total.
 	local desired_resource_cluster_count = resource_cluster_minimum_count > 0
 		and (resource_cluster_minimum_count + RandInt(
 			resource_cluster_maximum_count - resource_cluster_minimum_count + 1)) or 0
+	local cluster_count_draw_stream = "none"
+	if resource_cluster_minimum_count > 0 then
+		local rng = deterministic_placement_rng
+		cluster_count_draw_stream = type(rng) == "table"
+			and (tostring(rng.tag) .. ":" .. tostring(rng.calls) .. ":seed=" .. tostring(rng.seed))
+			or "engine"
+	end
 	local resource_cluster_minimum_deposits = not IsUndergroundMap(map)
 		and math.max(1, math.floor(cfg().OUTER_RESOURCE_CLUSTER_MINIMUM_DEPOSITS or 1)) or 0
 	local resource_cluster_maximum_deposits = not IsUndergroundMap(map)
@@ -4411,50 +4931,52 @@ function DepositRules.TopUpDeposits(map)
 		and math.max(resource_cluster_maximum_deposits,
 			math.floor(cfg().OUTER_RESOURCE_CLUSTER_MAXIMUM_TOTAL_MEMBERS or 5)) or 0
 	local maximum_cluster_anomalies = not IsUndergroundMap(map)
-		and math.max(0, math.floor(cfg().OUTER_RESOURCE_CLUSTER_MAXIMUM_ANOMALIES or 3)) or 0
+		and math.max(0, math.floor(cfg().OUTER_RESOURCE_CLUSTER_MAXIMUM_ANOMALIES or 1)) or 0
+	local cluster_anomaly_percent = math.floor(cfg().OUTER_RESOURCE_CLUSTER_ANOMALY_PERCENT or 75)
+	local cluster_dome_bonus_percent = math.floor(cfg().OUTER_RESOURCE_CLUSTER_DOME_BONUS_PERCENT or 33)
+	local CLUSTER_SURFACE_BADGES = 2
 	local planned_resource_cluster_specs = {}
 	local surface_mountain_base_minimum = 0
 	for cluster_index = 1, desired_resource_cluster_count do
 		local strength_roll = RandInt(100)
-		local strength, reward_target, extractor_target, minimum_resource_target
+		local strength, reward_target, extractor_target
 		if strength_roll < 70 then
 			strength = "standard"
 			reward_target = 3 + RandInt(2)
 			extractor_target = 1
-			minimum_resource_target = 3
 		elseif strength_roll < 95 then
 			strength = "strong"
 			reward_target = 4 + RandInt(2)
 			extractor_target = 2
-			minimum_resource_target = 4
 		else
 			strength = "rare_three_extractor"
 			reward_target = 4 + RandInt(2)
 			extractor_target = 3
-			minimum_resource_target = 4
 		end
-		local anomaly_roll = RandInt(1000)
-		local anomaly_capacity = anomaly_roll < 550 and 0
-			or anomaly_roll < 930 and 1 or anomaly_roll < 990 and 2 or 3
-		-- Choose the total reward budget first. Anomalies consume that budget instead of being
-		-- appended to it: standard groups stay at 3..4 total rewards, strong/rare groups at 4..5,
-		-- and the exceptional group reserves two deposit slots plus three anomaly slots.
-		if anomaly_capacity == 3 then
-			strength, reward_target, extractor_target, minimum_resource_target =
-				"exceptional_anomaly", 5, 1, 2
-		end
+		-- Owner ruling 2026-09-26, "oasis" clusters: resources, usually one anomaly, and sometimes
+		-- one dome bonus, with no badge repeated inside the cluster. The anomaly and the dome bonus
+		-- consume the reward budget instead of being appended to it. At least two resources remain.
+		local anomaly_capacity = RandInt(100) < cluster_anomaly_percent and 1 or 0
+		local dome_bonus = RandInt(100) < cluster_dome_bonus_percent
 		reward_target = math.max(1, math.min(resource_cluster_maximum_total, reward_target))
-		anomaly_capacity = math.max(0, math.min(maximum_cluster_anomalies,
-			reward_target - minimum_resource_target, anomaly_capacity))
-		local resource_target = reward_target - anomaly_capacity
+		anomaly_capacity = math.max(0, math.min(maximum_cluster_anomalies, anomaly_capacity))
+		local bonus_slots = dome_bonus and 1 or 0
+		local resource_target = math.max(2, reward_target - anomaly_capacity - bonus_slots)
 		resource_target = math.max(resource_cluster_minimum_deposits,
 			math.min(resource_cluster_maximum_deposits, resource_target))
-		extractor_target = math.max(1, math.min(3, resource_target, extractor_target))
-		reward_target = resource_target + anomaly_capacity
+		-- Only two surface badges exist (metals, polymers), so any further distinct resource must
+		-- be an extractor deposit (subsurface metals, water, rare metals, concrete).
+		extractor_target = math.max(1, math.min(3, resource_target,
+			math.max(extractor_target, resource_target - CLUSTER_SURFACE_BADGES)))
+		if resource_target + anomaly_capacity + bonus_slots > resource_cluster_maximum_total then
+			bonus_slots = math.max(0, resource_cluster_maximum_total - resource_target - anomaly_capacity)
+			dome_bonus = bonus_slots > 0
+		end
+		reward_target = resource_target + anomaly_capacity + bonus_slots
 		planned_resource_cluster_specs[#planned_resource_cluster_specs + 1] = {
 			index = cluster_index, strength = strength,
 			resource_target = resource_target, extractor_target = extractor_target,
-			anomaly_capacity = anomaly_capacity,
+			anomaly_capacity = anomaly_capacity, dome_bonus = dome_bonus,
 			reward_capacity = reward_target,
 		}
 		surface_mountain_base_minimum = surface_mountain_base_minimum + resource_target
@@ -4503,6 +5025,9 @@ function DepositRules.TopUpDeposits(map)
 		end
 	end)
 
+	DepositRules.SortNativeTemplates(templates)
+	for _, list in pairs(templates_by_type) do DepositRules.SortNativeTemplates(list) end
+
 	-- The complete captured vanilla marker population is the sole density baseline. Native
 	-- generator requests are deliberately irrelevant here: exact vanilla generation already
 	-- decided which markers exist, and the expanded map scales that observed population.
@@ -4544,8 +5069,6 @@ function DepositRules.TopUpDeposits(map)
 			target_by_type[entry.resource] = (target_by_type[entry.resource] or 0) + 1
 		end
 	end
-	local bounded_target_additions, bounded_target_applied =
-		BoundDeferredUndergroundDeficits(map, current_by_type, target_by_type, 64)
 	local shortfall = 0
 	for res, count in pairs(target_by_type) do
 		shortfall = shortfall + math.max(0, count - (current_by_type[res] or 0))
@@ -4557,8 +5080,6 @@ function DepositRules.TopUpDeposits(map)
 			current_counts = CountMapString(current_by_type), added_counts = "",
 			surface_mountain_base_minimum = surface_mountain_base_minimum,
 			surface_mountain_base_target_extra = quota_target_extra,
-			bounded_target_additions = bounded_target_additions,
-			bounded_target_applied = bounded_target_applied,
 		})
 		return
 	end
@@ -4629,26 +5150,6 @@ function DepositRules.TopUpDeposits(map)
 	local surface_resource_quota_candidates = 0
 	local surface_outermost_resource_added = 0
 	local surface_inner_band_resource_added = 0
-	local surface_candidate_first = false
-	local surface_candidate_first_seed = 0
-	local surface_candidate_first_outer_target = 0
-	local surface_candidate_first_inner_target = 0
-	local surface_candidate_first_outer_candidates = 0
-	local surface_candidate_first_inner_candidates = 0
-	local surface_candidate_first_sectors_visited = 0
-	local surface_streaming_clusters_requested = false
-	local surface_streaming_clusters_used = false
-	local surface_streaming_clusters_fallback = false
-	local surface_streaming_clusters_error = ""
-	local surface_streaming_cluster_centers_tested = 0
-	local surface_streaming_cluster_full_validations = 0
-	local surface_streaming_cluster_candidates = 0
-	local surface_streaming_cluster_plans = 0
-	local surface_streaming_cluster_rng_draws = 0
-	local surface_buildable_snap_attempts = 0
-	local surface_buildable_snap_successes = 0
-	local surface_buildable_snap_moved = 0
-	local surface_buildable_snap_max_depth = 0
 
 	local added = 0
 	local validation_context = IsUndergroundMap(map)
@@ -4765,53 +5266,6 @@ function DepositRules.TopUpDeposits(map)
 			end
 		end
 	end
-	-- The sector ratio proves only that a sector has at least one buildable hex. Uniform world-pixel
-	-- draws still land on an unbuildable hex roughly three times out of four on RoughTerrain. Move
-	-- each draw through a small native nearest-buildable search; all original final predicates run at
-	-- the returned exact hex center, and any unavailable or contrary result falls back to the draw.
-	local surface_snap_find = Global("HexGridFindBuildable")
-	local surface_snap_hex_to_world = Global("HexToWorld")
-	local surface_snap_world_to_hex = validation_context.world_to_hex
-	local surface_snap_buildable = validation_context.buildable
-	local surface_snap_object_grid = validation_context.object_hex_grid
-	local surface_buildable_snap_active = not underground and sequential_placement
-		and cfg().OPTIMIZE_SURFACE_RESOURCE_BUILDABLE_SNAP == true
-		and surface_sector_filter_active
-		and type(surface_snap_find) == "function"
-		and type(surface_snap_hex_to_world) == "function"
-		and type(surface_snap_world_to_hex) == "function"
-		and surface_snap_buildable and surface_snap_buildable.z_grid
-		and surface_snap_object_grid
-		and validation_context.build_unbuildable_ok == true
-		and type(validation_context.build_unbuildable_z) == "number"
-	local function surface_snap_continue_check()
-		return false
-	end
-	local function snap_surface_resource_draw(x, y, planned_sector)
-		if not surface_buildable_snap_active then return x, y, planned_sector end
-		surface_buildable_snap_attempts = surface_buildable_snap_attempts + 1
-		local q, r = surface_snap_world_to_hex(point(x, y))
-		if type(q) ~= "number" or type(r) ~= "number" then return x, y, planned_sector end
-		local bq, br, depth = surface_snap_find(q, r, surface_snap_object_grid,
-			surface_snap_buildable.z_grid, validation_context.build_unbuildable_z,
-			surface_snap_continue_check, 4)
-		if type(bq) ~= "number" or type(br) ~= "number" or type(depth) ~= "number"
-			or depth < 0 or depth > 4 then return x, y, planned_sector end
-		local snapped_x, snapped_y = surface_snap_hex_to_world(bq, br)
-		if type(snapped_x) ~= "number" or type(snapped_y) ~= "number"
-			or snapped_x < lo_x or snapped_y < lo_y
-			or snapped_x >= lo_x + span_x or snapped_y >= lo_y + span_y then
-			return x, y, planned_sector
-		end
-		local snapped_sector = SectorAtPoint(map, snapped_x, snapped_y)
-		if not snapped_sector or SectorIsScanned(snapped_sector) then
-			return x, y, planned_sector
-		end
-		surface_buildable_snap_successes = surface_buildable_snap_successes + 1
-		if bq ~= q or br ~= r then surface_buildable_snap_moved = surface_buildable_snap_moved + 1 end
-		surface_buildable_snap_max_depth = math.max(surface_buildable_snap_max_depth, depth)
-		return snapped_x, snapped_y, snapped_sector
-	end
 	local rubble_token = rubble_wall_suite_token_by_map[map]
 	local owns_rubble_token = false
 	if ignore_rubble_walls then
@@ -4828,8 +5282,7 @@ function DepositRules.TopUpDeposits(map)
 		-- the lowest existing-enrichment load relative to sampled eligible terrain area.
 		local shared_candidates, pool = {}, 0
 		local deferred_relaxation_candidates = {}
-		local MAX_SAMPLES, MAX_POOL = underground and 256 or 24000,
-			underground and 256 or 8000
+		local MAX_SAMPLES, MAX_POOL = 24000, 8000
 		-- Eight thousand validated points was a fixed historical ceiling, not a gameplay
 		-- requirement. On the underground map every attempted point also performs an authoritative
 		-- entrance ConnectivityCheck, so forcing the ceiling for a few dozen missing deposits spent
@@ -4873,15 +5326,12 @@ function DepositRules.TopUpDeposits(map)
 				x = lo_x + RandInt(span_x)
 				y = lo_y + RandInt(span_y)
 			end
-			if not underground then
-				x, y, planned_sector = snap_surface_resource_draw(x, y, planned_sector)
-			end
 			-- Spread across the whole unscanned expanded destination, excluding only the scanned
 			-- start sector. Every sector is valid for every supported top-up family.
 			-- Filtered descriptors are canonical half-open sector rectangles captured from the final
-			-- 20x20 grid. An unchanged draw retains that known sector; the bounded buildable snap returns
-			-- the authoritative sector of its exact result. The whole-map/underground path retains the
-			-- ordinary sector query.
+			-- 20x20 grid. Their sector is already known and unscanned, so repeating GetMapSectorXY
+			-- for every rejected random point cannot change the answer. The whole-map/underground
+			-- path retains the authoritative sector query.
 			local sector = planned_sector or SectorAtPoint(map, x, y)
 			if planned_sector then
 				candidate_planned_sector_fast_path = candidate_planned_sector_fast_path + 1
@@ -4912,446 +5362,51 @@ function DepositRules.TopUpDeposits(map)
 			end
 			return pool
 		end
-		-- The terrain pass publishes one opportunity per pseudorandomly selected mountain-base
-		-- sector. Probe only the small planar core and retain the first fully valid coordinate, so
-		-- every opportunity contributes at most one deposit and untouched foothills stay untouched.
-		local mountain_base_candidates = {}
-		local outermost_mountain_base_candidates = {}
-		local inner_band_mountain_base_candidates = {}
-		local perimeter_quota_candidates = {}
-		local outermost_perimeter_quota_candidates = {}
-		local inner_band_perimeter_quota_candidates = {}
-		local streaming_outermost_plans, streaming_inner_plans = {}, {}
-		local streaming_plan_lookup = {}
-		local streaming_repulsion
+		-- The surface cluster pass consumes only a bounded set of seeded candidates around the
+		-- terrain pass's existing natural mountain-base centers. No perimeter-wide candidate pool
+		-- is built, and exhaustion is a loud invalid-map result rather than an eager fallback.
+		local direct_cluster_plans = { outermost = {}, inner = {} }
+		local direct_cluster_repulsion
+		local direct_cluster_dynamic_validator
+		local direct_cluster_stats = {
+			strategy = "inactive", centers_available = 0, centers_attempted = 0,
+			candidate_attempts = 0, valid_candidates = 0, plans = 0,
+			outer_plans = 0, inner_plans = 0, rng_draws = 0,
+			terrain_candidate_entries = 0, static_validations = 0,
+			sampling_source_entries = 0,
+			static_cache_reuses = 0, static_rejections = 0,
+			dynamic_validations = 0, dynamic_rejections = 0,
+			accepted_candidates = 0, rejected_candidates = 0,
+			placement_dynamic_validations = 0, placement_dynamic_rejections = 0,
+			placement_accepted = 0,
+		}
 		if not underground and surface_mountain_base_minimum > 0
-			and surface_mountain_base_ring_sectors > 0
-			and cfg().OPTIMIZE_SURFACE_RESOURCE_STREAMING_CLUSTERS == true then
-			surface_streaming_clusters_requested = true
-			local stream_ok, stream_records, stream_error, stream_centers_tested,
-				stream_full_validations, stream_plan_count = pcall(function()
-				local centers = map.SuperBigMapNaturalMountainBaseApronCenters
-				local hex_to_world = Global("HexToWorld")
-				local world_to_hex = Global("WorldToHex")
-				if type(centers) ~= "table" or #centers == 0 then
-					return nil, "natural mountain-base centers unavailable", 0, 0, 0
-				end
-				if type(hex_to_world) ~= "function" or type(world_to_hex) ~= "function" then
-					return nil, "hex conversion APIs unavailable", 0, 0, 0
-				end
-
-				-- Use a private validation context and repulsion index until every requested cluster has a
-				-- complete plan. A failed bounded search therefore cannot publish candidates, consume game
-				-- RNG, or affect the unchanged candidate-first fallback.
-				local stream_context = NewDepositValidationContext(map)
-				local private_repulsion = NewTopUpRepulsionTracker(map, "resource streaming plans")
-				local modulus = 2147483647
-				local generator = map.RandomMapGenObject
-				local numeric_seed = type(generator) == "table" and tonumber(generator.Seed) or 0
-				local seed_material = tostring(type(generator) == "table"
-					and generator.GenerationHash or "") .. "|"
-					.. tostring(map.mapdata and map.mapdata.RandomMapPreset or "")
-				local stream_seed = math.abs(math.floor(numeric_seed or 0)) % modulus
-				for index = 1, #seed_material do
-					stream_seed = (stream_seed * 48271 + string.byte(seed_material, index) + 1)
-						% modulus
-				end
-				surface_candidate_first_seed = stream_seed
-
-				local ordered_centers = {}
-				for center_index, center in ipairs(centers) do
-					if type(center) == "table" and type(center.x) == "number"
-						and type(center.y) == "number" then
-						ordered_centers[#ordered_centers + 1] = {
-							center = center, index = center_index,
-							rank = tonumber(center.pseudorandom_rank) or center_index,
-						}
-					end
-				end
-				table.sort(ordered_centers, function(a, b)
-					if a.rank == b.rank then return a.index < b.index end
-					return a.rank < b.rank
-				end)
-
-				-- Candidate hexes lie on a three-hex lattice inside the unchanged twelve-hex cluster
-				-- radius. Distance is the primary key; the scenario/center hash rotates otherwise equal
-				-- choices without touching the global random stream.
-				local offsets = {}
-				for dq = -12, 12, 3 do
-					for dr = -12, 12, 3 do
-						local distance = AxialHexDistance(0, 0, dq, dr)
-						if distance and distance <= 12 then
-							offsets[#offsets + 1] = { dq = dq, dr = dr, distance = distance }
-						end
-					end
-				end
-
-				local outer_cluster_count = math.max(1, math.ceil(desired_resource_cluster_count
-					* surface_outermost_resource_minimum_percent / 100))
-				local outer_specs, inner_specs = {}, {}
-				for index, spec in ipairs(planned_resource_cluster_specs) do
-					local list = index <= outer_cluster_count and outer_specs or inner_specs
-					list[#list + 1] = spec
-				end
-				local used_centers, reserved, validation_cache = {}, {}, {}
-				local records, centers_tested, full_validations, plan_count = {}, 0, 0, 0
-				-- Native apron transitions can leave the final streamed cluster just beyond the original
-				-- 512-check envelope. Stay bounded, but finish that private plan instead of paying for the
-				-- complete legacy pool and a second terrain transaction.
-				local validation_budget, validation_budget_exhausted = 1024, false
-				local stream_cluster_radius = math.max(4,
-					math.floor(cfg().OUTER_RESOURCE_CLUSTER_RADIUS_HEXES or 12))
-				local function clear_of_reserved(candidate)
-					for _, prior in ipairs(reserved) do
-						if (AxialHexDistance(candidate.q, candidate.r, prior.q, prior.r) or 0)
-							<= stream_cluster_radius then return false end
-					end
-					return true
-				end
-				local function build_band(specs, want_outermost)
-					for _, spec in ipairs(specs) do
-						local chosen
-						for _, center_entry in ipairs(ordered_centers) do
-							if validation_budget_exhausted then break end
-							if not used_centers[center_entry.index] then
-								local center = center_entry.center
-								local center_outermost = IsInFinalOuterResourceWorldBand(
-									map, center.x, center.y, 1)
-								if center_outermost == want_outermost
-									and IsInFinalOuterResourceWorldBand(map, center.x, center.y,
-										surface_mountain_base_ring_sectors) then
-									centers_tested = centers_tested + 1
-									local ok_hex, center_q, center_r = pcall(
-										world_to_hex, point(center.x, center.y))
-									if ok_hex and type(center_q) == "number"
-										and type(center_r) == "number" then
-										local ranked_offsets = {}
-										for _, offset in ipairs(offsets) do
-											ranked_offsets[#ranked_offsets + 1] = {
-												dq = offset.dq, dr = offset.dr,
-												distance = offset.distance,
-												rank = (stream_seed
-													+ (center_entry.index + 17) * 83492791
-													+ (offset.dq + 13) * 73856093
-													+ (offset.dr + 13) * 19349663) % modulus,
-											}
-										end
-										table.sort(ranked_offsets, function(a, b)
-											if a.distance == b.distance then return a.rank < b.rank end
-											return a.distance < b.distance
-										end)
-										local trial, trial_hexes = {}, {}
-										for _, offset in ipairs(ranked_offsets) do
-											local q, r = center_q + offset.dq, center_r + offset.dr
-											local hex_key = tostring(q) .. ":" .. tostring(r)
-											if not trial_hexes[hex_key] then
-												local ok_world, x, y = pcall(hex_to_world, q, r)
-												local candidate = ok_world and type(x) == "number"
-													and type(y) == "number" and {
-														x = x, y = y, q = q, r = r,
-													} or nil
-												local sector = candidate and SectorAtPoint(map, x, y) or nil
-												local candidate_outermost = candidate
-													and IsInFinalOuterResourceWorldBand(map, x, y, 1)
-												if candidate and candidate_outermost == want_outermost
-													and IsInFinalOuterResourceWorldBand(map, x, y,
-														surface_mountain_base_ring_sectors)
-													and sector and not SectorIsScanned(sector)
-													and surface_extractor_footprint_within_map(candidate)
-													and clear_of_reserved(candidate)
-													and (#trial == 0 or AxialHexDistance(q, r,
-														trial[1].q, trial[1].r) <= stream_cluster_radius) then
-													local spaced = true
-													for _, prior in ipairs(trial) do
-														if AxialHexDistance(q, r, prior.q, prior.r)
-															< surface_quota_minimum_hex_distance then
-															spaced = false
-															break
-														end
-													end
-													if spaced then
-														local validated = validation_cache[hex_key]
-														if validated == nil then
-															if full_validations >= validation_budget then
-																validation_budget_exhausted = true
-																break
-															end
-															full_validations = full_validations + 1
-															local can_receive, _, _, _, final_q, final_r =
-																CanReceiveDeposit(map, point(x, y), stream_context, false)
-															candidate.q, candidate.r = final_q, final_r
-															candidate.sector, candidate.sector_id = sector, sector.id
-															candidate.terrain_type = can_receive
-																and (TerrainTypeAt(map, point(x, y), stream_context) or -1)
-															validated = can_receive and final_q == q and final_r == r
-																and private_repulsion.CanPlaceUnique(candidate)
-																and private_repulsion.CanPlaceMinimum(candidate, false,
-																	TopUpEnrichmentMinimumHexDistance()) and candidate or false
-															validation_cache[hex_key] = validated
-														end
-														if validated then
-															trial_hexes[hex_key] = true
-															trial[#trial + 1] = validated
-															if #trial >= spec.resource_target then
-																chosen = {
-																	center = center_entry, candidates = trial, spec = spec,
-																}
-																break
-															end
-														end
-													end
-												end
-											end
-									end
-								end
-							end
-							if chosen then break end
-						end
-					end
-					if not chosen then return false end
-					used_centers[chosen.center.index] = true
-					plan_count = plan_count + 1
-					for member_index, candidate in ipairs(chosen.candidates) do
-						candidate.center_index = chosen.center.index
-						candidate.rank = plan_count * 1000 + member_index
-						candidate.plan = plan_count
-						candidate.spec = spec
-						candidate.outermost = want_outermost
-						records[#records + 1] = candidate
-						reserved[#reserved + 1] = candidate
-					end
-					end
-					return true
-				end
-				if not build_band(outer_specs, true) or not build_band(inner_specs, false)
-					or plan_count ~= desired_resource_cluster_count then
-					return nil, "bounded center search did not complete every cluster",
-						centers_tested, full_validations, plan_count
-				end
-				streaming_repulsion = private_repulsion
-				return records, "", centers_tested, full_validations, plan_count
-			end)
-			if stream_ok then
-				surface_streaming_cluster_centers_tested = stream_centers_tested or 0
-				surface_streaming_cluster_full_validations = stream_full_validations or 0
-				surface_streaming_cluster_plans = stream_plan_count or 0
-			end
-			if stream_ok and type(stream_records) == "table" then
-				surface_streaming_clusters_used = true
-				surface_candidate_first = true
-				surface_streaming_cluster_candidates = #stream_records
-				surface_mountain_base_centers = #map.SuperBigMapNaturalMountainBaseApronCenters
-				surface_mountain_base_sample_attempts = surface_streaming_cluster_full_validations
-				local streaming_sectors = {}
-				for _, record in ipairs(stream_records) do
-					local candidate = append_valid_candidate(record.x, record.y, record.sector,
-						record.terrain_type, record.q, record.r)
-					candidate._sbm_mountain_base_apron = true
-					candidate._sbm_mountain_base_natural = true
-					candidate._sbm_mountain_base_center_index = record.center_index
-					candidate._sbm_mountain_base_rank = record.rank
-					candidate._sbm_resource_cluster_plan = record.plan
-					candidate._sbm_resource_cluster_strength = record.spec.strength
-					candidate._sbm_resource_cluster_resource_target = record.spec.resource_target
-					candidate._sbm_resource_cluster_extractor_target = record.spec.extractor_target
-					candidate._sbm_resource_cluster_anomaly_capacity = record.spec.anomaly_capacity
-					candidate._sbm_resource_cluster_reward_capacity = record.spec.reward_capacity
-					local plan = streaming_plan_lookup[record.plan]
-					if not plan then
-						plan = {
-							id = record.plan, target = record.spec.resource_target,
-							extractor_target = record.spec.extractor_target,
-							strength = record.spec.strength,
-							anomaly_capacity = record.spec.anomaly_capacity,
-							reward_capacity = record.spec.reward_capacity,
-							candidates = {},
-						}
-						streaming_plan_lookup[record.plan] = plan
-						local destination = record.outermost
-							and streaming_outermost_plans or streaming_inner_plans
-						destination[#destination + 1] = plan
-					end
-					plan.candidates[#plan.candidates + 1] = candidate
-					mountain_base_candidates[#mountain_base_candidates + 1] = candidate
-					perimeter_quota_candidates[#perimeter_quota_candidates + 1] = candidate
-					surface_resource_quota_candidates = surface_resource_quota_candidates + 1
-					surface_mountain_base_valid_candidates =
-						surface_mountain_base_valid_candidates + 1
-					surface_mountain_base_sampled_candidates =
-						surface_mountain_base_sampled_candidates + 1
-					local _, sector_key = CandidateSector(map, candidate)
-					if sector_key then streaming_sectors[sector_key] = true end
-					if record.outermost then
-						surface_candidate_first_outer_candidates =
-							surface_candidate_first_outer_candidates + 1
-					else
-						surface_candidate_first_inner_candidates =
-							surface_candidate_first_inner_candidates + 1
-					end
-				end
-				for _ in pairs(streaming_sectors) do
-					surface_candidate_first_sectors_visited =
-						surface_candidate_first_sectors_visited + 1
-				end
-				surface_candidate_first_outer_target = surface_candidate_first_outer_candidates
-				surface_candidate_first_inner_target = surface_candidate_first_inner_candidates
-			else
-				surface_streaming_clusters_fallback = true
-				surface_streaming_clusters_error = stream_ok and tostring(stream_error)
-					or tostring(stream_records)
-				streaming_repulsion = nil
-				surface_candidate_first_seed = 0
-			end
-		end
-		if not surface_streaming_clusters_used and not underground and surface_mountain_base_minimum > 0
 			and surface_mountain_base_ring_sectors > 0 then
-			local centers = map.SuperBigMapNaturalMountainBaseApronCenters
-			local mountain_base_hexes = {}
-			local const_tbl = Global("const")
-			local hex_size = type(const_tbl) == "table"
-				and tonumber(const_tbl.HexSize) or 1000
-			hex_size = type(hex_size) == "number" and hex_size > 0 and hex_size or 1000
-			local radius = hex_size * 1.25
-			local diagonal = radius * 0.8660254
-			local probe_offsets = {
-				{ 0, 0 }, { radius, 0 }, { -radius, 0 },
-				{ radius * 0.5, diagonal }, { -radius * 0.5, diagonal },
-				{ radius * 0.5, -diagonal }, { -radius * 0.5, -diagonal },
-			}
-			if type(centers) == "table" then
-				for center_index, center in ipairs(centers) do
-					surface_mountain_base_centers = surface_mountain_base_centers + 1
-					for probe_index, offset in ipairs(probe_offsets) do
-						local x, y = center.x + offset[1], center.y + offset[2]
-						local sector = SectorAtPoint(map, x, y)
-						if sector and not SectorIsScanned(sector)
-							and IsInFinalOuterResourceWorldBand(map, x, y,
-								surface_mountain_base_ring_sectors) then
-							local pt = point(x, y)
-							local can_receive, _, _, _, q, r = CanReceiveDeposit(
-								map, pt, validation_context, false)
-							if can_receive then
-								local terrain_type = TerrainTypeAt(map, pt, validation_context) or -1
-								local hex_key = type(q) == "number" and type(r) == "number"
-									and (tostring(q) .. ":" .. tostring(r)) or nil
-								local candidate = not (hex_key and mountain_base_hexes[hex_key])
-									and append_valid_candidate(x, y, sector, terrain_type, q, r) or nil
-								if candidate then
-									if hex_key then mountain_base_hexes[hex_key] = true end
-									candidate._sbm_mountain_base_apron = true
-									candidate._sbm_mountain_base_center_index = center_index
-									candidate._sbm_mountain_base_rank =
-										(tonumber(center.pseudorandom_rank) or center_index)
-										* 8 + probe_index
-									mountain_base_candidates[#mountain_base_candidates + 1] = candidate
-									perimeter_quota_candidates[#perimeter_quota_candidates + 1] = candidate
-									surface_resource_quota_candidates =
-										surface_resource_quota_candidates + 1
-									surface_mountain_base_valid_candidates =
-										surface_mountain_base_valid_candidates + 1
-								end
-							end
-						end
-					end
+			if cfg().OPTIMIZE_DIRECT_SEEDED_SURFACE_CLUSTERS ~= true then
+				local reason = "direct seeded surface cluster planner is disabled"
+				OptimizationFailure("direct seeded surface clusters", reason, map)
+				error(reason)
+			end
+			local apron_centers = map.SuperBigMapNaturalMountainBaseApronCenters
+			local centers = {}
+			for apron_index, center in ipairs(type(apron_centers) == "table"
+				and apron_centers or {}) do
+				if type(center) == "table" and type(center.x) == "number"
+					and type(center.y) == "number" then
+					centers[#centers + 1] = {
+						kind = "apron", source = center, x = center.x, y = center.y,
+						apron_index = apron_index,
+					}
 				end
 			end
-
-			-- Raw-height discovery deliberately samples only a few possible centers per sector. The
-			-- final buildable grid is authoritative and often contains narrow natural flats between
-			-- those samples. Candidate-first mode visits perimeter sectors in a scenario-seeded stable
-			-- order and stops each physical band after a bounded reserve exists for its planned clusters.
-			-- Every sampled coordinate still passes the unchanged complete local validation below; this
-			-- path neither scans nor edits the 256 inner sectors and never grades rejected candidates.
 			local edge_ctx = type(BuildTopUpEdgeContext) == "function"
 				and BuildTopUpEdgeContext(map) or nil
-			-- The two-sector guarantee needs more than a single sparse candidate per local foothill.
-			-- This changes sampling only: every retained point still passes the unchanged final
-			-- buildable/passable/unobstructed gate and the quota-specific spacing tracker.
-			local MAX_FINAL_QUOTA_CANDIDATES = 4096
-			local MAX_CANDIDATES_PER_SECTOR = 64
-			local SAMPLES_AXIS = 32
-			local SAMPLES_PER_SECTOR = SAMPLES_AXIS * SAMPLES_AXIS
 			if type(edge_ctx) == "table" and type(edge_ctx.sectors) == "table"
 				and type(edge_ctx.min_col) == "number" and type(edge_ctx.max_col) == "number"
 				and type(edge_ctx.min_row) == "number" and type(edge_ctx.max_row) == "number" then
-				surface_candidate_first = cfg().OPTIMIZE_SURFACE_RESOURCE_CANDIDATE_FIRST == true
-				local outer_cluster_count = math.max(1, math.ceil(desired_resource_cluster_count
-					* surface_outermost_resource_minimum_percent / 100))
-				local outer_resource_target, inner_resource_target = 0, 0
-				for index, spec in ipairs(planned_resource_cluster_specs) do
-					if index <= outer_cluster_count then
-						outer_resource_target = outer_resource_target + spec.resource_target
-					else
-						inner_resource_target = inner_resource_target + spec.resource_target
-					end
-				end
-				-- Sixteen choices per required member plus a 64-choice reserve per cluster is far above
-				-- the final 1..5-member demand, but remains bounded by quota rather than map area.
-				surface_candidate_first_outer_target = math.min(MAX_FINAL_QUOTA_CANDIDATES,
-					math.max(64 * outer_cluster_count, 16 * outer_resource_target))
-				local inner_cluster_count = math.max(0,
-					desired_resource_cluster_count - outer_cluster_count)
-				surface_candidate_first_inner_target = inner_cluster_count > 0
-					and math.min(MAX_FINAL_QUOTA_CANDIDATES,
-						math.max(64 * inner_cluster_count, 16 * inner_resource_target)) or 0
-				for _, candidate in ipairs(perimeter_quota_candidates) do
-					if IsInFinalOuterResourceWorldBand(map, candidate.x, candidate.y, 1) then
-						surface_candidate_first_outer_candidates =
-							surface_candidate_first_outer_candidates + 1
-					else
-						surface_candidate_first_inner_candidates =
-							surface_candidate_first_inner_candidates + 1
-					end
-				end
-				local descriptors = edge_ctx.sectors
-				if surface_candidate_first then
-					local generator = map.RandomMapGenObject
-					local numeric_seed = type(generator) == "table"
-						and tonumber(generator.Seed) or 0
-					local seed_material = tostring(type(generator) == "table"
-						and generator.GenerationHash or "") .. "|"
-						.. tostring(map.mapdata and map.mapdata.RandomMapPreset or "")
-					local modulus = 2147483647
-					surface_candidate_first_seed = math.abs(math.floor(numeric_seed or 0)) % modulus
-					for index = 1, #seed_material do
-						surface_candidate_first_seed = (surface_candidate_first_seed * 48271
-							+ string.byte(seed_material, index) + 1) % modulus
-					end
-					descriptors = {}
-					for _, descriptor in ipairs(edge_ctx.sectors) do
-						local outer = descriptor.col <= edge_ctx.min_col
-							+ surface_mountain_base_ring_sectors - 1
-							or descriptor.col >= edge_ctx.max_col
-								- surface_mountain_base_ring_sectors + 1
-							or descriptor.row <= edge_ctx.min_row
-								+ surface_mountain_base_ring_sectors - 1
-							or descriptor.row >= edge_ctx.max_row
-								- surface_mountain_base_ring_sectors + 1
-						if outer then
-							descriptors[#descriptors + 1] = {
-								descriptor = descriptor,
-								rank = (surface_candidate_first_seed
-									+ (descriptor.col + 17) * 73856093
-									+ (descriptor.row + 31) * 19349663) % modulus,
-							}
-						end
-					end
-					table.sort(descriptors, function(a, b)
-						if a.rank == b.rank then
-							if a.descriptor.row == b.descriptor.row then
-								return a.descriptor.col < b.descriptor.col
-							end
-							return a.descriptor.row < b.descriptor.row
-						end
-						return a.rank < b.rank
-					end)
-				end
-				for _, ordered_descriptor in ipairs(descriptors) do
-					local descriptor = ordered_descriptor.descriptor or ordered_descriptor
-					if not surface_candidate_first
-						and #perimeter_quota_candidates >= MAX_FINAL_QUOTA_CANDIDATES then break end
+				for _, descriptor in ipairs(edge_ctx.sectors) do
 					local sector = descriptor.sector_ref
-					local outer = descriptor.col <= edge_ctx.min_col
+					local in_ring = descriptor.col <= edge_ctx.min_col
 							+ surface_mountain_base_ring_sectors - 1
 						or descriptor.col >= edge_ctx.max_col
 							- surface_mountain_base_ring_sectors + 1
@@ -5359,111 +5414,241 @@ function DepositRules.TopUpDeposits(map)
 							+ surface_mountain_base_ring_sectors - 1
 						or descriptor.row >= edge_ctx.max_row
 							- surface_mountain_base_ring_sectors + 1
-					local outermost_descriptor = descriptor.col == edge_ctx.min_col
-						or descriptor.col == edge_ctx.max_col
-						or descriptor.row == edge_ctx.min_row
-						or descriptor.row == edge_ctx.max_row
-					local band_needs_candidates = not surface_candidate_first
-						or (outermost_descriptor and surface_candidate_first_outer_candidates
-							< surface_candidate_first_outer_target)
-						or (not outermost_descriptor and surface_candidate_first_inner_candidates
-							< surface_candidate_first_inner_target)
-					if outer and band_needs_candidates and sector and not SectorIsScanned(sector)
+					if in_ring and sector and not SectorIsScanned(sector)
 						and type(descriptor.area_x0) == "number"
 						and type(descriptor.area_y0) == "number"
 						and type(descriptor.area_x1) == "number"
 						and type(descriptor.area_y1) == "number" then
-						local span_sector_x = descriptor.area_x1 - descriptor.area_x0
-						local span_sector_y = descriptor.area_y1 - descriptor.area_y0
-						surface_candidate_first_sectors_visited =
-							surface_candidate_first_sectors_visited + 1
-						local seed = ((descriptor.col + 17) * 73856093
-							+ (descriptor.row + 31) * 19349663
-							+ (surface_candidate_first and surface_candidate_first_seed or 0))
-							% SAMPLES_PER_SECTOR
-						local accepted_in_sector = 0
-						for sample_index = 0, SAMPLES_PER_SECTOR - 1 do
-							surface_mountain_base_sample_attempts =
-								surface_mountain_base_sample_attempts + 1
-							local permuted = (sample_index * 73 + seed) % SAMPLES_PER_SECTOR
-							local cell_x = permuted % SAMPLES_AXIS
-							local cell_y = math.floor(permuted / SAMPLES_AXIS)
-							local jitter_x = ((permuted * 37 + seed * 11) % 97 + 0.5) / 97
-							local jitter_y = ((permuted * 53 + seed * 7) % 89 + 0.5) / 89
-							local x = descriptor.area_x0
-								+ (cell_x + 0.15 + jitter_x * 0.70) / SAMPLES_AXIS * span_sector_x
-							local y = descriptor.area_y0
-								+ (cell_y + 0.15 + jitter_y * 0.70) / SAMPLES_AXIS * span_sector_y
-							local pt = point(x, y)
-							local can_receive, _, _, _, q, r = CanReceiveDeposit(
-								map, pt, validation_context, false)
-							if can_receive then
-								local valley_score, rise, higher_samples = ValleyScore(map, pt)
-								local hex_key = type(q) == "number" and type(r) == "number"
-									and (tostring(q) .. ":" .. tostring(r)) or nil
-								local mountain_base = IsMountainBaseRelief(valley_score, rise,
-									higher_samples)
-								if not (hex_key and mountain_base_hexes[hex_key]) then
-									local terrain_type = TerrainTypeAt(map, pt, validation_context) or -1
-									local candidate = append_valid_candidate(
-										x, y, sector, terrain_type, q, r)
-									if candidate then
-										if hex_key then mountain_base_hexes[hex_key] = true end
-										candidate._sbm_mountain_base_rank =
-											((math.floor(x) * 73856093 + math.floor(y) * 19349663) % 2147483647) * 8
-										perimeter_quota_candidates[#perimeter_quota_candidates + 1] = candidate
-										surface_resource_quota_candidates = surface_resource_quota_candidates + 1
-										if outermost_descriptor then
-											surface_candidate_first_outer_candidates =
-												surface_candidate_first_outer_candidates + 1
-										else
-											surface_candidate_first_inner_candidates =
-												surface_candidate_first_inner_candidates + 1
-										end
-										if mountain_base then
-											candidate._sbm_mountain_base_apron = true
-											candidate._sbm_mountain_base_natural = true
-											mountain_base_candidates[#mountain_base_candidates + 1] = candidate
-											surface_mountain_base_valid_candidates = surface_mountain_base_valid_candidates + 1
-											surface_mountain_base_sampled_candidates = surface_mountain_base_sampled_candidates + 1
-										end
-										accepted_in_sector = accepted_in_sector + 1
-										local band_target_reached = surface_candidate_first
-											and ((outermost_descriptor
-												and surface_candidate_first_outer_candidates
-													>= surface_candidate_first_outer_target)
-												or (not outermost_descriptor
-													and surface_candidate_first_inner_candidates
-														>= surface_candidate_first_inner_target))
-										if accepted_in_sector >= MAX_CANDIDATES_PER_SECTOR
-											or band_target_reached
-											or (not surface_candidate_first
-												and #perimeter_quota_candidates
-													>= MAX_FINAL_QUOTA_CANDIDATES) then break end
-									end
-								end
-							end
-						end
+						local outermost = descriptor.col == edge_ctx.min_col
+							or descriptor.col == edge_ctx.max_col
+							or descriptor.row == edge_ctx.min_row
+							or descriptor.row == edge_ctx.max_row
+						centers[#centers + 1] = {
+							kind = "sector", descriptor = descriptor,
+							sector = sector, band = outermost and "outer" or "inner",
+						}
 					end
 				end
 			end
-			table.sort(mountain_base_candidates, function(a, b)
-				return a._sbm_mountain_base_rank < b._sbm_mountain_base_rank
-			end)
-			for _, candidate in ipairs(mountain_base_candidates) do
-				if IsInFinalOuterResourceWorldBand(map, candidate.x, candidate.y, 1) then
-					candidate._sbm_outermost_resource_band = true
-					outermost_mountain_base_candidates[#outermost_mountain_base_candidates + 1] = candidate
-				else
-					candidate._sbm_inner_resource_band = true
-					inner_band_mountain_base_candidates[#inner_band_mountain_base_candidates + 1] = candidate
-				end
+			local hex_to_world = Global("HexToWorld")
+			local world_to_hex = Global("WorldToHex")
+			if #centers == 0
+				or type(hex_to_world) ~= "function" or type(world_to_hex) ~= "function" then
+				local reason = "direct seeded surface cluster geometry unavailable"
+				OptimizationFailure("direct seeded surface clusters", reason, map)
+				error(reason)
 			end
-			for _, candidate in ipairs(perimeter_quota_candidates) do
-				if IsInFinalOuterResourceWorldBand(map, candidate.x, candidate.y, 1) then
-					outermost_perimeter_quota_candidates[#outermost_perimeter_quota_candidates + 1] = candidate
-				else
-					inner_band_perimeter_quota_candidates[#inner_band_perimeter_quota_candidates + 1] = candidate
+			direct_cluster_repulsion = NewTopUpRepulsionTracker(
+				map, "direct seeded surface cluster plans")
+			local direct_context = NewDepositValidationContext(map)
+			direct_cluster_dynamic_validator = function(candidate, profile)
+				local pt = point(candidate.x, candidate.y)
+				if not IsUnobstructedAt(map, pt, true, direct_context,
+					candidate.q, candidate.r) then return false end
+				if profile then return direct_cluster_repulsion.CanPlace(candidate, profile) end
+				return direct_cluster_repulsion.CanPlaceUnique(candidate)
+					and direct_cluster_repulsion.CanPlaceMinimum(candidate, false,
+						TopUpEnrichmentMinimumHexDistance())
+			end
+			local resource_cluster_radius = math.max(4,
+				math.floor(cfg().OUTER_RESOURCE_CLUSTER_RADIUS_HEXES or 12))
+			local offsets = DepositRules.BuildDirectSeededClusterOffsets(resource_cluster_radius)
+			local buildable_ratio = Global("BuildableGridRatio")
+			local box_fn = Global("box")
+			local guide_leaf_size = 4 * surface_hex_size
+			local guide = DepositRules.NewDirectSeededBuildableGuide({
+				leaf_size = guide_leaf_size,
+				rand_int = RandInt,
+				has_buildable = function(rect)
+					if type(buildable_ratio) ~= "function" or type(box_fn) ~= "function"
+						or not (map.buildable and map.buildable.z_grid)
+						or not direct_context.build_unbuildable_ok
+						or type(direct_context.build_unbuildable_z) ~= "number" then return nil end
+					local ratio = buildable_ratio(map.buildable.z_grid,
+						direct_context.build_unbuildable_z, 10000,
+						box_fn(rect.x0, rect.y0, rect.x1, rect.y1))
+					if type(ratio) ~= "number" then return nil end
+					return ratio > 0
+				end,
+			})
+			local function source_regions(center, band)
+				if not center.buildable_regions then
+					local bounds
+					if center.kind == "sector" then
+						local descriptor = center.descriptor
+						bounds = {x0 = descriptor.area_x0, y0 = descriptor.area_y0,
+							x1 = descriptor.area_x1, y1 = descriptor.area_y1}
+					else
+						local reach = resource_cluster_radius * surface_hex_size
+						bounds = {x0 = center.x - reach, y0 = center.y - reach,
+							x1 = center.x + reach, y1 = center.y + reach}
+						local ok, q, r = pcall(world_to_hex, point(center.x, center.y))
+						if not ok or type(q) ~= "number" or type(r) ~= "number" then
+							error("direct seeded apron coordinate unavailable")
+						end
+						center.apron_origin = {q = q, r = r}
+					end
+					center.buildable_regions = DepositRules.DirectSeededBandRegions(
+						bounds, map_w, map_h, surface_mountain_base_ring_sectors,
+						band, surface_extractor_safe_margin)
+				end
+				return center.buildable_regions
+			end
+			local rng = deterministic_placement_rng
+			local draws_before = type(rng) == "table" and rng.calls or 0
+			local outer_count = math.max(1, math.ceil(desired_resource_cluster_count
+				* surface_outermost_resource_minimum_percent / 100))
+			local plan_ok, plans, plan_error, plan_stats = pcall(
+				DepositRules.BuildDirectSeededSurfaceClusterPlans, {
+					centers = centers,
+					offsets = offsets,
+					specs = planned_resource_cluster_specs,
+					terrain_candidate_entries = type(apron_centers) == "table"
+						and #apron_centers or 0,
+					outer_count = outer_count,
+					minimum_plans = resource_cluster_minimum_count,
+					cluster_radius = resource_cluster_radius,
+					minimum_member_distance = surface_quota_minimum_hex_distance,
+					source_visit_limit = function(center, band)
+						local limit = 0
+						for _, rect in ipairs(source_regions(center, band)) do
+							limit = limit + DepositRules.DirectSeededLeafLimit(rect, guide_leaf_size)
+						end
+						return limit
+					end,
+					near_seed_first = true,
+					anchor_first = true,
+					-- An apron/sector seed guides the search; it is not a required member.
+					require_valid_anchor = false,
+					rand_int = RandInt,
+					classify_center = function(center)
+						if type(center) ~= "table" then return nil end
+						if center.kind == "sector" then return center.band end
+						if type(center.x) ~= "number" or type(center.y) ~= "number"
+							or not IsInFinalOuterResourceWorldBand(map, center.x, center.y,
+								surface_mountain_base_ring_sectors) then return nil end
+						return IsInFinalOuterResourceWorldBand(map, center.x, center.y, 1)
+							and "outer" or "inner"
+					end,
+					center_priority = function(center)
+						return center.kind == "apron" and "preferred" or "general"
+					end,
+					prepare_center = function(center, band)
+						local regions = source_regions(center, band)
+						if #regions == 0 then return false end
+						local start = RandInt(#regions)
+						for region_index = 0, #regions - 1 do
+							local x, y = guide.Sample(regions[(start + region_index) % #regions + 1])
+							if x then
+								local ok, q, r = pcall(world_to_hex, point(x, y))
+								if not ok or type(q) ~= "number" or type(r) ~= "number" then
+									error("direct seeded leaf coordinate unavailable")
+								end
+								center.current_hex = {q = q, r = r}
+								return true
+							end
+						end
+						return false
+					end,
+					build_candidate = function(center, _, offset, band)
+						local center_hex = center.current_hex
+						local q = center_hex.q + offset.dq
+						local r = center_hex.r + offset.dr
+						if center.apron_origin and (AxialHexDistance(center.apron_origin.q,
+							center.apron_origin.r, q, r) or math.huge) > resource_cluster_radius then
+							return nil
+						end
+						local ok_world, x, y = pcall(hex_to_world, q, r)
+						if not ok_world or type(x) ~= "number" or type(y) ~= "number" then
+							return nil
+						end
+						local sector = SectorAtPoint(map, x, y)
+						return {
+							x = x, y = y, q = q, r = r, sector = sector,
+							sector_id = sector and sector.id, band = band,
+							_sbm_mountain_base_apron = center.kind == "apron" or nil,
+							_sbm_mountain_base_natural = center.kind == "apron" or nil,
+							_sbm_mountain_base_center_index = center.kind == "apron"
+								and center.apron_index or nil,
+						}
+					end,
+					validate_static = function(candidate)
+						local outermost = IsInFinalOuterResourceWorldBand(
+							map, candidate.x, candidate.y, 1)
+						if (candidate.band == "outer") ~= outermost then return false, "band" end
+						if not IsInFinalOuterResourceWorldBand(map, candidate.x, candidate.y,
+							surface_mountain_base_ring_sectors) then return false, "outside_ring" end
+						if not candidate.sector then return false, "sector_missing" end
+						if SectorIsScanned(candidate.sector) then return false, "sector_scanned" end
+						if not surface_extractor_footprint_within_map(candidate) then
+							return false, "footprint_bounds"
+						end
+						local pt = point(candidate.x, candidate.y)
+						local terrain_ok, _, _, _, final_q, final_r, terrain_reason =
+							CanReceiveDepositTerrain(map, pt, direct_context)
+						if not terrain_ok then return false, terrain_reason or "terrain" end
+						if final_q ~= candidate.q or final_r ~= candidate.r then
+							return false, "hex_round_trip"
+						end
+						candidate.terrain_type = TerrainTypeAt(map, pt, direct_context) or -1
+						candidate._sbm_repulsion_hex = tostring(candidate.q)
+							.. ":" .. tostring(candidate.r)
+						return true
+					end,
+					validate_dynamic = function(candidate)
+						return direct_cluster_dynamic_validator(candidate, nil)
+					end,
+				})
+			if not plan_ok then
+				plan_error, plans = tostring(plans), nil
+			end
+			direct_cluster_stats = type(plan_stats) == "table" and plan_stats
+				or direct_cluster_stats
+			direct_cluster_stats.buildable_guide = guide.stats
+			rng = deterministic_placement_rng
+			direct_cluster_stats.rng_draws = type(rng) == "table"
+				and math.max(0, rng.calls - draws_before) or 0
+			map.SuperBigMapDirectClusterStats = direct_cluster_stats
+			if type(plans) ~= "table" then
+				local reason = "bounded direct seeded planning failed: " .. tostring(plan_error)
+				OptimizationFailure("direct seeded surface clusters", reason, map)
+				error(reason)
+			end
+			surface_mountain_base_centers = type(apron_centers) == "table"
+				and #apron_centers or 0
+			surface_mountain_base_sample_attempts = direct_cluster_stats.candidate_attempts or 0
+			for _, plan in ipairs(plans) do
+				local destination = plan.outermost
+					and direct_cluster_plans.outermost or direct_cluster_plans.inner
+				destination[#destination + 1] = plan
+				for member_index, record in ipairs(plan.candidates) do
+					local candidate = append_valid_candidate(record.x, record.y, record.sector,
+						record.terrain_type, record.q, record.r)
+					if not candidate then
+						local reason = "direct seeded candidate publication failed"
+						OptimizationFailure("direct seeded surface clusters", reason, map)
+						error(reason)
+					end
+					candidate._sbm_mountain_base_apron = record._sbm_mountain_base_apron
+					candidate._sbm_mountain_base_natural = record._sbm_mountain_base_natural
+					candidate._sbm_mountain_base_center_index =
+						record._sbm_mountain_base_center_index
+					candidate._sbm_mountain_base_rank = plan.id * 1000 + member_index
+					candidate._sbm_resource_cluster_plan = plan.id
+					candidate._sbm_resource_cluster_strength = plan.strength
+					candidate._sbm_resource_cluster_resource_target = plan.target
+					candidate._sbm_resource_cluster_extractor_target = plan.extractor_target
+					candidate._sbm_resource_cluster_anomaly_capacity = plan.anomaly_capacity
+					candidate._sbm_resource_cluster_dome_bonus = plan.dome_bonus == true
+					candidate._sbm_resource_cluster_reward_capacity = plan.reward_capacity
+					plan.candidates[member_index] = candidate
+					surface_resource_quota_candidates = surface_resource_quota_candidates + 1
+					if record._sbm_mountain_base_apron == true then
+						surface_mountain_base_valid_candidates =
+							surface_mountain_base_valid_candidates + 1
+						surface_mountain_base_sampled_candidates =
+							surface_mountain_base_sampled_candidates + 1
+					end
 				end
 			end
 		end
@@ -5471,34 +5656,14 @@ function DepositRules.TopUpDeposits(map)
 		if optimize_placement_pool then
 			topup_candidate_pool_by_map[map] = shared_candidates
 		end
-		local repulsion = surface_streaming_clusters_used and streaming_repulsion
+		local repulsion = direct_cluster_repulsion
 			or NewTopUpRepulsionTracker(map, "resources")
-		-- Planned surface clusters are intentionally narrower than the ordinary top-up planner. Their
-		-- fallback remains deterministic and conservative: globally unique hexes at least three hexes
-		-- apart, sector-load balancing, and every normal terrain gate. Only these cluster members are
-		-- exempt from family-radius repulsion; all later resource additions continue through CanPlace.
-		local surface_quota_hexes = {}
-		local function surface_quota_spacing_clear(candidate)
-			local q, r = candidate and candidate.q, candidate and candidate.r
-			if type(q) ~= "number" or type(r) ~= "number" then return false end
-			for _, occupied in ipairs(surface_quota_hexes) do
-				local dq, dr = q - occupied.q, r - occupied.r
-				if math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr))
-					< surface_quota_minimum_hex_distance then return false end
-			end
-			return true
-		end
-		local function surface_quota_can_place(candidate)
-			return repulsion.CanPlaceUnique(candidate)
-				and repulsion.CanPlaceMinimum(candidate, false,
-					TopUpEnrichmentMinimumHexDistance())
-				and surface_quota_spacing_clear(candidate)
-		end
 		local function surface_quota_commit(candidate)
-			if not candidate then return end
-			surface_quota_hexes[#surface_quota_hexes + 1] = {
-				q = candidate.q, r = candidate.r,
-			}
+			if candidate and direct_cluster_stats.strategy == "direct_seeded_cluster_v1" then
+				direct_cluster_stats.placement_accepted =
+					(direct_cluster_stats.placement_accepted or 0) + 1
+			end
+			return candidate ~= nil
 		end
 		local surface_selector_loads = not underground
 			and cfg().OPTIMIZE_SURFACE_RESOURCE_SELECTOR_LOAD_CACHE == true
@@ -5509,11 +5674,6 @@ function DepositRules.TopUpDeposits(map)
 			while true do
 				local candidate = active_selector.Take(tt, profile)
 				if not candidate or not defer_candidate_reachability then return candidate end
-				-- The bounded first-load transaction performs the expensive native reachability
-				-- query only for a shortlisted candidate immediately before commit. The external
-				-- loading cover prevents player mutation between shortlist and this revalidation.
-				if type(active_underground_enrichment_budget) == "table"
-					and active_underground_enrichment_budget.map == map then return candidate end
 				local reachable, checked = UndergroundCandidateReachable(
 					map, candidate, validation_context)
 				if checked then reachability_checks = reachability_checks + 1 end
@@ -5525,6 +5685,12 @@ function DepositRules.TopUpDeposits(map)
 			return take(nil, profile)
 		end
 
+		-- Oasis clusters (owner ruling 2026-09-26): the badges of the cluster being placed, and how
+		-- often each badge has been used by clusters so far. Nil outside cluster placement.
+		local active_cluster_badges
+		local cluster_badge_totals = {}
+		-- The markers placed for the cluster being placed, so a settled cluster can restamp them.
+		local active_cluster_markers
 		local function choose_needed_type()
 			local deficit_total = 0
 			for _, res in ipairs(target_keys) do
@@ -5545,7 +5711,10 @@ function DepositRules.TopUpDeposits(map)
 			return IsKindOfSafe(template, "SubsurfaceDepositMarker")
 				or IsKindOfSafe(template, "TerrainDepositMarker")
 		end
+		local single_grade_resources = DepositRules.SingleGradeResources(
+			Global("ResourcePresets"), Global("DepositGradesTable"))
 		local function premium_template(template)
+			if template and single_grade_resources[tostring(template.resource)] then return false end
 			local grade = template and template.grade
 			if type(grade) == "number" then return grade >= 3 end
 			grade = tostring(grade or ""):lower()
@@ -5554,19 +5723,55 @@ function DepositRules.TopUpDeposits(map)
 		end
 		local function select_needed_placement(allow_any_terrain, require_extractor,
 			forbid_extractor, template_policy)
-			local preferred = choose_needed_type()
-			if not preferred then return nil end
-			local order, others = { preferred }, {}
-			for _, res in ipairs(target_keys) do
-				local deficit = math.max(0,
-					(target_by_type[res] or 0) - (current_by_type[res] or 0) - (added_by_type[res] or 0))
-				if deficit > 0 and res ~= preferred then others[#others + 1] = res end
+			local order
+			if active_cluster_badges then
+				-- Oasis cluster: only badges this cluster does not show yet, the badge the other
+				-- clusters use least first, so clusters vary instead of all showing metals.
+				local ranked = {}
+				for _, res in ipairs(target_keys) do
+					local deficit = math.max(0,
+						(target_by_type[res] or 0) - (current_by_type[res] or 0) - (added_by_type[res] or 0))
+					if deficit > 0 then
+						local best_use
+						for _, template in ipairs(templates_by_type[res] or {}) do
+							local is_extractor = extractor_template(template)
+							local key = DepositRules.ClusterBadgeKey(template)
+							if (require_extractor ~= true or is_extractor)
+								and (forbid_extractor ~= true or not is_extractor)
+								and key and not active_cluster_badges[key] then
+								local use = cluster_badge_totals[key] or 0
+								if not best_use or use < best_use then best_use = use end
+							end
+						end
+						if best_use then
+							ranked[#ranked + 1] = { res = res, use = best_use, tie = RandInt(1000000) }
+						end
+					end
+				end
+				table.sort(ranked, function(a, b)
+					if a.use ~= b.use then return a.use < b.use end
+					if a.tie ~= b.tie then return a.tie < b.tie end
+					return a.res < b.res
+				end)
+				order = {}
+				for _, entry in ipairs(ranked) do order[#order + 1] = entry.res end
+				if #order == 0 then return nil end
+			else
+				local preferred = choose_needed_type()
+				if not preferred then return nil end
+				local others = {}
+				order = { preferred }
+				for _, res in ipairs(target_keys) do
+					local deficit = math.max(0,
+						(target_by_type[res] or 0) - (current_by_type[res] or 0) - (added_by_type[res] or 0))
+					if deficit > 0 and res ~= preferred then others[#others + 1] = res end
+				end
+				for i = #others, 2, -1 do
+					local j = RandInt(i) + 1
+					others[i], others[j] = others[j], others[i]
+				end
+				for _, res in ipairs(others) do order[#order + 1] = res end
 			end
-			for i = #others, 2, -1 do
-				local j = RandInt(i) + 1
-				others[i], others[j] = others[j], others[i]
-			end
-			for _, res in ipairs(others) do order[#order + 1] = res end
 			for _, res in ipairs(order) do
 				local type_templates = templates_by_type[res] or {}
 				local start = #type_templates > 0 and (RandInt(#type_templates) + 1) or 1
@@ -5575,7 +5780,10 @@ function DepositRules.TopUpDeposits(map)
 					local template = type_templates[((start + offset - 1) % #type_templates) + 1]
 					local is_extractor = extractor_template(template)
 					local is_premium = premium_template(template)
-					local option = (require_extractor ~= true or is_extractor)
+					local badge_free = not active_cluster_badges
+						or not active_cluster_badges[DepositRules.ClusterBadgeKey(template)]
+					local option = badge_free
+						and (require_extractor ~= true or is_extractor)
 						and (forbid_extractor ~= true or not is_extractor)
 						and (template_policy ~= "premium" or is_premium)
 						and (template_policy ~= "nonpremium" or not is_premium)
@@ -5612,21 +5820,26 @@ function DepositRules.TopUpDeposits(map)
 					select_needed_placement(allow_any_terrain, require_extractor,
 						forbid_extractor, template_policy)
 				if not c then break end
-				local resource_key = tostring(template and
-					(template.resource or template.class) or "unknown")
-				if tpos and type(tpos.xy) == "function"
-					and RevalidateBoundedUndergroundCandidateAtCommit(
-						map, c, validation_context, resource_key) then
+				if tpos and type(tpos.xy) == "function" then
 					local tx, ty = tpos:xy()
 					local clone = clone_fn(map, template, point(c.x - tx, c.y - ty, 0))
 					if clone and type(clone) == "table" then
-						NoteUndergroundEnrichmentDecision(map, "commit", "resource", nil)
 						active_selector.Commit(c)
 						added = added + 1
 						placed_this_pass = placed_this_pass + 1
 						if extractor_template(template) then extractor_placed = extractor_placed + 1 end
 						if premium_template(template) then premium_placed = premium_placed + 1 end
 						local res = tostring(template.resource or template.class or "?")
+						if active_cluster_markers then
+							active_cluster_markers[#active_cluster_markers + 1] = clone
+						end
+						if active_cluster_badges then
+							local badge = DepositRules.ClusterBadgeKey(template)
+							if badge then
+								active_cluster_badges[badge] = true
+								cluster_badge_totals[badge] = (cluster_badge_totals[badge] or 0) + 1
+							end
+						end
 						clone.SuperBigMapResourceTopUp = true
 						local selected_mountain_base = mountain_base_resource == "candidate"
 							and c._sbm_mountain_base_apron == true or mountain_base_resource == true
@@ -5645,8 +5858,18 @@ function DepositRules.TopUpDeposits(map)
 							c._sbm_resource_cluster_anomaly_capacity
 						clone.SuperBigMapResourceClusterRewardCapacity =
 							c._sbm_resource_cluster_reward_capacity
+						clone.SuperBigMapResourceClusterDomeBonus =
+							c._sbm_resource_cluster_dome_bonus == true or nil
 						clone.SuperBigMapResourceClusterAnchor = cluster_anchor == true or nil
 						clone.SuperBigMapResourceClusterPremium = premium_template(template) or nil
+						if c._sbm_resource_cluster_plan then
+							map.SuperBigMapTopUpClusterMarkerDebug =
+								map.SuperBigMapTopUpClusterMarkerDebug or {}
+							map.SuperBigMapTopUpClusterMarkerDebug[#map.SuperBigMapTopUpClusterMarkerDebug + 1] = {
+								marker = clone, plan = c._sbm_resource_cluster_plan,
+								resource = res, x = c.x, y = c.y,
+							}
+						end
 						if selected_mountain_base then
 							surface_mountain_base_resource_added =
 								surface_mountain_base_resource_added + 1
@@ -5862,19 +6085,37 @@ function DepositRules.TopUpDeposits(map)
 			end
 		end
 
-		-- Build deterministic geometric clusters before ordinary density placement. Candidate
-		-- reservations enforce the configured three-hex member spacing and keep distinct clusters more
-		-- than one cluster radius apart. Each cluster receives 1..3 extractor markers, never exceeds five
-		-- resource members, and is driven only by final terrain geometry.
-		local planned_cluster_candidates = {}
-		local reserved_cluster_candidates = {}
-		local next_resource_cluster_plan = 0
+		-- Direct planning has already retained exactly one small candidate list per cluster. Placement
+		-- preserves the established composition and clone transaction, but never searches a pool.
 		local cluster_plan_diagnostic = {
 			stage = "initializing", error = "", quota = 0, outermost = 0, inner_band = 0,
-			results = "", strategy = surface_streaming_clusters_used
-				and "streaming_center_clusters_v1" or "selector_local_v3",
+			results = "", strategy = "direct_seeded_cluster_v1",
 			desired_clusters = desired_resource_cluster_count, placed_clusters = 0,
-			plan_exhaustions = 0,
+			settled_clusters = 0, settled = "",
+			plan_exhaustions = direct_cluster_stats.plan_exhaustions or 0,
+			cluster_minimum = resource_cluster_minimum_count,
+			cluster_maximum = resource_cluster_maximum_count,
+			cluster_count_stream = cluster_count_draw_stream,
+			center_attempt_budget = direct_cluster_stats.center_attempt_budget or 0,
+			candidate_attempt_budget = direct_cluster_stats.candidate_attempt_budget or 0,
+			terrain_candidate_entries = direct_cluster_stats.terrain_candidate_entries or 0,
+			sampling_source_entries = direct_cluster_stats.sampling_source_entries or 0,
+			centers_attempted = direct_cluster_stats.centers_attempted or 0,
+			sources_exhausted = direct_cluster_stats.sources_exhausted or 0,
+			candidate_attempts = direct_cluster_stats.candidate_attempts or 0,
+			rejected_candidates = direct_cluster_stats.rejected_candidates or 0,
+			static_validations = direct_cluster_stats.static_validations or 0,
+			static_cache_reuses = direct_cluster_stats.static_cache_reuses or 0,
+			static_rejections = direct_cluster_stats.static_rejections or 0,
+			static_rejection_reasons = direct_cluster_stats.static_rejection_reasons,
+			buildable_guide = direct_cluster_stats.buildable_guide,
+			dynamic_validations = direct_cluster_stats.dynamic_validations or 0,
+			dynamic_rejections = direct_cluster_stats.dynamic_rejections or 0,
+			accepted_candidates = direct_cluster_stats.accepted_candidates or 0,
+			placement_dynamic_validations = 0, placement_dynamic_rejections = 0,
+			placement_accepted = 0,
+			valid_candidates = direct_cluster_stats.valid_candidates or 0,
+			rng_draws = direct_cluster_stats.rng_draws or 0,
 		}
 		map.SuperBigMapResourceClusterPlanDiagnostic = cluster_plan_diagnostic
 		local function cluster_plan_fail(message)
@@ -5882,175 +6123,20 @@ function DepositRules.TopUpDeposits(map)
 			cluster_plan_diagnostic.quota = surface_resource_quota_added
 			cluster_plan_diagnostic.outermost = surface_outermost_resource_added
 			cluster_plan_diagnostic.inner_band = surface_inner_band_resource_added
+			OptimizationFailure("direct seeded surface clusters", message, map)
 			error(message)
 		end
-		local resource_cluster_radius = math.max(4,
-			math.floor(cfg().OUTER_RESOURCE_CLUSTER_RADIUS_HEXES or 12))
-		local resource_cluster_member_radius = math.max(3,
-			math.floor(resource_cluster_radius))
 		local minimum_cluster_extractors = math.max(1,
 			math.floor(cfg().OUTER_RESOURCE_CLUSTER_MINIMUM_EXTRACTOR_DEPOSITS or 1))
 		local maximum_cluster_extractors = math.max(minimum_cluster_extractors,
 			math.min(resource_cluster_maximum_deposits,
 				math.floor(cfg().OUTER_RESOURCE_CLUSTER_MAXIMUM_EXTRACTOR_DEPOSITS or 3)))
-		-- The live extractor shape itself is smaller than the terrain core that survives a final
-		-- BuildableGrid rebuild. Keep the whole nine-hex guarded core (live shape radius plus the
-		-- terrain pass's five-hex rebuild allowance) inside the physical map. This prevents a valid
-		-- candidate near any edge from later inheriting the engine's immutable boundary bit.
-		local function extractor_footprint_within_map(candidate)
-			return surface_extractor_footprint_within_map(candidate)
-		end
-		local function candidate_distance(a, b)
-			return AxialHexDistance(a.q, a.r, b.q, b.r) or math.huge
-		end
-		local function build_quota_cluster_plans(preferred, fallback, specs, label)
-			local candidates, seen = {}, {}
-			for _, source in ipairs({ preferred or {}, fallback or {} }) do
-				for _, candidate in ipairs(source) do
-					local _, sector_key = CandidateSector(map, candidate)
-					local coordinate_key = type(candidate.q) == "number"
-						and type(candidate.r) == "number"
-						and (tostring(candidate.q) .. ":" .. tostring(candidate.r)) or nil
-					if sector_key and coordinate_key and not seen[coordinate_key]
-						and extractor_footprint_within_map(candidate)
-						and surface_quota_can_place(candidate) then
-						seen[coordinate_key] = true
-						candidates[#candidates + 1] = candidate
-					end
-				end
-			end
-			table.sort(candidates, function(a, b)
-				local ar = tonumber(a._sbm_mountain_base_rank) or math.huge
-				local br = tonumber(b._sbm_mountain_base_rank) or math.huge
-				if ar == br then
-					if a.q == b.q then return (a.r or 0) < (b.r or 0) end
-					return (a.q or 0) < (b.q or 0)
-				end
-				return ar < br
-			end)
-			local plans = {}
-			for cluster_index, spec in ipairs(specs or {}) do
-				local target = spec.resource_target
-				local chosen_anchor, chosen_pool
-				for _, anchor in ipairs(candidates) do
-					if not reserved_cluster_candidates[anchor] then
-						local separated = true
-						for _, prior in ipairs(planned_cluster_candidates) do
-							local distance = candidate_distance(anchor, prior)
-							if distance <= resource_cluster_radius then
-								separated = false
-								break
-							end
-						end
-						if separated then
-							local neighbours = {}
-							for _, candidate in ipairs(candidates) do
-								if not reserved_cluster_candidates[candidate]
-									and candidate_distance(anchor, candidate)
-										<= resource_cluster_member_radius then
-									local clear_of_plans = true
-									for _, prior in ipairs(planned_cluster_candidates) do
-										if candidate_distance(candidate, prior)
-											<= resource_cluster_radius then
-											clear_of_plans = false
-											break
-										end
-									end
-									if clear_of_plans then neighbours[#neighbours + 1] = candidate end
-								end
-							end
-							table.sort(neighbours, function(a, b)
-								local ad, bd = candidate_distance(anchor, a), candidate_distance(anchor, b)
-								if ad == bd then
-									return (tonumber(a._sbm_mountain_base_rank) or math.huge)
-										< (tonumber(b._sbm_mountain_base_rank) or math.huge)
-								end
-								return ad < bd
-							end)
-							local spaced = {}
-							for _, candidate in ipairs(neighbours) do
-								local clear = true
-								for _, selected in ipairs(spaced) do
-									if candidate_distance(candidate, selected)
-										< surface_quota_minimum_hex_distance then
-										clear = false
-										break
-									end
-								end
-								if clear then spaced[#spaced + 1] = candidate end
-							end
-							if #spaced >= target then
-								chosen_anchor, chosen_pool = anchor, {}
-								for index = 1, target do chosen_pool[index] = spaced[index] end
-								break
-							end
-						end
-					end
-				end
-				if not chosen_anchor then
-					-- The pseudorandom draw is an upper target, not a requirement to manufacture
-					-- unsuitable terrain. Stop this band at the last complete cluster; the final
-					-- 6..10 count audit remains authoritative across both bands.
-					cluster_plan_diagnostic.plan_exhaustions =
-						cluster_plan_diagnostic.plan_exhaustions + 1
-					break
-				end
-				next_resource_cluster_plan = next_resource_cluster_plan + 1
-				for _, candidate in ipairs(chosen_pool) do
-					reserved_cluster_candidates[candidate] = true
-					planned_cluster_candidates[#planned_cluster_candidates + 1] = candidate
-					candidate._sbm_resource_cluster_plan = next_resource_cluster_plan
-					candidate._sbm_resource_cluster_strength = spec.strength
-					candidate._sbm_resource_cluster_resource_target = spec.resource_target
-					candidate._sbm_resource_cluster_extractor_target = spec.extractor_target
-					candidate._sbm_resource_cluster_anomaly_capacity = spec.anomaly_capacity
-					candidate._sbm_resource_cluster_reward_capacity = spec.reward_capacity
-				end
-				plans[#plans + 1] = {
-					id = next_resource_cluster_plan, target = target,
-					extractor_target = spec.extractor_target,
-					strength = spec.strength, anomaly_capacity = spec.anomaly_capacity,
-					reward_capacity = spec.reward_capacity, candidates = chosen_pool,
-				}
-			end
-			return plans
-		end
 		local function new_planned_cluster_selector(candidates)
-			-- Keep attempt state in this selector. Candidate tables are shared with the legacy
-			-- pool and can retain transient fields from its validation passes. The complete plan was
-			-- already checked against native occupancy and reserved with three-hex member spacing plus
-			-- inter-cluster separation; reapplying the mutable global tracker here can invalidate a later
-			-- plan after an earlier planned clone commits even though their reserved hexes are disjoint.
-			local consumed = {}
-			local function remaining()
-				local count = 0
-				for _, candidate in ipairs(candidates or {}) do
-					if not consumed[candidate] then count = count + 1 end
-				end
-				return count
-			end
-			local function take(terrain_type)
-				for _, candidate in ipairs(candidates or {}) do
-					if not consumed[candidate]
-						and (terrain_type == nil or candidate.terrain_type == terrain_type) then
-						consumed[candidate] = true
-						return candidate
-					end
-				end
-				return nil
-			end
-			local function commit(candidate)
-				-- Candidate.used belongs to the legacy selectors. Publish it only after cloning
-				-- succeeds; pool-building may set it speculatively before this deliberate plan runs.
-				if candidate then candidate.used = true end
-				return candidate ~= nil
-			end
-			return {
-				Take = take,
-				Commit = commit,
-				Remaining = remaining,
-				Stats = function() return { remaining_candidates = remaining() } end,
-			}
+			return DepositRules.BuildDirectSeededClusterSelector({
+				candidates = candidates,
+				stats = direct_cluster_stats,
+				validate_dynamic = direct_cluster_dynamic_validator,
+			})
 		end
 		local function place_quota_cluster_plans(plans, outermost, inner_band, label)
 			for _, plan in ipairs(plans) do
@@ -6058,6 +6144,8 @@ function DepositRules.TopUpDeposits(map)
 				cluster_plan_diagnostic.cluster = plan.id
 				cluster_plan_diagnostic.cluster_target = plan.target
 				local before = surface_resource_quota_added
+				active_cluster_badges = {}
+				active_cluster_markers = {}
 				local selector = new_planned_cluster_selector(plan.candidates)
 				local available_before = selector.Remaining()
 				local placeable_before = available_before
@@ -6071,10 +6159,25 @@ function DepositRules.TopUpDeposits(map)
 						false, false, nil, true)
 				end
 				local extractors_added = anchor_extractors or 0
+				local cluster_premiums = premium_added or 0
 				local extractor_needed = math.max(0, plan.extractor_target - extractors_added)
 				local _, planned_extractors = place_from(selector, false, true, extractor_needed,
 					"candidate", outermost, true, inner_band, true, false, "nonpremium", false)
 				extractors_added = extractors_added + (planned_extractors or 0)
+				-- Settling fallback (owner 2026-10-01). The oasis rule above stays the default; the
+				-- passes below run only for a cluster that has already fallen short of it, where the
+				-- rule's later passes could not recover (they use the same grade policy on a smaller
+				-- pool), so every cluster that met the rule is placed exactly as before. A short
+				-- cluster first takes extractors of any grade, then keeps what it could place.
+				local settled_reasons = {}
+				if extractors_added < plan.extractor_target then
+					settled_reasons[#settled_reasons + 1] = "extractors"
+					local _, any_grade_extractors, any_grade_premiums = place_from(selector, false,
+						true, plan.extractor_target - extractors_added, "candidate", outermost, true,
+						inner_band, true, false, nil, false)
+					extractors_added = extractors_added + (any_grade_extractors or 0)
+					cluster_premiums = cluster_premiums + (any_grade_premiums or 0)
+				end
 				if extractors_added < minimum_cluster_extractors then
 					cluster_plan_fail(tostring(label) .. " extractor minimum failed: cluster="
 						.. tostring(plan.id) .. " required=" .. tostring(minimum_cluster_extractors)
@@ -6094,25 +6197,122 @@ function DepositRules.TopUpDeposits(map)
 					extractors_added = extractors_added + (extra_extractors or 0)
 				end
 				cluster_added = surface_resource_quota_added - before
+				if cluster_added < plan.target then
+					settled_reasons[#settled_reasons + 1] = "resources"
+					if extractors_added < maximum_cluster_extractors then
+						local _, any_grade_extractors, any_grade_premiums = place_from(selector,
+							false, true, math.min(plan.target - cluster_added,
+								maximum_cluster_extractors - extractors_added),
+							"candidate", outermost, true, inner_band, true, false, nil, false)
+						extractors_added = extractors_added + (any_grade_extractors or 0)
+						cluster_premiums = cluster_premiums + (any_grade_premiums or 0)
+						cluster_added = surface_resource_quota_added - before
+					end
+					if cluster_added < plan.target then
+						local _, _, any_grade_premiums = place_from(selector, false, true,
+							plan.target - cluster_added, "candidate", outermost, true, inner_band,
+							false, true, nil, false)
+						cluster_premiums = cluster_premiums + (any_grade_premiums or 0)
+						cluster_added = surface_resource_quota_added - before
+					end
+				end
 				if extractors_added > maximum_cluster_extractors
 					or cluster_added > resource_cluster_maximum_deposits then
 					cluster_plan_fail(tostring(label) .. " cluster cap exceeded: cluster="
 						.. tostring(plan.id) .. " extractors=" .. tostring(extractors_added)
 						.. " total=" .. tostring(cluster_added))
 				end
-				if extractors_added ~= plan.extractor_target or cluster_added ~= plan.target then
+				-- A surface badge that has run out is replaced by a distinct extractor badge, so the
+				-- extractor count may exceed its target (never its cap); the total must be exact.
+				-- A cluster the fallback touched keeps the extra premium allowance it used; one that
+				-- still falls short settles for what it holds, as long as it keeps its extractor and
+				-- resource minimums. Its markers carry the settled targets, so the final terrain
+				-- audit verifies what was placed.
+				local planned_target, planned_extractor_target = plan.target, plan.extractor_target
+				if #settled_reasons > 0 then
+					local short = extractors_added < plan.extractor_target or cluster_added ~= plan.target
+					if not short or (cluster_added <= plan.target
+						and cluster_added >= resource_cluster_minimum_deposits
+						and extractors_added >= minimum_cluster_extractors) then
+						plan.target = cluster_added
+						plan.extractor_target = math.min(plan.extractor_target, extractors_added)
+						-- Resources it could not place leave the reward budget too, so the anomaly and
+						-- dome-effect passes do not read the gap as a free cluster slot.
+						plan.reward_capacity = math.max(cluster_added, (tonumber(plan.reward_capacity)
+							or cluster_added) - (planned_target - cluster_added))
+						plan.settled = table.concat(settled_reasons, "+")
+						for _, candidate in ipairs(plan.candidates) do
+							candidate._sbm_resource_cluster_resource_target = plan.target
+							candidate._sbm_resource_cluster_extractor_target = plan.extractor_target
+							candidate._sbm_resource_cluster_reward_capacity = plan.reward_capacity
+						end
+						for _, marker in ipairs(active_cluster_markers) do
+							marker.SuperBigMapResourceClusterResourceTarget = plan.target
+							marker.SuperBigMapResourceClusterExtractorTarget = plan.extractor_target
+							marker.SuperBigMapResourceClusterRewardCapacity = plan.reward_capacity
+							marker.SuperBigMapResourceClusterPremiumLimit = math.max(1, cluster_premiums)
+							marker.SuperBigMapResourceClusterSettled = true
+						end
+						local settled = tostring(plan.id) .. ":" .. plan.settled
+							.. ":resources=" .. tostring(cluster_added) .. "/" .. tostring(planned_target)
+							.. ":extractors=" .. tostring(extractors_added) .. "/"
+							.. tostring(planned_extractor_target)
+							.. ":premium=" .. tostring(cluster_premiums)
+						cluster_plan_diagnostic.settled_clusters =
+							cluster_plan_diagnostic.settled_clusters + 1
+						cluster_plan_diagnostic.settled = cluster_plan_diagnostic.settled == ""
+							and settled or cluster_plan_diagnostic.settled .. "," .. settled
+					end
+				end
+				if extractors_added < plan.extractor_target or cluster_added ~= plan.target then
+					local deficits = {}
+					for _, res in ipairs(target_keys) do
+						deficits[#deficits + 1] = tostring(res) .. ":"
+							.. tostring(math.max(0, (target_by_type[res] or 0)
+								- (current_by_type[res] or 0) - (added_by_type[res] or 0)))
+					end
+					local badges = {}
+					for badge in pairs(active_cluster_badges or {}) do badges[#badges + 1] = badge end
+					table.sort(badges)
 					cluster_plan_fail(tostring(label) .. " weighted composition failed: cluster="
 						.. tostring(plan.id) .. " resources=" .. tostring(cluster_added)
 						.. "/" .. tostring(plan.target) .. " extractors="
-						.. tostring(extractors_added) .. "/" .. tostring(plan.extractor_target))
+						.. tostring(extractors_added) .. "/" .. tostring(plan.extractor_target)
+						.. " remaining_candidates=" .. tostring(selector.Remaining())
+						.. " available_before=" .. tostring(available_before)
+						.. " badges=" .. table.concat(badges, "+")
+						.. " deficits=" .. table.concat(deficits, ","))
 				end
+				-- Planned candidates this cluster did not use stay in the shared pool for the ordinary
+				-- top-up passes; drop their cluster stamps so a deposit placed there later is not
+				-- counted as a member. (A stamped leftover reused that way always failed the final
+				-- audit, so this changes nothing for any cluster that passed before.)
+				for _, candidate in ipairs(plan.candidates) do
+					if not candidate.used then
+						candidate._sbm_resource_cluster_plan = nil
+						candidate._sbm_resource_cluster_strength = nil
+						candidate._sbm_resource_cluster_resource_target = nil
+						candidate._sbm_resource_cluster_extractor_target = nil
+						candidate._sbm_resource_cluster_anomaly_capacity = nil
+						candidate._sbm_resource_cluster_dome_bonus = nil
+						candidate._sbm_resource_cluster_reward_capacity = nil
+					end
+				end
+				local badge_list = {}
+				for badge in pairs(active_cluster_badges or {}) do badge_list[#badge_list + 1] = badge end
+				table.sort(badge_list)
+				active_cluster_badges = nil
+				active_cluster_markers = nil
 				local result = table.concat({
 					tostring(plan.id), outermost and "outer" or "inner",
 					"target=" .. tostring(plan.target),
+					"badges=" .. table.concat(badge_list, "+"),
+					"dome_bonus=" .. tostring(plan.dome_bonus == true),
 					"reward_budget=" .. tostring(plan.reward_capacity),
 					"strength=" .. tostring(plan.strength),
 					"extractors=" .. tostring(extractors_added),
-					"premium=" .. tostring(premium_added or 0),
+					"premium=" .. tostring(cluster_premiums),
+					"settled=" .. tostring(plan.settled or "no"),
 					"anomaly_cap=" .. tostring(plan.anomaly_capacity),
 					"total=" .. tostring(cluster_added),
 					"available=" .. tostring(available_before),
@@ -6126,7 +6326,7 @@ function DepositRules.TopUpDeposits(map)
 			end
 		end
 
-		-- Create 6..10 compact clusters in the two-sector perimeter.  Planned members retain the
+		-- Create 8..12 compact clusters in the two-sector perimeter.  Planned members retain the
 		-- requested 60/40 outermost/inner-band distribution, but there is no fixed total-resource quota.
 		if not underground and desired_resource_cluster_count > 0 then
 			local required = math.min(surface_mountain_base_minimum, shortfall)
@@ -6137,35 +6337,31 @@ function DepositRules.TopUpDeposits(map)
 			local total_clusters = desired_resource_cluster_count
 			local outermost_clusters = math.max(1, math.ceil(total_clusters
 				* surface_outermost_resource_minimum_percent / 100))
-			local inner_clusters = math.max(1, total_clusters - outermost_clusters)
-			local outermost_specs, inner_specs = {}, {}
 			local outermost_required, inner_required = 0, 0
 			for index, spec in ipairs(planned_resource_cluster_specs) do
 				if index <= outermost_clusters then
-					outermost_specs[#outermost_specs + 1] = spec
 					outermost_required = outermost_required + spec.resource_target
 				else
-					inner_specs[#inner_specs + 1] = spec
 					inner_required = inner_required + spec.resource_target
 				end
 			end
-			local outermost_plans = surface_streaming_clusters_used
-				and streaming_outermost_plans or build_quota_cluster_plans(
-					outermost_mountain_base_candidates, outermost_perimeter_quota_candidates,
-					outermost_specs, "outermost resource cluster")
-			local inner_plans = surface_streaming_clusters_used
-				and streaming_inner_plans or build_quota_cluster_plans(
-					inner_band_mountain_base_candidates, inner_band_perimeter_quota_candidates,
-					inner_specs, "inner-band resource")
 			cluster_plan_diagnostic.required = required
 			cluster_plan_diagnostic.outermost_required = outermost_required
 			cluster_plan_diagnostic.inner_required = inner_required
-			place_quota_cluster_plans(outermost_plans, true, false, "outermost resource")
-			place_quota_cluster_plans(inner_plans, false, true, "inner-band resource")
+			place_quota_cluster_plans(
+				direct_cluster_plans.outermost, true, false, "outermost resource")
+			place_quota_cluster_plans(
+				direct_cluster_plans.inner, false, true, "inner-band resource")
 			cluster_plan_diagnostic.stage = "complete"
 			cluster_plan_diagnostic.quota = surface_resource_quota_added
 			cluster_plan_diagnostic.outermost = surface_outermost_resource_added
 			cluster_plan_diagnostic.inner_band = surface_inner_band_resource_added
+			cluster_plan_diagnostic.placement_dynamic_validations =
+				direct_cluster_stats.placement_dynamic_validations or 0
+			cluster_plan_diagnostic.placement_dynamic_rejections =
+				direct_cluster_stats.placement_dynamic_rejections or 0
+			cluster_plan_diagnostic.placement_accepted =
+				direct_cluster_stats.placement_accepted or 0
 			if cluster_plan_diagnostic.placed_clusters < resource_cluster_minimum_count
 				or cluster_plan_diagnostic.placed_clusters > resource_cluster_maximum_count then
 				cluster_plan_fail("outer-ring resource cluster count failed: required="
@@ -6186,8 +6382,8 @@ function DepositRules.TopUpDeposits(map)
 			-- A strict candidate is now consumed as soon as it satisfies the same terrain and vanilla
 			-- repulsion rules. After a bounded strict search for that marker, retain a small random choice
 			-- set for the existing any-terrain completion rule and the underground maximin fallback.
-			local STRICT_SAMPLES_PER_PLACEMENT = underground and 8 or 32
-			local FALLBACK_CHOICES_PER_PLACEMENT = underground and 4 or 8
+			local STRICT_SAMPLES_PER_PLACEMENT = 128
+			local FALLBACK_CHOICES_PER_PLACEMENT = 8
 			while added < shortfall and pool < MAX_POOL and candidate_samples < MAX_SAMPLES do
 				local added_before = added
 				local strict_sample_limit = math.min(MAX_SAMPLES,
@@ -6292,8 +6488,6 @@ function DepositRules.TopUpDeposits(map)
 		area_factor = area_factor, source_counts = CountMapString(src_by_type),
 		target_counts = CountMapString(target_by_type), final_counts = CountMapString(final_by_type),
 		added_counts = CountMapString(added_by_type), added_total = added,
-		bounded_target_additions = bounded_target_additions,
-		bounded_target_applied = bounded_target_applied,
 		surface_mountain_base_minimum = surface_mountain_base_minimum,
 		surface_mountain_base_target_extra = quota_target_extra,
 		surface_mountain_base_centers = surface_mountain_base_centers,
@@ -6307,22 +6501,6 @@ function DepositRules.TopUpDeposits(map)
 		surface_outermost_resource_added = surface_outermost_resource_added,
 		surface_inner_band_resource_added = surface_inner_band_resource_added,
 		surface_quota_minimum_hex_distance = surface_quota_minimum_hex_distance,
-		surface_candidate_first = surface_candidate_first,
-		surface_candidate_first_seed = surface_candidate_first_seed,
-		surface_candidate_first_outer_target = surface_candidate_first_outer_target,
-		surface_candidate_first_inner_target = surface_candidate_first_inner_target,
-		surface_candidate_first_outer_candidates = surface_candidate_first_outer_candidates,
-		surface_candidate_first_inner_candidates = surface_candidate_first_inner_candidates,
-		surface_candidate_first_sectors_visited = surface_candidate_first_sectors_visited,
-		surface_streaming_clusters_requested = surface_streaming_clusters_requested,
-		surface_streaming_clusters_used = surface_streaming_clusters_used,
-		surface_streaming_clusters_fallback = surface_streaming_clusters_fallback,
-		surface_streaming_clusters_error = surface_streaming_clusters_error,
-		surface_streaming_cluster_centers_tested = surface_streaming_cluster_centers_tested,
-		surface_streaming_cluster_full_validations = surface_streaming_cluster_full_validations,
-		surface_streaming_cluster_candidates = surface_streaming_cluster_candidates,
-		surface_streaming_cluster_plans = surface_streaming_cluster_plans,
-		surface_streaming_cluster_rng_draws = surface_streaming_cluster_rng_draws,
 		underground_density_fallback_added = density_fallback_added,
 		underground_fallback_strategy = fallback_selector_stats and fallback_selector_stats.strategy or "none",
 		underground_fallback_eligible_sectors = fallback_selector_stats
@@ -6356,11 +6534,6 @@ function DepositRules.TopUpDeposits(map)
 		surface_selector_load_cache_reuses =
 			map.SuperBigMapSurfaceResourceSelectorLoadCacheReuses or 0,
 		candidate_planned_sector_fast_path = candidate_planned_sector_fast_path,
-		surface_buildable_snap_active = surface_buildable_snap_active,
-		surface_buildable_snap_attempts = surface_buildable_snap_attempts,
-		surface_buildable_snap_successes = surface_buildable_snap_successes,
-		surface_buildable_snap_moved = surface_buildable_snap_moved,
-		surface_buildable_snap_max_depth = surface_buildable_snap_max_depth,
 		deferred_reachability = defer_candidate_reachability,
 		reachability_checks = reachability_checks,
 		reachability_rejections = reachability_rejections,
@@ -6368,7 +6541,7 @@ function DepositRules.TopUpDeposits(map)
 		wall_aware_shared_candidates = rubble_token
 			and rubble_token.wall_aware_shared_candidates or 0,
 	})
-	if cfg().DEBUG_LOADING_TIMINGS == true then
+	if LoadingDiagnosticsEnabled() then
 		local print_fn = Global("print")
 		if type(print_fn) == "function" then
 			print_fn("[Super Big Map][TopUpCandidatePool] kind=resources"
@@ -6387,11 +6560,6 @@ function DepositRules.TopUpDeposits(map)
 					map.SuperBigMapSurfaceResourceSelectorLoadCacheReuses or 0)
 				.. " planned_sector_fast_path=" .. tostring(
 					candidate_planned_sector_fast_path)
-				.. " buildable_snap=" .. tostring(surface_buildable_snap_active)
-				.. " snap_attempts=" .. tostring(surface_buildable_snap_attempts)
-				.. " snap_successes=" .. tostring(surface_buildable_snap_successes)
-				.. " snap_moved=" .. tostring(surface_buildable_snap_moved)
-				.. " snap_max_depth=" .. tostring(surface_buildable_snap_max_depth)
 				.. " deferred_reachability=" .. tostring(defer_candidate_reachability)
 				.. " reachability_checks=" .. tostring(reachability_checks)
 				.. " reachability_rejections=" .. tostring(reachability_rejections)
@@ -6416,11 +6584,326 @@ end
 -- shuffle of the complete ring-sector list, then a random reachable point inside the chosen
 -- sector. Native anomalies remain at their exact proportional vanilla coordinates and participate
 -- only as fixed obstacles in the vanilla repulsion tracker.
+-- Owner ruling 2026-09-26, "oasis" clusters: anomaly top-ups are placed over the whole map like
+-- the deposit top-ups; then every outer resource cluster with an anomaly slot receives exactly one,
+-- moved from the nearest whole-map top-up so the overall spread barely changes. The moved marker
+-- keeps the outer-ring top-up rules (unique valid hex, at least 10 hexes from every other anomaly,
+-- the minimum enrichment clearance) and is exempt from vanilla repulsion like the cluster deposits.
+-- Idempotent: a cluster that already holds its anomaly is left alone.
+local OASIS_ANOMALY_MIN_HEX_DISTANCE = 10
+local function FillOasisClusterAnomalies(map)
+	local stats = { clusters = 0, slots = 0, already_filled = 0, moved = 0, unfilled = 0 }
+	if not map or IsUndergroundMap(map) or type(map.MapForEach) ~= "function" then
+		return true, stats
+	end
+	local pads = map.SuperBigMapOuterResourceRocketPads
+	if type(pads) ~= "table" or #pads == 0 then return true, stats end
+	local world_to_hex, hex_to_world, point_fn = Global("WorldToHex"), Global("HexToWorld"), Global("point")
+	if type(world_to_hex) ~= "function" or type(hex_to_world) ~= "function"
+		or type(point_fn) ~= "function" then
+		stats.error = "hex API unavailable for oasis anomalies"
+		return false, stats
+	end
+	local radius = math.max(1, math.floor(cfg().OUTER_RESOURCE_CLUSTER_RADIUS_HEXES or 12))
+	local minimum_enrichment = TopUpEnrichmentMinimumHexDistance()
+	local function hex_of(obj)
+		local pos = obj and ObjectPos(obj)
+		if not (pos and type(pos.xy) == "function") then return nil end
+		local ok, q, r = pcall(world_to_hex, pos)
+		if ok and type(q) == "number" and type(r) == "number" then return q, r end
+		return nil
+	end
+	local clusters = {}
+	for index, pad in ipairs(pads) do
+		local q, r = pad.cluster_q or pad.q, pad.cluster_r or pad.r
+		local capacity = math.max(0, math.floor(tonumber(pad.anomaly_capacity) or 0))
+		if type(q) == "number" and type(r) == "number" then
+			clusters[#clusters + 1] = { index = index, q = q, r = r, capacity = capacity, held = 0 }
+		end
+	end
+	stats.clusters = #clusters
+	local enrichments, anomalies = {}, {}
+	pcall(map.MapForEach, map, "map", "SubsurfaceAnomalyMarker", function(marker)
+		local q, r = hex_of(marker)
+		if q then anomalies[#anomalies + 1] = { marker = marker, q = q, r = r } end
+	end)
+	for _, class in ipairs({ "SubsurfaceDepositMarker", "SurfaceDepositMarker", "TerrainDepositMarker",
+		"EffectDepositMarker", "SubsurfaceAnomalyMarker" }) do
+		pcall(map.MapForEach, map, "map", class, function(marker)
+			local q, r = hex_of(marker)
+			if q then enrichments[#enrichments + 1] = { marker = marker, q = q, r = r } end
+		end)
+	end
+	local function nearest_cluster(q, r)
+		local best, best_distance
+		for _, cluster in ipairs(clusters) do
+			local distance = AxialHexDistance(q, r, cluster.q, cluster.r)
+			if distance and distance <= radius and (not best_distance or distance < best_distance) then
+				best, best_distance = cluster, distance
+			end
+		end
+		return best
+	end
+	for _, item in ipairs(anomalies) do
+		local cluster = nearest_cluster(item.q, item.r)
+		if cluster then cluster.held = cluster.held + 1; item.cluster = cluster end
+	end
+	local validation_context = NewDepositValidationContext(map)
+	local offsets = DepositRules.BuildDirectSeededClusterOffsets(radius)
+	for _, cluster in ipairs(clusters) do
+		stats.slots = stats.slots + cluster.capacity
+		if cluster.held >= cluster.capacity then
+			stats.already_filled = stats.already_filled + math.min(cluster.held, cluster.capacity)
+		else
+			-- The nearest whole-map top-up that is not already part of a cluster.
+			local source, source_distance
+			for _, item in ipairs(anomalies) do
+				if not item.cluster and item.marker.SuperBigMapAnomalyTopUp == true
+					and not item.marker.placed_obj then
+					local distance = AxialHexDistance(item.q, item.r, cluster.q, cluster.r)
+					if distance and (not source_distance or distance < source_distance) then
+						source, source_distance = item, distance
+					end
+				end
+			end
+			local target
+			-- Only enrichments that can be within the required clearance of a cluster hex matter.
+			local nearby = {}
+			local reach = radius + math.max(OASIS_ANOMALY_MIN_HEX_DISTANCE, minimum_enrichment)
+			for _, other in ipairs(enrichments) do
+				local distance = AxialHexDistance(other.q, other.r, cluster.q, cluster.r)
+				if distance and distance <= reach then nearby[#nearby + 1] = other end
+			end
+			if source then
+				local order = {}
+				for i = 1, #offsets do order[i] = i end
+				for i = #order, 2, -1 do
+					local j = RandInt(i) + 1
+					order[i], order[j] = order[j], order[i]
+				end
+				for _, offset_index in ipairs(order) do
+					local offset = offsets[offset_index]
+					local q, r = cluster.q + offset.dq, cluster.r + offset.dr
+					-- Neighbouring clusters' areas can overlap. The census assigns each anomaly to
+					-- its nearest cluster (lowest index on a tie), so a spot nearer another cluster
+					-- would count against that cluster's slots (23S112W: cluster 1's anomaly landed
+					-- 6 hexes from slotless cluster 6). Keep only spots this cluster owns.
+					local clear = nearest_cluster(q, r) == cluster
+					for _, other in ipairs(clear and nearby or {}) do
+						if other.marker ~= source.marker then
+							local distance = AxialHexDistance(q, r, other.q, other.r)
+							local required = IsAnomalyMarker(other.marker)
+								and OASIS_ANOMALY_MIN_HEX_DISTANCE or minimum_enrichment
+							if distance and distance < required then clear = false; break end
+						end
+					end
+					if clear then
+						local ok_world, x, y = pcall(hex_to_world, q, r)
+						if ok_world and type(x) == "number" and type(y) == "number" then
+							local pt = point_fn(x, y)
+							local can_receive = CanReceiveDeposit(map, pt, validation_context, false)
+							local sector = can_receive and SectorAtPoint(map, x, y) or nil
+							if sector and type(sector.RegisterDeposit) == "function" then
+								target = { q = q, r = r, x = x, y = y, pt = pt, sector = sector }
+								break
+							end
+						end
+					end
+				end
+			end
+			if not target then
+				stats.unfilled = stats.unfilled + 1
+			else
+				local marker = source.marker
+				local old_sector = SectorAtPoint(map, ObjectPos(marker):xy())
+				if old_sector and type(old_sector.UnregisterDeposit) == "function" then
+					pcall(old_sector.UnregisterDeposit, old_sector, marker)
+				else
+					UnregisterNativeMarker(map, marker)
+				end
+				local pt = target.pt
+				if type(pt.SetTerrainZ) == "function" then
+					local ok_z, snapped = pcall(pt.SetTerrainZ, pt, map)
+					if ok_z and snapped then pt = snapped end
+				end
+				local move_ok, move_error = pcall(marker.SetPos, marker, pt)
+				if not move_ok then
+					stats.error = "oasis anomaly SetPos failed: " .. tostring(move_error)
+					return false, stats
+				end
+				local register_ok, register_error = pcall(target.sector.RegisterDeposit, target.sector, marker)
+				if not register_ok then
+					stats.error = "oasis anomaly sector registration failed: " .. tostring(register_error)
+					return false, stats
+				end
+				marker.is_placed = false
+				marker.placed_obj = false
+				SetRevealedState(marker, false)
+				if SectorIsScanned(target.sector) then
+					local reveal = Global("RevealDeposits")
+					if type(reveal) ~= "function" then
+						stats.error = "RevealDeposits unavailable for scanned oasis sector"
+						return false, stats
+					end
+					local reveal_ok, reveal_error = pcall(reveal, { marker })
+					if not reveal_ok then
+						stats.error = "oasis anomaly reveal failed: " .. tostring(reveal_error)
+						return false, stats
+					end
+				end
+				marker.SuperBigMapEdgeRedistributed = true
+				marker.SuperBigMapOuterRingRedistributed = true
+				marker.SuperBigMapOasisClusterAnomaly = true
+				marker.SuperBigMapResourceClusterIndex = cluster.index
+				local pad = pads[cluster.index]
+				if type(pad) == "table" then
+					pad.SuperBigMapClusterAnomalyTopUps = math.max(0,
+						math.floor(tonumber(pad.SuperBigMapClusterAnomalyTopUps) or 0)) + 1
+				end
+				source.q, source.r, source.cluster = target.q, target.r, cluster
+				for _, other in ipairs(enrichments) do
+					if other.marker == marker then other.q, other.r = target.q, target.r end
+				end
+				cluster.held = cluster.held + 1
+				stats.moved = stats.moved + 1
+			end
+		end
+	end
+	return true, stats
+end
+
+-- A failed random search is not proof that a crowded surface has no legal slots.
+-- Enumerate the finite axial lattice only after that search is exhausted. Four
+-- projected corners bound every hex centre in the rectangular placement area;
+-- the world-space test removes the extra corners of that axial bounding box.
+-- The caller retains the existing family/cluster predicate, and every accepted
+-- hex still passes the ordinary terrain, passability and obstruction validator.
+function DepositRules.BuildHexCircleExclusions(circles)
+	-- Intersect each immutable repulsion disk with axial grid lines. Merged integer
+	-- intervals skip only blocked centres; all remaining positions retain the full
+	-- live validator. HexToWorld supplies the actual lattice origin and basis.
+	local to_hex, to_world, point_fn = Global("WorldToHex"), Global("HexToWorld"), Global("point")
+	local ox, oy = to_world(0, 0)
+	local rx, ry = to_world(0, 1)
+	local vx, vy = rx - ox + 0.0, ry - oy + 0.0
+	local length_sq = vx * vx + vy * vy
+	assert(length_sq > 0, "invalid axial lattice basis")
+	local rows = {}
+	for _, disk in ipairs(circles) do
+		local radius, first_q, last_q = disk.radius
+		for _, x in ipairs({disk.x - radius, disk.x + radius}) do
+			for _, y in ipairs({disk.y - radius, disk.y + radius}) do
+				local q = to_hex(point_fn(x, y))
+				first_q, last_q = math.min(first_q or q, q), math.max(last_q or q, q)
+			end
+		end
+		local radius_sq = radius * (radius + 0.0)
+		for q = math.floor(first_q) - 1, math.ceil(last_q) + 1 do
+			local x, y = to_world(q, 0)
+			local dx, dy = x - disk.x, y - disk.y
+			local dot = dx * vx + dy * vy
+			local discriminant = dot * dot - length_sq * (dx * dx + dy * dy - radius_sq)
+			if discriminant >= 0 then
+				local root = math.sqrt(discriminant)
+				local first = math.ceil((-dot - root) / length_sq)
+				local last = math.floor((-dot + root) / length_sq)
+				local function inside(r)
+					local px, py = to_world(q, r)
+					local ex, ey = px - disk.x, py - disk.y
+					return ex * ex + ey * ey <= radius_sq
+				end
+				-- Floating roots may round at an integer boundary. Native-coordinate
+				-- checks ensure that a legal boundary centre is never excluded.
+				while first <= last and not inside(first) do first = first + 1 end
+				while first <= last and not inside(last) do last = last - 1 end
+				if first <= last then
+					local row = rows[q] or {}; rows[q] = row
+					row[#row + 1] = {first, last}
+				end
+			end
+		end
+	end
+	for q, row in pairs(rows) do
+		table.sort(row, function(a, b) return a[1] < b[1] end)
+		local merged = {}
+		for _, interval in ipairs(row) do
+			local tail = merged[#merged]
+			if tail and interval[1] <= tail[2] + 1 then tail[2] = math.max(tail[2], interval[2])
+			else merged[#merged + 1] = interval end
+		end
+		rows[q] = merged
+	end
+	return rows
+end
+
+function DepositRules.BuildSurfaceResidualHexCandidates(map, context, bounds, accept, exclusions)
+	local candidates = {}
+	local stats = { visited = 0, terrain_checks = 0, accepted = 0, repulsion_skipped = 0 }
+	if IsUndergroundMap(map) then return candidates, stats end
+	local to_hex, to_world, point_fn = Global("WorldToHex"), Global("HexToWorld"), Global("point")
+	assert(type(to_hex) == "function" and type(to_world) == "function"
+		and type(point_fn) == "function", "surface residual hex geometry unavailable")
+	local q0, q1, r0, r1
+	for _, x in ipairs({ bounds.x0, bounds.x1 }) do
+		for _, y in ipairs({ bounds.y0, bounds.y1 }) do
+			local q, r = to_hex(point_fn(x, y))
+			assert(type(q) == "number" and type(r) == "number", "surface residual hex bounds invalid")
+			q0, q1 = math.min(q0 or q, q), math.max(q1 or q, q)
+			r0, r1 = math.min(r0 or r, r), math.max(r1 or r, r)
+		end
+	end
+	for q = math.floor(q0) - 1, math.ceil(q1) + 1 do
+		local row, interval_n = exclusions and exclusions[q], 1
+		local r, last_r = math.floor(r0) - 1, math.ceil(r1) + 1
+		while r <= last_r do
+			while row and row[interval_n] and row[interval_n][2] < r do interval_n = interval_n + 1 end
+			local interval = row and row[interval_n]
+			if interval and interval[1] <= r then
+				local next_r = math.min(last_r, interval[2]) + 1
+				stats.repulsion_skipped = stats.repulsion_skipped + next_r - r
+				r = next_r
+			else
+			local x, y = to_world(q, r)
+			if x >= bounds.x0 and x < bounds.x1 and y >= bounds.y0 and y < bounds.y1 then
+				stats.visited = stats.visited + 1
+				local pt = point_fn(x, y)
+				-- The native buildability grid rejects most mountain/void hexes.
+				-- Check this cheap member of the same conjunction before the Lua
+				-- repulsion search; CanReceiveDeposit still verifies every survivor.
+				if IsBuildableAt(map, pt, true, context) then
+				local sector = SectorAtPoint(map, x, y)
+				if sector and not SectorIsScanned(sector) then
+					local c = { x = x, y = y, q = q, r = r, sector = sector,
+						_sbm_repulsion_hex = tostring(q) .. ":" .. tostring(r) }
+					if accept(c) then
+						stats.terrain_checks = stats.terrain_checks + 1
+						local valid, passable, flatness, buildable, _, _, unobstructed =
+							CanReceiveDeposit(map, pt, context)
+						if valid then
+							c.passable, c.flatness, c.buildable, c.unobstructed = passable, flatness, buildable, unobstructed
+							c._sbm_terrain_valid = true
+							c.valley_score, c.mountain_base_rise, c.mountain_base_higher_samples =
+								ValleyScore(map, point_fn(x, y))
+							c.mountain_base = IsMountainBaseRelief(c.valley_score, c.mountain_base_rise, c.mountain_base_higher_samples)
+							candidates[#candidates + 1] = c
+						end
+					end
+				end
+				end
+			end
+			r = r + 1
+			end
+		end
+	end
+	stats.accepted = #candidates
+	return candidates, stats
+end
+
 function DepositRules.TopUpAnomalies(map)
-	SeedDeterministicPlacement(map, "anomalies")
 	if cfg().TOPUP_ANOMALIES ~= true then return end
 	if not ExpansionAdditionStagesReady("anomaly top-up") then return end
 	map = map or Global("CurrentMap")
+	SeedDeterministicPlacement(map, "anomalies")
 	SetEnrichmentTopUpStatus(map, "anomalies", false, 0)
 	local point = Global("point")
 	local clone_fn = SuperBigMap.ObjectClone and SuperBigMap.ObjectClone.CloneObjectAtOffset
@@ -6460,7 +6943,7 @@ function DepositRules.TopUpAnomalies(map)
 	end
 	-- Markers remain as the authoritative backing records after an anomaly is spawned;
 	-- counting live SubsurfaceAnomaly objects too would double-count revealed markers.
-	-- Targets use only original generator output; current counts include prior top-ups so a
+	-- Targets include exact native requests; current counts include prior top-ups so a
 	-- repeated call remains a no-op.
 	local templates, standard_templates, standard_templates_by_kind = {}, {}, {}
 	local current_by_kind, current_standard_by_kind = {}, {}
@@ -6484,21 +6967,26 @@ function DepositRules.TopUpAnomalies(map)
 			source_by_kind[kind] = (source_by_kind[kind] or 0) + 1
 		end
 	end)
-	local target_by_kind, target_keys = {}, {}
-	-- This is also the authoritative surface top-up category filter. Do not broaden it to
-	-- breakthrough/other: those are finite-pool or unique families rather than density top-ups.
-	local scalable_kind = { complete = true, unlock = true, sequence = true }
-	for kind, current_count in pairs(current_by_kind) do
-		-- Breakthroughs are capped and pruned by City:InitBreakThroughAnomalies;
-		-- `other` includes unique underground/cave content. Preserve both exactly.
-		if scalable_kind[kind] then
-			local standard_current = current_standard_by_kind[kind] or 0
-			local special_current = math.max(0, current_count - standard_current)
-			target_by_kind[kind] = special_current
-				+ math.floor((source_standard_by_kind[kind] or 0) * area_factor + 0.5)
-		else
-			target_by_kind[kind] = current_count
+	DepositRules.SortNativeTemplates(templates)
+	DepositRules.SortNativeTemplates(standard_templates)
+	for _, list in pairs(standard_templates_by_kind) do DepositRules.SortNativeTemplates(list) end
+	local requested = map.SuperBigMapRequestedAnomalies
+	local target_by_kind = SuperBigMap.AnomalyQuota.Targets(requested,
+		source_standard_by_kind, current_by_kind, current_standard_by_kind, area_factor)
+	local target_keys = {}
+	-- If a crowded source placed no ordinary anomalies at all, construct a
+	-- standard marker at an already validated candidate instead of requiring
+	-- a donor. Never clone unique/special underground anomaly subclasses.
+	local function create_anomaly(template, x, y)
+		if template then
+			local pos = ObjectPos(template)
+			if not (pos and type(pos.xy) == "function") then return nil end
+			local tx, ty = pos:xy()
+			return clone_fn(map, template, point(x - tx, y - ty, 0))
 		end
+		local place = Global("PlaceObject")
+		if type(place) ~= "function" then return nil end
+		return place("SubsurfaceAnomalyMarker", { depth_layer = 1 }, map, nil, point(x, y))
 	end
 	-- Build the engine-configured Event scenario pool. Prefer scenarios not already
 	-- assigned to native markers; once exhausted, reuse is allowed just as vanilla's
@@ -6550,21 +7038,31 @@ function DepositRules.TopUpAnomalies(map)
 		end
 		return nil, nil
 	end
-	for kind in pairs(target_by_kind) do target_keys[#target_keys + 1] = kind end
-	table.sort(target_keys)
-	local bounded_target_additions, bounded_target_applied =
-		BoundDeferredUndergroundDeficits(map, current_by_kind, target_by_kind, 32)
 	local shortfall = 0
-	for _, kind in ipairs(target_keys) do
-		shortfall = shortfall + math.max(0,
-			(target_by_kind[kind] or 0) - (current_by_kind[kind] or 0))
+	for kind, count in pairs(target_by_kind) do
+		target_keys[#target_keys + 1] = kind
+		shortfall = shortfall + math.max(0, count - (current_by_kind[kind] or 0))
 	end
+	table.sort(target_keys)
 	-- Surface anomaly top-ups are deliberately constrained to the final physical perimeter.
 	-- This is a live-sector policy, not a coordinate or scenario exception.
 	local ring_sectors = math.max(0, math.floor(cfg().TOPUP_ANOMALY_OUTER_RING_SECTORS or 2))
 	local surface_edge_ring = not IsUndergroundMap(map) and ring_sectors > 0
-	local redistribution_stats
-	if shortfall <= 0 or #templates == 0 then
+	local redistribution_stats, oasis_stats
+	local function fill_oasis_clusters()
+		if IsUndergroundMap(map) or surface_edge_ring then return end
+		local fill_ok, fill_error = RunPaused("SuperBigMapOasisClusterAnomalies", function()
+			local ok, fill_stats = FillOasisClusterAnomalies(map)
+			if type(fill_stats) == "table" and type(oasis_stats) == "table" then
+				fill_stats.moved = (fill_stats.moved or 0) + (oasis_stats.moved or 0)
+			end
+			oasis_stats = fill_stats
+			if not ok then error(fill_stats and fill_stats.error or "unknown oasis anomaly failure") end
+		end)
+		if not fill_ok then error("oasis cluster anomaly placement failed: " .. tostring(fill_error)) end
+	end
+	if shortfall <= 0 then
+		fill_oasis_clusters()
 		if surface_edge_ring then
 			local redistribution_ok, redistribution_error = RunPaused(
 				"SuperBigMapOuterRingAnomalyRedistribution", function()
@@ -6578,14 +7076,16 @@ function DepositRules.TopUpAnomalies(map)
 		end
 		SetEnrichmentTopUpStatus(map, "anomalies", shortfall <= 0, shortfall, {
 			area_factor = area_factor, source_counts = CountMapString(source_by_kind),
+		requested_counts = CountMapString(type(requested) == "table" and requested or {}),
 			target_counts = CountMapString(target_by_kind),
 			current_counts = CountMapString(current_by_kind), added_counts = "",
-			bounded_target_additions = bounded_target_additions,
-			bounded_target_applied = bounded_target_applied,
 			outer_ring_redistributed = redistribution_stats and redistribution_stats.moved or 0,
 			outer_ring_placed = redistribution_stats and redistribution_stats.outer_planned or 0,
 			inner_ring_fallback = redistribution_stats and redistribution_stats.inner_fallback or 0,
 			outer_ring_sector_count = redistribution_stats and redistribution_stats.ring_sectors or 0,
+			oasis_cluster_slots = oasis_stats and oasis_stats.slots or 0,
+			oasis_cluster_moved = oasis_stats and oasis_stats.moved or 0,
+			oasis_cluster_unfilled = oasis_stats and oasis_stats.unfilled or 0,
 		})
 		return
 	end
@@ -6621,6 +7121,9 @@ function DepositRules.TopUpAnomalies(map)
 	local density_fallback_added = 0
 	local surface_mountain_base_added = 0
 	local surface_plain_added = 0
+	local surface_on_demand_added = 0
+	local surface_hex_fallback_added, surface_hex_fallback_stats = 0, nil
+	local surface_oasis_capacity_refills = 0
 	local surface_base_preference_fallback_added = 0
 	local surface_mountain_base_quota_shortfall = 0
 	local surface_base_preference_stats
@@ -6667,9 +7170,6 @@ function DepositRules.TopUpAnomalies(map)
 			if #placeholder_sectors ~= expected_ring_sectors or #placeholder_sectors == 0 then
 				error("surface anomaly placeholders cannot resolve the complete outer-ring sector list")
 			end
-			if #standard_templates == 0 then
-				error("surface anomaly placeholder template pool is empty")
-			end
 			for i = #placeholder_sectors, 2, -1 do
 				local j = RandInt(i) + 1
 				placeholder_sectors[i], placeholder_sectors[j] =
@@ -6680,21 +7180,16 @@ function DepositRules.TopUpAnomalies(map)
 				if not needed_kind then error("surface anomaly deficit selection exhausted early") end
 				local kind_templates = standard_templates_by_kind[needed_kind]
 				local template = kind_templates and kind_templates[RandInt(#kind_templates) + 1]
-					or standard_templates[RandInt(#standard_templates) + 1]
+					or (#standard_templates > 0 and standard_templates[RandInt(#standard_templates) + 1])
 				local event_sequence, event_sequence_list
 				if needed_kind == "sequence" then
 					event_sequence, event_sequence_list = take_event_scenario(template)
 					if not event_sequence then error("surface anomaly event scenario pool unavailable") end
 				end
-				local tpos = ObjectPos(template)
-				if not (tpos and type(tpos.xy) == "function") then
-					error("surface anomaly template position unavailable")
-				end
 				local sector = placeholder_sectors[((placement_n - 1) % #placeholder_sectors) + 1]
 				local x = math.floor((sector.area_x0 + sector.area_x1) / 2)
 				local y = math.floor((sector.area_y0 + sector.area_y1) / 2)
-				local tx, ty = tpos:xy()
-				local clone = clone_fn(map, template, point(x - tx, y - ty, 0))
+				local clone = create_anomaly(template, x, y)
 				if not clone or type(clone) ~= "table" then
 					error("surface anomaly placeholder creation failed")
 				end
@@ -6963,7 +7458,14 @@ function DepositRules.TopUpAnomalies(map)
 			local base_cap = math.max(1, math.min(32,
 				math.floor(cfg().TOPUP_ANOMALY_MOUNTAIN_BASE_CANDIDATES_PER_SECTOR or 8)))
 			for _ in pairs(all_sector_keys) do total_sectors = total_sectors + 1 end
-			for _, sector_candidates in pairs(base_by_sector) do
+			-- Visit sectors in key order: pairs() order over string keys differs between processes,
+			-- which reordered this candidate list and made the seeded selector pick different spots
+			-- on identical seeds (61N136W A/B, build 1128).
+			local base_keys = {}
+			for key in pairs(base_by_sector) do base_keys[#base_keys + 1] = key end
+			table.sort(base_keys)
+			for _, base_key in ipairs(base_keys) do
+				local sector_candidates = base_by_sector[base_key]
 				base_sectors = base_sectors + 1
 				table.sort(sector_candidates, function(a, b)
 					if (a.valley_score or 0) ~= (b.valley_score or 0) then
@@ -6991,13 +7493,45 @@ function DepositRules.TopUpAnomalies(map)
 			}
 		end
 		rebuild_surface_candidate_preference()
+		-- Oasis clusters (owner ruling 2026-09-26): whole-map anomaly top-ups keep out of every
+		-- outer resource cluster, so the only anomaly in a cluster is the one FillOasisClusterAnomalies
+		-- moves there and no cluster shows the anomaly badge twice.
+		local oasis_cluster_centers = {}
+		if not underground and not surface_edge_ring then
+			for _, pad in ipairs(type(map.SuperBigMapOuterResourceRocketPads) == "table"
+				and map.SuperBigMapOuterResourceRocketPads or {}) do
+				local cq, cr = pad.cluster_q or pad.q, pad.cluster_r or pad.r
+				if type(cq) == "number" and type(cr) == "number" then
+					oasis_cluster_centers[#oasis_cluster_centers + 1] = { q = cq, r = cr }
+				end
+			end
+		end
+		local oasis_cluster_radius = math.max(1, math.floor(cfg().OUTER_RESOURCE_CLUSTER_RADIUS_HEXES or 12))
+		local function outside_oasis_clusters(candidate)
+			if #oasis_cluster_centers == 0 then return true end
+			local q, r = candidate.q, candidate.r
+			if type(q) ~= "number" or type(r) ~= "number" then
+				local world_to_hex, point_fn = Global("WorldToHex"), Global("point")
+				if type(world_to_hex) ~= "function" or type(point_fn) ~= "function" then return false end
+				local ok
+				ok, q, r = pcall(world_to_hex, point_fn(candidate.x, candidate.y))
+				if not ok or type(q) ~= "number" or type(r) ~= "number" then return false end
+			end
+			for _, center in ipairs(oasis_cluster_centers) do
+				local distance = AxialHexDistance(q, r, center.q, center.r)
+				if distance and distance <= oasis_cluster_radius then return false end
+			end
+			return true
+		end
 		-- Both surface and underground extras use the shared capacity-normalized whole-map selector.
-		local function new_whole_map_selector(label, selector_candidates)
+		local function new_whole_map_selector(label, selector_candidates, shared_loads)
 			selector_candidates = selector_candidates or candidates
 			return not surface_edge_ring
 				and NewSectorBalancedCandidateSelector(map, selector_candidates,
 					label or (underground and "underground anomalies" or "surface anomalies"),
-					function(candidate, profile) return repulsion.CanPlace(candidate, profile) end) or nil
+					function(candidate, profile)
+						return outside_oasis_clusters(candidate) and repulsion.CanPlace(candidate, profile)
+					end, shared_loads) or nil
 		end
 		local mountain_base_selector = not underground and #mountain_base_surface_candidates > 0
 			and new_whole_map_selector("surface anomaly mountain-base quota",
@@ -7006,6 +7540,28 @@ function DepositRules.TopUpAnomalies(map)
 		local whole_map_selector = underground and new_whole_map_selector() or nil
 		local relaxed_whole_map_selector
 		local surface_all_terrain_selector
+		local surface_on_demand_selector, surface_on_demand_sample_limit
+		local surface_hex_selector
+		local function rebuild_surface_hex_selector()
+			local hex_candidates, stats = DepositRules.BuildSurfaceResidualHexCandidates(
+				map, validation_context,
+				{ x0 = lo_x, y0 = lo_y, x1 = lo_x + span_x, y1 = lo_y + span_y },
+				function(candidate)
+					local valid = outside_oasis_clusters(candidate) and repulsion.CanPlace(candidate, anomaly_profile)
+					-- Grid probes must not retain a map-sized cache of rejects.
+					repulsion.ForgetCandidate(candidate)
+					return valid
+				end, repulsion.HexExclusions(anomaly_profile))
+			if surface_hex_fallback_stats then
+				for key, value in pairs(stats) do
+					if type(value) == "number" then
+						stats[key] = value + (tonumber(surface_hex_fallback_stats[key]) or 0)
+					end
+				end
+			end
+			surface_hex_fallback_stats = stats
+			return new_whole_map_selector("surface anomaly residual hex search", hex_candidates)
+		end
 		local function rebuild_whole_map_selectors()
 			whole_map_selector = new_whole_map_selector(nil,
 				underground and candidates or preferred_surface_candidates)
@@ -7015,8 +7571,6 @@ function DepositRules.TopUpAnomalies(map)
 			while selector do
 				local candidate = selector.Take(nil, profile)
 				if not candidate or not defer_candidate_reachability then return candidate end
-				if type(active_underground_enrichment_budget) == "table"
-					and active_underground_enrichment_budget.map == map then return candidate end
 				local reachable, checked = UndergroundCandidateReachable(
 					map, candidate, validation_context)
 				if checked then reachability_checks = reachability_checks + 1 end
@@ -7301,10 +7855,42 @@ function DepositRules.TopUpAnomalies(map)
 					selected_whole_map_selector = c and surface_all_terrain_selector or nil
 					surface_base_preference_fallback = c ~= nil
 				end
+				if not c and not underground and not surface_hex_selector then
+					-- A crowded map (55S11E: 348 metals, 220 unbuildable sectors) can exhaust the
+					-- planned 8-per-sector pool before the density target is met. Only then, sample
+					-- further whole-map spots on demand. Give each residual placement one bounded
+					-- round: successful placements must not consume a shared lifetime budget and
+					-- strand later anomalies (the reported 16N111E save stopped seven short).
+					-- A full round with no legal spot still fails closed. Existing placements and
+					-- all strict terrain/repulsion rules are unchanged.
+					surface_on_demand_sample_limit = candidate_samples + MAX_SAMPLES
+					while not c and candidate_samples < surface_on_demand_sample_limit do
+						local before = #candidates
+						grow_candidate_pool(before + 1, surface_on_demand_sample_limit)
+						if #candidates <= before then break end
+						-- Every earlier candidate was already exhausted with this same
+						-- profile. Obstacles only accumulate, so only the new candidate
+						-- can pass. Preserve the selector's single-candidate random draw
+						-- without rebuilding/scanning the full pool or marker census.
+						surface_on_demand_selector = new_whole_map_selector(
+							"surface anomalies on-demand", {candidates[#candidates]}, {})
+						c = take_reachable_candidate(surface_on_demand_selector, anomaly_profile)
+						selected_whole_map_selector = c and surface_on_demand_selector or nil
+					end
+					if c then surface_on_demand_added = surface_on_demand_added + 1 end
+				end
+				if not c and not underground then
+					if not surface_hex_selector then
+						surface_hex_selector = rebuild_surface_hex_selector()
+					end
+					c = take_reachable_candidate(surface_hex_selector, anomaly_profile)
+					selected_whole_map_selector = c and surface_hex_selector or nil
+					if c then surface_hex_fallback_added = surface_hex_fallback_added + 1 end
+				end
 				if not c and sequential_underground then
 					-- Search only for the underground anomaly currently being placed. Stop
 					-- validating as soon as one strict candidate succeeds.
-					local strict_sample_limit = math.min(MAX_SAMPLES, candidate_samples + 32)
+					local strict_sample_limit = math.min(MAX_SAMPLES, candidate_samples + 128)
 					while not c and candidate_samples < strict_sample_limit do
 						local before = #candidates
 						grow_candidate_pool(before + 1, strict_sample_limit)
@@ -7344,6 +7930,24 @@ function DepositRules.TopUpAnomalies(map)
 						end
 					end
 				end
+				if not c and not underground and not surface_edge_ring then
+					-- Oasis assignments move only existing top-ups, freeing their old
+					-- strict placement slots. An exhausted search predates those moves
+					-- and cannot prove the final layout is full. Rebuild both occupancy
+					-- and candidates after actual movement; stale negative cache entries
+					-- and the old exclusion disks must not survive this boundary. The
+					-- cluster assignment is idempotent, so no movement means no retry.
+					local prior_moves = oasis_stats and oasis_stats.moved or 0
+					fill_oasis_clusters()
+					if (oasis_stats and oasis_stats.moved or 0) > prior_moves then
+						surface_oasis_capacity_refills = surface_oasis_capacity_refills + 1
+						repulsion = NewTopUpRepulsionTracker(map, "anomalies after oasis placement")
+						surface_hex_selector = rebuild_surface_hex_selector()
+						c = take_reachable_candidate(surface_hex_selector, anomaly_profile)
+						selected_whole_map_selector = c and surface_hex_selector or nil
+						if c then surface_hex_fallback_added = surface_hex_fallback_added + 1 end
+					end
+				end
 				if not c then break end
 			end
 			local needed_kind = choose_needed_kind()
@@ -7351,23 +7955,17 @@ function DepositRules.TopUpAnomalies(map)
 			-- FreeTech may have no source marker at all. Any anomaly marker is a
 			-- valid structural template; its reward category is rewritten below.
 			local fallback_templates = standard_templates
-			if #fallback_templates == 0 then break end
 			local template = kind_templates and kind_templates[RandInt(#kind_templates) + 1]
-				or fallback_templates[RandInt(#fallback_templates) + 1]
+				or (#fallback_templates > 0 and fallback_templates[RandInt(#fallback_templates) + 1])
 			local event_sequence, event_sequence_list
 			if needed_kind == "sequence" then
 				event_sequence, event_sequence_list = take_event_scenario(template)
 				if not event_sequence then break end
 			end
-			local tpos = ObjectPos(template)
 			local placement_succeeded = false
-			if tpos and type(tpos.xy) == "function"
-				and RevalidateBoundedUndergroundCandidateAtCommit(
-					map, c, validation_context, tostring(needed_kind or "anomaly")) then
-				local tx, ty = tpos:xy()
-				local clone = clone_fn(map, template, point(c.x - tx, c.y - ty, 0))
+			do
+				local clone = create_anomaly(template, c.x, c.y)
 				if clone and type(clone) == "table" then
-					NoteUndergroundEnrichmentDecision(map, "commit", "anomaly", nil)
 					placement_succeeded = true
 					if selected_whole_map_selector then selected_whole_map_selector.Commit(c) end
 					added = added + 1
@@ -7460,6 +8058,7 @@ function DepositRules.TopUpAnomalies(map)
 		surface_mountain_base_quota_shortfall = math.max(0,
 			surface_mountain_base_target - surface_mountain_base_added)
 	end
+	fill_oasis_clusters()
 	local final_by_kind, remaining_shortfall = {}, 0
 	pcall(map.MapForEach, map, "map", "SubsurfaceAnomalyMarker", function(marker)
 		if not marker then return end
@@ -7471,7 +8070,7 @@ function DepositRules.TopUpAnomalies(map)
 		remaining_shortfall = remaining_shortfall
 			+ math.max(0, (target_by_kind[kind] or 0) - final_count)
 	end
-	local print_fn = (AuditEnabled() or cfg().DEBUG_LOADING_TIMINGS == true)
+	local print_fn = (AuditEnabled() or LoadingDiagnosticsEnabled())
 		and Global("print") or nil
 	if type(print_fn) == "function" then
 		print_fn("[Super Big Map][AnomalyTopUp] source=" .. CountMapString(source_by_kind)
@@ -7493,10 +8092,9 @@ function DepositRules.TopUpAnomalies(map)
 	end
 	SetEnrichmentTopUpStatus(map, "anomalies", remaining_shortfall == 0, remaining_shortfall, {
 		area_factor = area_factor, source_counts = CountMapString(source_by_kind),
+		requested_counts = CountMapString(type(requested) == "table" and requested or {}),
 		target_counts = CountMapString(target_by_kind), final_counts = CountMapString(final_by_kind),
 		added_counts = CountMapString(added_by_kind), added_total = added,
-		bounded_target_additions = bounded_target_additions,
-		bounded_target_applied = bounded_target_applied,
 		underground_density_fallback_added = density_fallback_added,
 		underground_fallback_strategy = fallback_selector_stats and fallback_selector_stats.strategy or "none",
 		underground_fallback_eligible_sectors = fallback_selector_stats
@@ -7524,6 +8122,11 @@ function DepositRules.TopUpAnomalies(map)
 		surface_mountain_base_minimum_percent = surface_mountain_base_percent,
 		surface_mountain_base_quota_shortfall = surface_mountain_base_quota_shortfall,
 		surface_plain_added = surface_plain_added,
+		surface_on_demand_added = surface_on_demand_added,
+		surface_hex_fallback_added = surface_hex_fallback_added,
+		surface_oasis_capacity_refills = surface_oasis_capacity_refills,
+		surface_hex_fallback_visited = surface_hex_fallback_stats and surface_hex_fallback_stats.visited or 0,
+		surface_hex_fallback_candidates = surface_hex_fallback_stats and surface_hex_fallback_stats.accepted or 0,
 		surface_base_preference_fallback_added = surface_base_preference_fallback_added,
 		surface_candidate_sectors = surface_base_preference_stats
 			and surface_base_preference_stats.candidate_sectors or 0,
@@ -7537,6 +8140,9 @@ function DepositRules.TopUpAnomalies(map)
 		outer_ring_placed = redistribution_stats and redistribution_stats.outer_planned or 0,
 		inner_ring_fallback = redistribution_stats and redistribution_stats.inner_fallback or 0,
 		outer_ring_sector_count = redistribution_stats and redistribution_stats.ring_sectors or 0,
+		oasis_cluster_slots = oasis_stats and oasis_stats.slots or 0,
+		oasis_cluster_moved = oasis_stats and oasis_stats.moved or 0,
+		oasis_cluster_unfilled = oasis_stats and oasis_stats.unfilled or 0,
 		candidate_pool_size = candidate_pool_size,
 		candidate_samples = candidate_samples_total,
 		sequential_placement = sequential_underground,
@@ -7753,7 +8359,7 @@ RedistributeOuterRingTopUpAnomalies = function(map, ring_sectors)
 	-- the verbose formatter performed this sort as a side effect only while logging was active.
 	table.sort(moving, function(a, b) return a.id < b.id end)
 	local include_positions = AuditEnabled()
-	local print_fn = (AuditEnabled() or cfg().DEBUG_LOADING_TIMINGS == true)
+	local print_fn = (AuditEnabled() or LoadingDiagnosticsEnabled())
 		and Global("print") or nil
 	if type(print_fn) == "function" then
 		print_fn("[Super Big Map][OuterRingTopUpAnomalies] BEFORE count=" .. tostring(#moving)
@@ -7785,22 +8391,6 @@ RedistributeOuterRingTopUpAnomalies = function(map, ring_sectors)
 	local MIN_ENRICHMENT_HEX_DISTANCE = TopUpEnrichmentMinimumHexDistance()
 	local enrichment_spacing = NewTopUpRepulsionTracker(
 		map, "outer-ring anomaly enrichment spacing", ignored)
-	-- The coalesced path reserves the two outer passage pads BEFORE anomaly/effect selection,
-	-- and AuditTopUpVanillaRepulsion then requires MIN_ENRICHMENT_HEX_DISTANCE clearance between
-	-- every pad and every enrichment. Nothing ever seeded the pads into this tracker, so
-	-- placement was blind to them: a SubsurfaceAnomalyMarker could land 2 hexes from a pad and
-	-- fail the audit after the fact, aborting generation. Seed each pad centre as a non-surface
-	-- footprint - the audit's own description of a passage - so placement and audit agree. In
-	-- the non-coalesced path the pads do not exist yet and this loop is a no-op.
-	local seeded_passage_pads = 0
-	for _, pad in ipairs(type(map.SuperBigMapOuterPassagePads) == "table"
-		and map.SuperBigMapOuterPassagePads or {}) do
-		if type(pad) == "table" and type(pad.x) == "number" and type(pad.y) == "number"
-			and enrichment_spacing.ReserveHex(pad.x, pad.y, nil) then
-			seeded_passage_pads = seeded_passage_pads + 1
-		end
-	end
-	map.SuperBigMapSeededPassagePadObstacles = seeded_passage_pads
 	-- The outer perimeter is mostly cliffs/void on stretched maps. Before this filter, sequential
 	-- placement still spent 128 complete Lua terrain/obstruction probes in every one of the 204
 	-- perimeter sectors merely to prove that most sectors contained no buildable hex at all. Ask the
@@ -8458,10 +9048,43 @@ local function VerifiedMountainRocketPadAt(map, x, y)
 	return nil
 end
 
+-- DEMAND_DRIVEN_EFFECT_CANDIDATE_BEGIN
+-- Ask the caller for one fully validated candidate at a time. The callback owns
+-- the private RNG draw and all terrain/placement checks; this helper owns the
+-- finite attempt budget and stops immediately when a selector can consume the
+-- newly published candidate.
+function DepositRules.TakeNextDemandDrivenEffectCandidate(options)
+	options = type(options) == "table" and options or {}
+	local maximum_samples = math.max(0, math.floor(tonumber(options.maximum_samples) or 0))
+	local sample = options.sample
+	local rebuild = options.rebuild
+	local take = options.take
+	local stats = { attempted = 0, rejected = 0, accepted = 0, exhausted = false }
+	if type(sample) ~= "function" or type(rebuild) ~= "function" or type(take) ~= "function" then
+		stats.exhausted = true
+		return nil, nil, stats
+	end
+	while stats.attempted < maximum_samples do
+		stats.attempted = stats.attempted + 1
+		if sample() == true then
+			rebuild()
+			local candidate, owner = take()
+			if candidate then
+				stats.accepted = 1
+				return candidate, owner, stats
+			end
+		end
+		stats.rejected = stats.rejected + 1
+	end
+	stats.exhausted = true
+	return nil, nil, stats
+end
+-- DEMAND_DRIVEN_EFFECT_CANDIDATE_END
+
 function DepositRules.TopUpEffectDeposits(map)
-	SeedDeterministicPlacement(map, "effects")
 	if not ExpansionAdditionStagesReady("effect top-up") then return end
 	map = map or Global("CurrentMap")
+	SeedDeterministicPlacement(map, "effects")
 	SetEnrichmentTopUpStatus(map, "effects", false, 0)
 	local point = Global("point")
 	local clone_fn = SuperBigMap.ObjectClone and SuperBigMap.ObjectClone.CloneObjectAtOffset
@@ -8508,6 +9131,7 @@ function DepositRules.TopUpEffectDeposits(map)
 	local target_by_type = {}
 	local source_by_type = {}
 	for deposit_type, templates in pairs(templates_by_type) do
+		DepositRules.SortNativeTemplates(templates)
 		if #templates > 0 then
 			types[#types + 1] = deposit_type
 			source_by_type[deposit_type] = #templates
@@ -8517,20 +9141,11 @@ function DepositRules.TopUpEffectDeposits(map)
 		end
 	end
 	table.sort(types)
-	local bounded_target_additions, bounded_target_applied =
-		BoundDeferredUndergroundDeficits(map, current_by_type, target_by_type, 16)
-	total_shortfall = 0
-	for _, deposit_type in ipairs(types) do
-		total_shortfall = total_shortfall + math.max(0,
-			(target_by_type[deposit_type] or 0) - (current_by_type[deposit_type] or 0))
-	end
 	if total_shortfall <= 0 then
 		SetEnrichmentTopUpStatus(map, "effects", true, 0, {
 			area_factor = area_factor, source_counts = CountMapString(source_by_type),
 			target_counts = CountMapString(target_by_type),
 			current_counts = CountMapString(current_by_type), added_counts = "",
-			bounded_target_additions = bounded_target_additions,
-			bounded_target_applied = bounded_target_applied,
 		})
 		return
 	end
@@ -8580,20 +9195,26 @@ function DepositRules.TopUpEffectDeposits(map)
 		return not IsInFinalOuterSectorRing(map, x, y, surface_exclusion_ring_sectors,
 			sector, surface_exclusion_ring_context)
 	end
-	local sequential_underground = underground
-		and cfg().OPTIMIZE_TOPUP_PLACEMENT_POOLS == true
+	local sequential_placement = cfg().OPTIMIZE_TOPUP_PLACEMENT_POOLS == true
+	local sequential_surface = sequential_placement and not underground
+	local sequential_underground = sequential_placement and underground
 	local defer_candidate_reachability = underground
 		and cfg().OPTIMIZE_UNDERGROUND_DEFER_CANDIDATE_REACHABILITY == true
 	local reachability_checks, reachability_rejections = 0, 0
 	local wall_free_density_suite = underground
 		and rubble_wall_suite_token_by_map[map] ~= nil
+	local oasis_bonus_placed, oasis_bonus_unfilled, oasis_bonus_by_type = 0, 0, {}
 	RunPaused("SuperBigMapEffectDepositTopUp", function()
 		local repulsion = NewTopUpRepulsionTracker(map, "effects")
 		local candidates, mountain_pad_candidates, mountain_pad_hexes = {}, {}, {}
 		local MAX_SAMPLES, MAX_POOL = 6000, 2500
-		local target_pool = sequential_underground and 0
-			or math.min(MAX_POOL, math.max(512, total_shortfall * 32))
+		local target_pool = sequential_placement and 0
+			or math.min(MAX_POOL, total_shortfall * 32)
 		local candidate_samples = 0
+		local candidate_static_validations = 0
+		local candidate_cache_reuses = 0
+		local candidate_rejections = 0
+		local candidate_accepted = 0
 		-- Give verified pads one exact candidate each.  They remain subject to normal terrain,
 		-- obstruction, scan-gate, and vanilla effect-family repulsion checks.  No resource marker or
 		-- pad coordinate is moved, and the general pool skips the same hex to prevent duplicates.
@@ -8627,7 +9248,7 @@ function DepositRules.TopUpEffectDeposits(map)
 		local cached = CachedTopUpCandidates(map)
 		if cached then
 			for _, c in ipairs(cached) do
-				if not sequential_underground and #candidates >= target_pool then break end
+				if not sequential_placement and #candidates >= target_pool then break end
 				if not c.used then
 					local candidate_key = type(c.q) == "number" and type(c.r) == "number"
 						and (tostring(c.q) .. ":" .. tostring(c.r)) or nil
@@ -8644,6 +9265,7 @@ function DepositRules.TopUpEffectDeposits(map)
 							or CanReceiveDeposit(map, pt, validation_context,
 								defer_candidate_reachability) then
 							candidates[#candidates + 1] = c
+							candidate_cache_reuses = candidate_cache_reuses + 1
 						end
 					end
 				end
@@ -8668,6 +9290,7 @@ function DepositRules.TopUpEffectDeposits(map)
 				surface_ring_sample_rejected = surface_ring_sample_rejected + 1
 			elseif sector and (underground or not SectorIsScanned(sector)) then
 				local pt = point(x, y)
+				candidate_static_validations = candidate_static_validations + 1
 				local can_receive, _, _, _, q, r = CanReceiveDeposit(
 					map, pt, validation_context, defer_candidate_reachability)
 				if can_receive and (not underground or ReserveUndergroundTopUpHex(map, q, r)) then
@@ -8687,7 +9310,7 @@ function DepositRules.TopUpEffectDeposits(map)
 			end
 			return #candidates
 		end
-		local need_fresh = not sequential_underground and #candidates < target_pool
+		local need_fresh = not sequential_placement and #candidates < target_pool
 		for _ = 1, need_fresh and MAX_SAMPLES or 0 do
 			if #candidates >= target_pool then break end
 			sample_fresh_candidate()
@@ -8715,8 +9338,6 @@ function DepositRules.TopUpEffectDeposits(map)
 			while active do
 				local candidate = active.Take(nil, profile)
 				if not candidate or not defer_candidate_reachability then return candidate end
-				if type(active_underground_enrichment_budget) == "table"
-					and active_underground_enrichment_budget.map == map then return candidate end
 				local reachable, checked = UndergroundCandidateReachable(
 					map, candidate, validation_context)
 				if checked then reachability_checks = reachability_checks + 1 end
@@ -8730,6 +9351,166 @@ function DepositRules.TopUpEffectDeposits(map)
 			mountain_pad_selector = new_mountain_pad_selector()
 			relaxed_selector = nil
 		end
+		local function take_strict_effect_candidate()
+			local c = take_reachable_candidate(mountain_pad_selector, effect_profile)
+			local active = c and mountain_pad_selector or nil
+			if not c then
+				c = take_reachable_candidate(selector, effect_profile)
+				active = c and selector or nil
+			end
+			return c, active
+		end
+		local function sample_surface_demand_candidate()
+			local before = #candidates
+			sample_fresh_candidate()
+			if #candidates <= before then return false end
+			local candidate = candidates[#candidates]
+			if not repulsion.CanPlace(candidate, effect_profile) then
+				candidates[#candidates] = nil
+				return false
+			end
+			return true
+		end
+		-- Owner ruling 2026-09-26, "oasis" clusters: clusters planned with a dome bonus receive one
+		-- vista or research site inside the cluster, from this same top-up budget (totals do not
+		-- change). It must be a valid, unscanned deposit hex clear of every enrichment by the minimum
+		-- clearance, and keep vanilla effect repulsion from everything except its own cluster's
+		-- members, which are exempt from vanilla repulsion like the cluster deposits.
+		if not underground then
+			local world_to_hex, hex_to_world = Global("WorldToHex"), Global("HexToWorld")
+			local radius = math.max(1, math.floor(cfg().OUTER_RESOURCE_CLUSTER_RADIUS_HEXES or 12))
+			local minimum_enrichment = TopUpEnrichmentMinimumHexDistance()
+			local bonus_types = {}
+			for _, deposit_type in ipairs(cfg().OUTER_RESOURCE_CLUSTER_DOME_BONUS_TYPES or {}) do
+				if templates_by_type[deposit_type] and #templates_by_type[deposit_type] > 0 then
+					bonus_types[#bonus_types + 1] = deposit_type
+				end
+			end
+			local enrichments = {}
+			local function hex_of(obj)
+				local pos = obj and ObjectPos(obj)
+				if not (pos and type(pos.xy) == "function") or type(world_to_hex) ~= "function" then return nil end
+				local ok, q, r = pcall(world_to_hex, pos)
+				if ok and type(q) == "number" and type(r) == "number" then return q, r end
+				return nil
+			end
+			for _, class in ipairs({ "SubsurfaceDepositMarker", "SurfaceDepositMarker", "TerrainDepositMarker",
+				"EffectDepositMarker", "SubsurfaceAnomalyMarker" }) do
+				pcall(map.MapForEach, map, "map", class, function(marker)
+					local q, r = hex_of(marker)
+					if q then enrichments[#enrichments + 1] = { marker = marker, q = q, r = r } end
+				end)
+			end
+			local offsets = DepositRules.BuildDirectSeededClusterOffsets(radius)
+			for pad_index, pad in ipairs(type(map.SuperBigMapOuterResourceRocketPads) == "table"
+				and map.SuperBigMapOuterResourceRocketPads or {}) do
+				local cq, cr = pad.cluster_q or pad.q, pad.cluster_r or pad.r
+				if pad.dome_bonus == true and type(cq) == "number" and type(cr) == "number"
+					and type(hex_to_world) == "function" and #bonus_types > 0 then
+					local deposit_type
+					local best_use, best_tie
+					for _, candidate_type in ipairs(bonus_types) do
+						local remaining = (target_by_type[candidate_type] or 0)
+							- (current_by_type[candidate_type] or 0) - (added_by_type[candidate_type] or 0)
+						if remaining > 0 then
+							local use, tie = oasis_bonus_by_type[candidate_type] or 0, RandInt(1000000)
+							if not best_use or use < best_use or (use == best_use and tie < best_tie) then
+								deposit_type, best_use, best_tie = candidate_type, use, tie
+							end
+						end
+					end
+					local ignored, nearby = {}, {}
+					local reach = radius + minimum_enrichment
+					for _, other in ipairs(enrichments) do
+						local distance = AxialHexDistance(other.q, other.r, cq, cr)
+						if distance and distance <= reach then
+							nearby[#nearby + 1] = other
+							if distance <= radius and (other.marker.SuperBigMapOuterRingResourceQuotaTopUp == true
+								or other.marker.SuperBigMapOasisClusterAnomaly == true) then
+								ignored[other.marker] = true
+							end
+						end
+					end
+					local chosen
+					if deposit_type then
+						local bonus_repulsion = NewTopUpRepulsionTracker(map, "oasis dome bonus", ignored)
+						local order = {}
+						for i = 1, #offsets do order[i] = i end
+						for i = #order, 2, -1 do
+							local j = RandInt(i) + 1
+							order[i], order[j] = order[j], order[i]
+						end
+						for _, offset_index in ipairs(order) do
+							local q, r = cq + offsets[offset_index].dq, cr + offsets[offset_index].dr
+							-- As for oasis anomalies: a spot nearer another cluster belongs to it.
+							local clear = DepositRules.NearestClusterPadIndex(
+								map.SuperBigMapOuterResourceRocketPads, q, r, radius) == pad_index
+							for _, other in ipairs(clear and nearby or {}) do
+								local distance = AxialHexDistance(q, r, other.q, other.r)
+								if distance and distance < minimum_enrichment then clear = false; break end
+							end
+							if clear then
+								local ok_world, x, y = pcall(hex_to_world, q, r)
+								if ok_world and type(x) == "number" and type(y) == "number" then
+									local pt = point(x, y)
+									local sector = SectorAtPoint(map, x, y)
+									if sector and not SectorIsScanned(sector)
+										and CanReceiveDeposit(map, pt, validation_context, false) then
+										local key = tostring(q) .. ":" .. tostring(r)
+										local candidate = {
+											x = x, y = y, q = q, r = r, sector = sector, sector_id = sector.id,
+											terrain_type = TerrainTypeAt(map, pt, validation_context) or -1,
+											_sbm_terrain_valid = true, _sbm_repulsion_hex = key,
+										}
+										if bonus_repulsion.CanPlace(candidate, effect_profile) then
+											chosen = candidate
+											break
+										end
+									end
+								end
+							end
+						end
+					end
+					local templates = deposit_type and templates_by_type[deposit_type]
+					local template = chosen and templates[RandInt(#templates) + 1]
+					local tpos = template and ObjectPos(template)
+					local clone
+					if tpos and type(tpos.xy) == "function" then
+						local tx, ty = tpos:xy()
+						clone = clone_fn(map, template, point(chosen.x - tx, chosen.y - ty, 0))
+					end
+					if clone and type(clone) == "table" then
+						clone.SuperBigMapEffectTopUp = true
+						clone.SuperBigMapEffectTopUpType = deposit_type
+						clone.SuperBigMapClusterDomeBonus = true
+						clone.SuperBigMapResourceClusterIndex = pad_index
+						added_by_type[deposit_type] = (added_by_type[deposit_type] or 0) + 1
+						oasis_bonus_by_type[deposit_type] = (oasis_bonus_by_type[deposit_type] or 0) + 1
+						oasis_bonus_placed = oasis_bonus_placed + 1
+						if type(clone.SetPos) == "function" then
+							local pt = point(chosen.x, chosen.y)
+							if type(pt.SetTerrainZ) == "function" then
+								local ok, snapped = pcall(pt.SetTerrainZ, pt, map)
+								if ok and snapped then pt = snapped end
+							end
+							pcall(clone.SetPos, clone, pt)
+						end
+						repulsion.Commit(chosen, effect_profile, clone)
+						clone.is_placed = false
+						clone.placed_obj = false
+						SetRevealedState(clone, false)
+						if type(chosen.sector.RegisterDeposit) == "function" then
+							pcall(chosen.sector.RegisterDeposit, chosen.sector, clone)
+						end
+						enrichments[#enrichments + 1] = { marker = clone, q = chosen.q, r = chosen.r }
+						pad.SuperBigMapClusterEffectTopUps = math.max(0,
+							math.floor(tonumber(pad.SuperBigMapClusterEffectTopUps) or 0)) + 1
+					else
+						oasis_bonus_unfilled = oasis_bonus_unfilled + 1
+					end
+				end
+			end
+		end
 		for _, deposit_type in ipairs(types) do
 			local templates = templates_by_type[deposit_type]
 			local shortfall = math.max(0,
@@ -8737,15 +9518,22 @@ function DepositRules.TopUpEffectDeposits(map)
 			-- Continue after a failed clone. Take consumes one candidate, so this loop is
 			-- bounded by the validated pool even when every clone attempt fails.
 			while (added_by_type[deposit_type] or 0) < shortfall do
-				local c = take_reachable_candidate(mountain_pad_selector, effect_profile)
-				local active_selector = c and mountain_pad_selector or nil
-				if not c then
-					c = take_reachable_candidate(selector, effect_profile)
-					active_selector = c and selector or nil
-				end
+				local c, active_selector = take_strict_effect_candidate()
 				local density_fallback = false
+				if not c and sequential_surface then
+					local demand_stats
+					c, active_selector, demand_stats =
+						DepositRules.TakeNextDemandDrivenEffectCandidate({
+							maximum_samples = math.max(0, MAX_SAMPLES - candidate_samples),
+							sample = sample_surface_demand_candidate,
+							rebuild = rebuild_effect_selectors,
+							take = take_strict_effect_candidate,
+						})
+					candidate_rejections = candidate_rejections
+						+ (demand_stats and demand_stats.rejected or 0)
+				end
 				if not c and sequential_underground then
-					local strict_sample_limit = math.min(MAX_SAMPLES, candidate_samples + 32)
+					local strict_sample_limit = math.min(MAX_SAMPLES, candidate_samples + 128)
 					while not c and candidate_samples < strict_sample_limit do
 						local before = #candidates
 						sample_fresh_candidate()
@@ -8787,13 +9575,13 @@ function DepositRules.TopUpEffectDeposits(map)
 				if not c then break end
 				local template = templates[RandInt(#templates) + 1]
 				local tpos = ObjectPos(template)
-				if tpos and type(tpos.xy) == "function"
-					and RevalidateBoundedUndergroundCandidateAtCommit(
-						map, c, validation_context, tostring(deposit_type or "effect")) then
+				if tpos and type(tpos.xy) == "function" then
 					local tx, ty = tpos:xy()
 					local clone = clone_fn(map, template, point(c.x - tx, c.y - ty, 0))
 					if clone and type(clone) == "table" then
-						NoteUndergroundEnrichmentDecision(map, "commit", "effect", nil)
+						if sequential_surface then
+							candidate_accepted = candidate_accepted + 1
+						end
 						active_selector.Commit(c)
 						clone.SuperBigMapEffectTopUp = true
 						clone.SuperBigMapEffectTopUpType = deposit_type
@@ -8849,6 +9637,16 @@ function DepositRules.TopUpEffectDeposits(map)
 			if (stats.selected or 0) > 0 then fallback_selector_stats = stats end
 		end
 		candidate_pool_size, candidate_samples_total = #candidates, candidate_samples
+		if not sequential_surface then
+			candidate_rejections = math.max(0, candidate_samples - candidate_accepted)
+		end
+		map.SuperBigMapSurfaceEffectDemandStats = {
+			attempted = candidate_samples,
+			static_validations = candidate_static_validations,
+			cache_reuses = candidate_cache_reuses,
+			rejected = candidate_rejections,
+			accepted = candidate_accepted,
+		}
 	end)
 	local final_by_type, remaining_shortfall = {}, 0
 	pcall(map.MapForEach, map, "map", "EffectDepositMarker", function(marker)
@@ -8866,8 +9664,9 @@ function DepositRules.TopUpEffectDeposits(map)
 		area_factor = area_factor, source_counts = CountMapString(source_by_type),
 		target_counts = CountMapString(target_by_type), final_counts = CountMapString(final_by_type),
 		added_counts = CountMapString(added_by_type),
-		bounded_target_additions = bounded_target_additions,
-		bounded_target_applied = bounded_target_applied,
+		oasis_dome_bonus_placed = oasis_bonus_placed,
+		oasis_dome_bonus_unfilled = oasis_bonus_unfilled,
+		oasis_dome_bonus_types = CountMapString(oasis_bonus_by_type),
 		underground_density_fallback_added = density_fallback_added,
 		underground_fallback_strategy = fallback_selector_stats and fallback_selector_stats.strategy or "none",
 		underground_fallback_eligible_sectors = fallback_selector_stats
@@ -8890,7 +9689,16 @@ function DepositRules.TopUpEffectDeposits(map)
 			and fallback_selector_stats.relaxed_selected or 0,
 		candidate_pool_size = candidate_pool_size,
 		candidate_samples = candidate_samples_total,
-		sequential_placement = sequential_underground,
+		candidate_attempts = candidate_samples_total,
+		candidate_static_validations = map.SuperBigMapSurfaceEffectDemandStats
+			and map.SuperBigMapSurfaceEffectDemandStats.static_validations or 0,
+		candidate_cache_reuses = map.SuperBigMapSurfaceEffectDemandStats
+			and map.SuperBigMapSurfaceEffectDemandStats.cache_reuses or 0,
+		candidate_rejections = map.SuperBigMapSurfaceEffectDemandStats
+			and map.SuperBigMapSurfaceEffectDemandStats.rejected or 0,
+		candidate_accepted = map.SuperBigMapSurfaceEffectDemandStats
+			and map.SuperBigMapSurfaceEffectDemandStats.accepted or 0,
+		sequential_placement = sequential_placement,
 		deferred_reachability = defer_candidate_reachability,
 		reachability_checks = reachability_checks,
 		reachability_rejections = reachability_rejections,
@@ -8904,7 +9712,7 @@ function DepositRules.TopUpEffectDeposits(map)
 		surface_exclusion_cached_rejected = surface_ring_cached_rejected,
 		surface_exclusion_sample_rejected = surface_ring_sample_rejected,
 	})
-	if cfg().DEBUG_LOADING_TIMINGS == true then
+	if LoadingDiagnosticsEnabled() then
 		local print_fn = Global("print")
 		if type(print_fn) == "function" then
 			local shared_state = underground and UndergroundTopUpSamplingState(map) or nil
@@ -8912,7 +9720,7 @@ function DepositRules.TopUpEffectDeposits(map)
 				.. " valid=" .. tostring(candidate_pool_size)
 				.. " sampled=" .. tostring(candidate_samples_total)
 				.. " reused=" .. tostring(reused_pool)
-				.. " sequential=" .. tostring(sequential_underground)
+				.. " sequential=" .. tostring(sequential_placement)
 				.. " shared_samples=" .. tostring(shared_state and shared_state.samples or 0)
 				.. " sector_samples=" .. tostring(shared_state and shared_state.sector_samples or 0)
 				.. " whole_map_samples=" .. tostring(
@@ -8927,6 +9735,12 @@ function DepositRules.TopUpEffectDeposits(map)
 					surface_ring_cached_rejected + surface_ring_sample_rejected)
 				.. " remaining=" .. tostring(remaining_shortfall))
 		end
+	end
+	if sequential_surface and remaining_shortfall > 0 then
+		local reason = "surface effect demand exhausted: remaining="
+			.. tostring(remaining_shortfall) .. " attempts=" .. tostring(candidate_samples_total)
+		OptimizationFailure("surface_effect_demand", reason, map)
+		error(reason)
 	end
 end
 
@@ -8986,7 +9800,6 @@ function DepositRules.AuditTopUpVanillaRepulsion(map, reason)
 		resource_ignored_rubble_walls = 0, wall_aware_shared_candidates = 0,
 		hard_spacing_spatial_index_requested = spatial_index_requested,
 		hard_spacing_spatial_index_used = false,
-		hard_spacing_spatial_index_fallback_reason = "",
 		hard_spacing_spatial_index_candidate_pairs = 0,
 		hard_spacing_spatial_index_pruned_pairs = 0,
 		hard_spacing_spatial_index_nearby_pairs = 0,
@@ -8995,10 +9808,6 @@ function DepositRules.AuditTopUpVanillaRepulsion(map, reason)
 		hard_spacing_spatial_index_maximum_world_radius = 0,
 		hard_spacing_spatial_index_world_buckets = 0,
 		hard_spacing_spatial_index_hex_buckets = 0,
-		outer_passage_pads = 0,
-		outer_passage_pad_pairs_checked = 0,
-		outer_passage_pad_failures = 0,
-		first_outer_passage_pad_failure = "",
 	}
 	do
 		local density = map.SuperBigMapEnrichmentTopUpStatus
@@ -9045,9 +9854,12 @@ function DepositRules.AuditTopUpVanillaRepulsion(map, reason)
 			and marker.SuperBigMapUndergroundDensityFallback == true
 		local well_spaced_fallback = density_fallback
 			and marker.SuperBigMapUndergroundWellSpacedFallback == true
+		-- An oasis cluster's dome bonus is a planned cluster member like its deposits (owner ruling
+		-- 2026-09-26); its placement already kept vanilla effect repulsion from non-members.
 		local surface_quota_resource = not underground
-			and marker.SuperBigMapResourceTopUp == true
-			and marker.SuperBigMapOuterRingResourceQuotaTopUp == true
+			and (marker.SuperBigMapResourceTopUp == true
+				and marker.SuperBigMapOuterRingResourceQuotaTopUp == true
+				or marker.SuperBigMapClusterDomeBonus == true)
 		local profile = VanillaRepulsionProfileForMarker(map, marker)
 		if topup and not outer_ring_topup and not profile then
 			stats.missing_topup_profiles = stats.missing_topup_profiles + 1
@@ -9099,50 +9911,6 @@ function DepositRules.AuditTopUpVanillaRepulsion(map, reason)
 		end
 	end)
 	stats.markers = #entries
-	-- v972 reserves passage pads only after every enrichment has reached its final coordinate.
-	-- Include those primitive centers in the authoritative hard-spacing verdict without changing
-	-- the existing marker-pair budget or top-up/native counters. A passage is a non-surface gameplay
-	-- footprint, so the surface-pile neighbour exception never applies to a passage pair.
-	for pad_index, pad in ipairs(type(map.SuperBigMapOuterPassagePads) == "table"
-		and map.SuperBigMapOuterPassagePads or {}) do
-		stats.outer_passage_pads = stats.outer_passage_pads + 1
-		if type(pad.q) ~= "number" or type(pad.r) ~= "number"
-			or type(pad.x) ~= "number" or type(pad.y) ~= "number" then
-			stats.outer_passage_pad_failures = stats.outer_passage_pad_failures + 1
-			if stats.first_outer_passage_pad_failure == "" then
-				stats.first_outer_passage_pad_failure = "pad=" .. tostring(pad_index)
-					.. ":missing primitive world/hex coordinate"
-			end
-		else
-			for _, entry in ipairs(entries) do
-				stats.outer_passage_pad_pairs_checked =
-					stats.outer_passage_pad_pairs_checked + 1
-				if type(entry.q) ~= "number" or type(entry.r) ~= "number" then
-					stats.outer_passage_pad_failures = stats.outer_passage_pad_failures + 1
-					if stats.first_outer_passage_pad_failure == "" then
-						stats.first_outer_passage_pad_failure = "pad=" .. tostring(pad_index)
-							.. ":enrichment missing axial coordinate"
-					end
-				else
-					local dq, dr = pad.q - entry.q, pad.r - entry.r
-					local distance = math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr))
-					if distance < MIN_ENRICHMENT_HEX_DISTANCE then
-						stats.outer_passage_pad_failures = stats.outer_passage_pad_failures + 1
-						if stats.first_outer_passage_pad_failure == "" then
-							stats.first_outer_passage_pad_failure = table.concat({
-								"pad=" .. tostring(pad_index),
-								"pad_hex=" .. tostring(pad.q) .. ":" .. tostring(pad.r),
-								"marker=" .. tostring(entry.marker and entry.marker.class or "?"),
-								"marker_hex=" .. tostring(entry.q) .. ":" .. tostring(entry.r),
-								"required=" .. tostring(MIN_ENRICHMENT_HEX_DISTANCE),
-								"actual=" .. tostring(distance),
-							}, "|")
-						end
-					end
-				end
-			end
-		end
-	end
 	for _, count in pairs(fallback_by_sector) do
 		stats.underground_fallback_sectors = stats.underground_fallback_sectors + 1
 		stats.underground_fallback_max_per_sector =
@@ -9280,52 +10048,53 @@ function DepositRules.AuditTopUpVanillaRepulsion(map, reason)
 				end
 	end
 
+	if not underground and not spatial_index_requested then
+		local failure_reason = "surface hard spacing spatial index disabled"
+		OptimizationFailure("surface hard spacing spatial index", failure_reason, map)
+		error(failure_reason)
+	end
+
 	local candidate_rows, index_report
-	if spatial_index_requested and not underground then
+	if not underground then
 		local minimum_quota_hex_distance = math.max(1, math.floor(
 			cfg().MOUNTAIN_BASE_QUOTA_MINIMUM_HEX_DISTANCE or 3))
 		local build_ok, build_rows, build_report = pcall(
 			BuildSurfaceHardSpacingCandidateRows, entries,
 			MIN_ENRICHMENT_HEX_DISTANCE, MIN_OUTER_RING_ANOMALY_HEX_DISTANCE,
 			minimum_quota_hex_distance)
-		if build_ok and type(build_rows) == "table" and type(build_report) == "table" then
-			candidate_rows, index_report = build_rows, build_report
-		else
-			stats.hard_spacing_spatial_index_fallback_reason = build_ok
+		if not build_ok or type(build_rows) ~= "table" or type(build_report) ~= "table" then
+			local failure_reason = build_ok
 				and tostring(build_report or "certificate unavailable")
 				or ("certificate error: " .. tostring(build_rows))
+			OptimizationFailure("surface hard spacing spatial index", failure_reason, map)
+			error("surface hard spacing spatial index failed: " .. failure_reason)
 		end
-	elseif not spatial_index_requested then
-		stats.hard_spacing_spatial_index_fallback_reason = "disabled"
-	else
-		stats.hard_spacing_spatial_index_fallback_reason = "underground literal path"
+		candidate_rows, index_report = build_rows, build_report
 	end
 
-	local native_entries, checked_pair_budget = 0, 0
 	if candidate_rows then
+		local native_entries = 0
 		for _, entry in ipairs(entries) do
 			if entry.topup ~= true then native_entries = native_entries + 1 end
 		end
 		local total_pairs = #entries * (#entries - 1) / 2
 		local native_pair_budget = native_entries * (native_entries - 1) / 2
-		checked_pair_budget = total_pairs - native_pair_budget
+		local checked_pair_budget = total_pairs - native_pair_budget
 		local candidate_pair_budget = index_report.candidate_pairs
-		if type(candidate_pair_budget) ~= "number" or candidate_pair_budget ~= candidate_pair_budget
+		if type(candidate_pair_budget) ~= "number"
+			or candidate_pair_budget ~= candidate_pair_budget
 			or candidate_pair_budget < 0 or candidate_pair_budget > checked_pair_budget
 			or #candidate_rows ~= math.max(0, #entries - 1) then
-			candidate_rows, index_report = nil, nil
-			stats.hard_spacing_spatial_index_fallback_reason =
-				"certificate pair accounting mismatch"
+			local failure_reason = "certificate pair accounting mismatch"
+			OptimizationFailure("surface hard spacing spatial index", failure_reason, map)
+			error("surface hard spacing spatial index failed: " .. failure_reason)
 		end
-	end
 
-	if candidate_rows then
-		stats.native_pairs_skipped = native_entries * (native_entries - 1) / 2
+		stats.native_pairs_skipped = native_pair_budget
 		stats.checked_pairs = checked_pair_budget
 		stats.hard_spacing_spatial_index_used = true
-		stats.hard_spacing_spatial_index_candidate_pairs = index_report.candidate_pairs
-		stats.hard_spacing_spatial_index_pruned_pairs =
-			stats.checked_pairs - index_report.candidate_pairs
+		stats.hard_spacing_spatial_index_candidate_pairs = candidate_pair_budget
+		stats.hard_spacing_spatial_index_pruned_pairs = checked_pair_budget - candidate_pair_budget
 		stats.hard_spacing_spatial_index_nearby_pairs = index_report.nearby_pairs
 		stats.hard_spacing_spatial_index_world_bucket_size = index_report.world_bucket_size
 		stats.hard_spacing_spatial_index_hex_bucket_size = index_report.hex_bucket_size
@@ -9340,7 +10109,8 @@ function DepositRules.AuditTopUpVanillaRepulsion(map, reason)
 			end
 		end
 	else
-		-- Literal exact fallback: preserve the original full pair order and pair accounting.
+		-- Underground contains density-fallback rules whose actual minimum spans every pair, so its
+		-- established literal order remains the only complete certificate.
 		for i = 1, #entries - 1 do
 			local a = entries[i]
 			for j = i + 1, #entries do
@@ -9363,7 +10133,6 @@ function DepositRules.AuditTopUpVanillaRepulsion(map, reason)
 		and stats.duplicate_hex_pairs == 0 and stats.repulsion_violations == 0
 		and stats.outer_ring_spacing_violations == 0
 		and stats.enrichment_spacing_violations == 0
-		and stats.outer_passage_pad_failures == 0
 		and stats.surface_quota_spacing_violations == 0
 		and stats.underground_fallback_strategy_failures == 0
 	-- Underground fallback spacing is a maximin preference, not a hard density gate. A closer
@@ -9403,9 +10172,6 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 		unverified_outer_effect_topups = 0,
 		native_resources = 0,
 		missing_position = 0,
-		outer_passage_pads = 0,
-		outer_passage_pad_ring_failures = 0,
-		outer_passage_pad_primitive_failures = 0,
 		resource_breakdown = {}, anomaly_breakdown = {}, effect_breakdown = {},
 	}
 	if not map or IsUndergroundMap(map) or type(map.MapForEach) ~= "function" then
@@ -9499,6 +10265,9 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 		math.floor(cfg().OUTER_RESOURCE_CLUSTER_MAXIMUM_TOTAL_MEMBERS or 5))
 	local anomaly_resource_clusters, anomaly_cluster_counts, effect_cluster_counts = {}, {}, {}
 	local resource_cluster_index_by_pad = {}
+	-- Owner ruling 2026-09-26: anomaly top-ups are whole-map again; only a configured anomaly ring
+	-- makes an anomaly outside it a violation.
+	local anomaly_ring_rule = math.floor(cfg().TOPUP_ANOMALY_OUTER_RING_SECTORS or 0) > 0
 	for _, pad in ipairs(type(map.SuperBigMapOuterResourceRocketPads) == "table"
 		and map.SuperBigMapOuterResourceRocketPads or {}) do
 		local q, r = pad.cluster_q or pad.q, pad.cluster_r or pad.r
@@ -9546,7 +10315,7 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 					end
 				end
 			end
-		else
+		elseif anomaly_ring_rule then
 			stats.anomaly_topups_outside_ring = stats.anomaly_topups_outside_ring + 1
 		end
 	end)
@@ -9565,22 +10334,74 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 				local pad = VerifiedMountainRocketPadAt(map, x, y)
 				local index = resource_cluster_index_by_pad[pad]
 				if index then effect_cluster_counts[index] = (effect_cluster_counts[index] or 0) + 1 end
+			elseif marker.SuperBigMapClusterDomeBonus == true
+				and type(marker.SuperBigMapResourceClusterIndex) == "number" then
+				stats.oasis_dome_bonus_topups = (stats.oasis_dome_bonus_topups or 0) + 1
+				local pads = map.SuperBigMapOuterResourceRocketPads or {}
+				local index = resource_cluster_index_by_pad[pads[marker.SuperBigMapResourceClusterIndex]]
+				if index then effect_cluster_counts[index] = (effect_cluster_counts[index] or 0) + 1 end
 			else
 				stats.unverified_outer_effect_topups = stats.unverified_outer_effect_topups + 1
 			end
 		end
 	end)
-	for _, pad in ipairs(type(map.SuperBigMapOuterPassagePads) == "table"
-		and map.SuperBigMapOuterPassagePads or {}) do
-		stats.outer_passage_pads = stats.outer_passage_pads + 1
-		if type(pad) ~= "table" or type(pad.x) ~= "number" or type(pad.y) ~= "number"
-			or type(pad.q) ~= "number" or type(pad.r) ~= "number"
-			or type(pad.angle) ~= "number" then
-			stats.outer_passage_pad_primitive_failures =
-				stats.outer_passage_pad_primitive_failures + 1
-		elseif not IsInFinalOuterResourceWorldBand(map, pad.x, pad.y, ring_sectors) then
-			stats.outer_passage_pad_ring_failures = stats.outer_passage_pad_ring_failures + 1
+	-- Owner ruling 2026-09-26, "oasis" clusters: no badge repeats among a cluster's members (its
+	-- planned deposits, its anomaly and its dome bonus). Other top-ups that land inside a cluster
+	-- area are reported separately.
+	do
+		local pads = type(map.SuperBigMapOuterResourceRocketPads) == "table"
+			and map.SuperBigMapOuterResourceRocketPads or {}
+		local pad_by_plan, badges_by_pad = {}, {}
+		for index, pad in ipairs(pads) do
+			if pad.cluster_plan ~= nil then pad_by_plan[tonumber(pad.cluster_plan)] = index end
 		end
+		local function add_badge(index, marker)
+			if not index then return end
+			local badges = badges_by_pad[index]
+			if not badges then badges = {}; badges_by_pad[index] = badges end
+			local key = DepositRules.ClusterBadgeKey(marker)
+			if key then badges[key] = (badges[key] or 0) + 1 end
+		end
+		local intruders = 0
+		local function in_cluster_area(marker)
+			local pos = ObjectPos(marker)
+			if not (pos and type(world_to_hex) == "function") then return false end
+			local ok, q, r = pcall(world_to_hex, pos)
+			if not ok or type(q) ~= "number" then return false end
+			for _, cluster in ipairs(anomaly_resource_clusters) do
+				local distance = AxialHexDistance(q, r, cluster.q, cluster.r)
+				if distance and distance <= anomaly_cluster_radius then return true end
+			end
+			return false
+		end
+		for _, class in ipairs({ "SubsurfaceDepositMarker", "SurfaceDepositMarker", "TerrainDepositMarker",
+			"SubsurfaceAnomalyMarker", "EffectDepositMarker" }) do
+			pcall(map.MapForEach, map, "map", class, function(marker)
+				local plan = tonumber(marker.SuperBigMapResourceClusterPlan)
+				if marker.SuperBigMapResourceTopUp == true and plan and pad_by_plan[plan] then
+					add_badge(pad_by_plan[plan], marker)
+				elseif (marker.SuperBigMapOasisClusterAnomaly == true or marker.SuperBigMapClusterDomeBonus == true)
+					and type(marker.SuperBigMapResourceClusterIndex) == "number" then
+					add_badge(marker.SuperBigMapResourceClusterIndex, marker)
+				elseif (marker.SuperBigMapResourceTopUp == true or marker.SuperBigMapAnomalyTopUp == true
+					or marker.SuperBigMapEffectTopUp == true) and in_cluster_area(marker) then
+					intruders = intruders + 1
+				end
+			end)
+		end
+		local repeats, compositions = 0, {}
+		for index = 1, #pads do
+			local badges, keys = badges_by_pad[index] or {}, {}
+			for key, count in pairs(badges) do
+				keys[#keys + 1] = count > 1 and (key .. "x" .. tostring(count)) or key
+				repeats = repeats + math.max(0, count - 1)
+			end
+			table.sort(keys)
+			compositions[#compositions + 1] = tostring(index) .. ":" .. table.concat(keys, "+")
+		end
+		stats.cluster_badge_repeats = repeats
+		stats.cluster_area_intruders = intruders
+		stats.cluster_compositions = table.concat(compositions, " ")
 	end
 	for index, cluster in ipairs(anomaly_resource_clusters) do
 		local total = cluster.resource_members + (anomaly_cluster_counts[index] or 0)
@@ -9616,9 +10437,7 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 		+ stats.anomaly_resource_cluster_overflow
 		+ stats.cluster_total_member_overflow
 		+ stats.unverified_outer_effect_topups
-		+ stats.outer_passage_pad_ring_failures
-		+ stats.outer_passage_pad_primitive_failures
-	local print_fn = Global("print")
+	local print_fn = (AuditEnabled() or LoadingDiagnosticsEnabled()) and Global("print") or nil
 	if type(print_fn) == "function" then
 		print_fn("[Super Big Map][OuterResourceTopUpCensus] phase=" .. tostring(phase or "unspecified")
 			.. " ordinary_resource_topups=" .. tostring(stats.ordinary_resource_topups)
@@ -9633,6 +10452,9 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 			.. " anomaly_topups_total=" .. tostring(stats.anomaly_topups_total)
 			.. " anomaly_topups_placed=" .. tostring(stats.anomaly_topups_placed)
 			.. " anomaly_topups_outside_ring=" .. tostring(stats.anomaly_topups_outside_ring)
+			.. " cluster_badge_repeats=" .. tostring(stats.cluster_badge_repeats)
+			.. " cluster_area_intruders=" .. tostring(stats.cluster_area_intruders)
+			.. " cluster_compositions=" .. tostring(stats.cluster_compositions)
 			.. " maximum_anomalies_in_resource_cluster="
 			.. tostring(stats.maximum_anomalies_in_resource_cluster)
 			.. " anomaly_resource_cluster_overflow="
@@ -9648,11 +10470,6 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 			.. " unverified_outer_effect_topups="
 			.. tostring(stats.unverified_outer_effect_topups)
 			.. " native_resources=" .. tostring(stats.native_resources)
-			.. " outer_passage_pads=" .. tostring(stats.outer_passage_pads)
-			.. " outer_passage_pad_ring_failures="
-			.. tostring(stats.outer_passage_pad_ring_failures)
-			.. " outer_passage_pad_primitive_failures="
-			.. tostring(stats.outer_passage_pad_primitive_failures)
 			.. " resource_breakdown=" .. tostring(CountMapString(stats.resource_breakdown))
 			.. " anomaly_breakdown=" .. tostring(CountMapString(stats.anomaly_breakdown))
 			.. " effect_breakdown=" .. tostring(CountMapString(stats.effect_breakdown))
@@ -9671,12 +10488,7 @@ function DepositRules.CensusFinalOuterResourceTopUps(map, phase, require_placed)
 		and stats.anomaly_resource_cluster_overflow == 0
 		and stats.cluster_total_member_overflow == 0
 		and stats.unverified_outer_effect_topups == 0
-		and stats.outer_passage_pad_ring_failures == 0
-		and stats.outer_passage_pad_primitive_failures == 0
-		and (cfg().LAZY_UNDERGROUND_SOURCE_GENERATION ~= true
-			or cfg().LAZY_UNDERGROUND_OUTER_PASSAGE_PADS ~= true
-			or map.SuperBigMapOuterPassageTerrainReport == nil
-			or stats.outer_passage_pads == 2)
+		and (stats.cluster_badge_repeats or 0) == 0
 		and (not stats.require_placed or stats.anomaly_unplaced == 0), stats
 end
 
@@ -9684,15 +10496,24 @@ end
 -- A marker can survive the generation transaction yet be consumed or moved by a deferred init;
 -- recording both points makes that lifecycle loss visible without changing any placement rules.
 function DepositRules.SchedulePostDeferredSurfaceResourceTopUpCensus(map, reason)
+	local diagnostics = SuperBigMap.Diagnostics
+	if not (diagnostics and diagnostics.GenerationAuditEnabled
+		and diagnostics.GenerationAuditEnabled()) then return false end
 	map = map or Global("CurrentMap")
 	if not map or IsUndergroundMap(map) or map.SuperBigMapOuterResourceCensusScheduled == true then
 		return false
 	end
 	map.SuperBigMapOuterResourceCensusScheduled = true
 	local function run()
-		local sleep = Global("Sleep")
-		if type(sleep) == "function" then sleep(100) end
-		local ok, stats = DepositRules.CensusFinalOuterResourceTopUps(map,
+		-- Game-time threads can be saved while paused. Resolve the module AFTER
+		-- sleeping: capturing DepositRules/Global serializes the whole transient
+		-- mod graph (native functions, UI and scratch grids) into the save.
+		Sleep(100)
+		local live = rawget(_G, "SuperBigMap")
+		local diagnostics = live and live.Diagnostics
+		if not (diagnostics and diagnostics.GenerationAuditEnabled
+			and diagnostics.GenerationAuditEnabled()) then return end
+		local ok, stats = live.DepositRules.CensusFinalOuterResourceTopUps(map,
 			"post-deferred-GameInit " .. tostring(reason or "surface final"), false)
 		map.SuperBigMapOuterResourceCensusPostGameInit = stats
 		map.SuperBigMapOuterResourceCensusPostGameInitOK = ok == true
@@ -9824,6 +10645,9 @@ function DepositRules.AuditSurfaceTopUpPlacement(map)
 		local verified_mountain_pad_effect = family == "effect"
 			and marker.SuperBigMapMountainRocketPadEffectTopUp == true
 			and has_position and VerifiedMountainRocketPadAt(map, x, y) ~= nil or false
+		-- Owner ruling 2026-09-26: an oasis cluster's dome bonus is a planned cluster member.
+		local oasis_dome_bonus = family == "effect" and marker.SuperBigMapClusterDomeBonus == true
+			and type(marker.SuperBigMapResourceClusterIndex) == "number" or false
 		local inner_fallback = family == "anomaly"
 			and marker.SuperBigMapInnerRingFallback == true
 		local reachable = has_position and PassableAt(map, pt, validation_context) or false
@@ -9909,6 +10733,14 @@ function DepositRules.AuditSurfaceTopUpPlacement(map)
 					effect_resource_cluster_counts[index] =
 						(effect_resource_cluster_counts[index] or 0) + 1
 				end
+			elseif oasis_dome_bonus then
+				stats.effect_oasis_dome_bonus = (stats.effect_oasis_dome_bonus or 0) + 1
+				local pads = map.SuperBigMapOuterResourceRocketPads or {}
+				local index = resource_cluster_index_by_pad[pads[marker.SuperBigMapResourceClusterIndex]]
+				if index then
+					effect_resource_cluster_counts[index] =
+						(effect_resource_cluster_counts[index] or 0) + 1
+				end
 			else
 				stats.effect_unverified_outer = stats.effect_unverified_outer + 1
 			end
@@ -9941,7 +10773,7 @@ function DepositRules.AuditSurfaceTopUpPlacement(map)
 			stats.anomaly_outside_ring = stats.anomaly_outside_ring + 1
 			violation = "anomaly_topup_outside_final_ring"
 		elseif family == "effect" and in_effect_exclusion_ring
-			and not verified_mountain_pad_effect then
+			and not verified_mountain_pad_effect and not oasis_dome_bonus then
 			violation = "dome_effect_topup_inside_excluded_outer_ring"
 		elseif reserved_mountain_base and not in_ring then
 			violation = "mountain_base_resource_topup_outside_final_ring"
@@ -10071,6 +10903,10 @@ end
 
 function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, repair_invalid)
 	map = map or Global("CurrentMap")
+	SeedDeterministicPlacement(map, "wonder_reachability")
+	local diagnostics = SuperBigMap.Diagnostics
+	local observe = diagnostics and type(diagnostics.GenerationAuditEnabled) == "function"
+		and diagnostics.GenerationAuditEnabled() == true
 	local point_fn = Global("point")
 	local world_to_hex = Global("WorldToHex")
 	local hex_to_world = Global("HexToWorld")
@@ -10095,7 +10931,7 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 		markers = #markers, checked = 0, valid = 0, invalid = 0, moved = 0,
 		unresolved = 0, unreachable = 0, terrain_invalid = 0, too_far = 0,
 		overlaps = 0, candidates_tested = 0, connectivity_checks = 0,
-		entrance_disconnected = 0, terrain_fallbacks = 0,
+		entrance_disconnected = observe and 0 or nil, terrain_fallbacks = 0,
 		candidate_out_of_bounds = 0, candidate_badge_occupied = 0,
 		candidate_reserved = 0, candidate_unbuildable = 0,
 		candidate_impassable = 0, candidate_nonflat = 0,
@@ -10113,6 +10949,20 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 		wonder_validation_context[key] = value
 	end
 	wonder_validation_context.wonder_reserved_hexes = {}
+	-- Gate 1's underground half: with the reserved underground seed pinned, two cold runs still
+	-- produced different marker sets, and the only differing input in the whole placement report was
+	-- one draw here (`wonder_reachability:1` vs `:0`), i.e. one marker's validity VERDICT differed
+	-- from identical underground data. The shared validation context is built once per map and
+	-- memoizes buildability per hex (`buildable_by_hex`), so a hex first probed before a pending
+	-- grid rebuild settled keeps that stale answer for every later phase. Judge each marker a second
+	-- time through a context built at this instant and record both verdicts durably: a cached/fresh
+	-- disagreement names that cause directly, without log scraping. Diagnostic only -- the fresh
+	-- context is never used to place anything and consumes no placement draw.
+	local fresh_validation_context
+	if observe then
+		fresh_validation_context = NewDepositValidationContext(map)
+		fresh_validation_context.wonder_reserved_hexes = {}
+	end
 	local reserved = UndergroundWonderReservedHexes(map)
 	local map_w, map_h = MapWorldSize(map)
 	local get_sector = Global("GetMapSectorXY")
@@ -10124,30 +10974,31 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 		[96] = true, [128] = true, [160] = true,
 	}
 
-	local function raw_buildable_z(q, r)
-		local buildable = wonder_validation_context.buildable
-		local get_z = wonder_validation_context.buildable_get_z
+	local function raw_buildable_z(q, r, context)
+		context = context or wonder_validation_context
+		local buildable = context.buildable
+		local get_z = context.buildable_get_z
 		if not buildable or type(get_z) ~= "function"
 			or type(q) ~= "number" or type(r) ~= "number" then return nil end
 		local ok_z, z = pcall(get_z, buildable, q, r)
 		return ok_z and z or nil
 	end
 
-	local function terrain_diagnostic(pt, include_obstruction)
-		local buildable, q, r = IsBuildableAt(
-			map, pt, true, wonder_validation_context)
-		local passable = PassableAt(map, pt, wonder_validation_context)
-		local flatness = FlatnessAt(map, pt, wonder_validation_context) or 0
-		local flat_ok = flatness >= wonder_validation_context.flatness_minimum
+	local function terrain_diagnostic(pt, include_obstruction, context)
+		if not observe then return nil end
+		context = context or wonder_validation_context
+		local buildable, q, r = IsBuildableAt(map, pt, true, context)
+		local passable = PassableAt(map, pt, context)
+		local flatness = FlatnessAt(map, pt, context) or 0
+		local flat_ok = flatness >= context.flatness_minimum
 		local unobstructed
 		if include_obstruction == true then
-			unobstructed = IsUnobstructedAt(
-				map, pt, true, wonder_validation_context, q, r) == true
+			unobstructed = IsUnobstructedAt(map, pt, true, context, q, r) == true
 		end
 		return {
 			buildable = buildable == true, q = q, r = r,
-			buildable_z = raw_buildable_z(q, r),
-			unbuildable_z = wonder_validation_context.build_unbuildable_z,
+			buildable_z = raw_buildable_z(q, r, context),
+			unbuildable_z = context.build_unbuildable_z,
 			passable = passable == true, flatness = flatness, flat_ok = flat_ok,
 			unobstructed = unobstructed,
 		}
@@ -10162,7 +11013,9 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 	end
 
 	local function state_diagnostic_text(state)
+		if not observe then return "" end
 		local diagnostic = state.diagnostic or {}
+		local fresh = state.fresh_diagnostic or {}
 		return "marker_world=" .. point_xy_text(state.marker_pos)
 			.. ":spawner_world=" .. point_xy_text(state.spawner_pos)
 			.. ":marker_hex=" .. tostring(state.marker_q) .. "," .. tostring(state.marker_r)
@@ -10179,6 +11032,18 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 			.. ":reserved=" .. tostring(state.reserved_overlap)
 			.. ":badge_overlap=" .. tostring(state.overlap)
 			.. ":entrance_connected=" .. tostring(state.reachable)
+			-- The three conjuncts of the verdict, so a run-to-run diff names the failing clause.
+			.. ":base_ok=" .. tostring(state.base_ok)
+			.. ":local_ok=" .. tostring(state.local_ok)
+			.. ":accepted_fallback=" .. tostring(state.accepted_terrain_fallback)
+			-- The same predicates re-read through a context built at judgment time.
+			.. ":fresh_terrain_ok=" .. tostring(state.fresh_terrain_ok)
+			.. ":fresh_base_ok=" .. tostring(state.fresh_base_ok)
+			.. ":fresh_buildable=" .. tostring(fresh.buildable)
+			.. ":fresh_buildable_z=" .. tostring(fresh.buildable_z)
+			.. ":fresh_passable=" .. tostring(fresh.passable)
+			.. ":fresh_flatness=" .. tostring(fresh.flatness)
+			.. ":fresh_unobstructed=" .. tostring(fresh.unobstructed)
 	end
 
 	local function marker_state(marker, occupied)
@@ -10203,8 +11068,11 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 		-- anomaly next to a wonder in another cavern is vanilla-correct and becomes accessible
 		-- when that tunnel is opened; entrance connectivity is therefore diagnostic, not a
 		-- placement veto. Terrain validity prevents the actual bug: a marker in black rock/void.
-		local reachable = IsReachableFromUndergroundEntrance(
-			map, marker_pos, q or marker_q, r or marker_r) == true
+		local reachable
+		if observe then
+			reachable = IsReachableFromUndergroundEntrance(
+				map, marker_pos, q or marker_q, r or marker_r) == true
+		end
 		local distance = HexDistance(spawner_q, spawner_r, marker_q, marker_r)
 		local local_ok = type(distance) == "number"
 			and distance <= DEFERRED_WONDER_ANOMALY_MAX_LOCAL_RADIUS
@@ -10214,8 +11082,21 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 		local accepted_terrain_fallback =
 			marker.SuperBigMapDeferredWonderAnomalyLocalTerrainFallback == true
 		local diagnostic = terrain_diagnostic(marker_pos, true)
+		-- Diagnostic second opinion on the identical predicates (see fresh_validation_context).
+		local fresh_terrain_ok, fresh_base_ok, fresh_diagnostic
+		if observe then
+			local fresh_ok, _, _, _, fresh_q, fresh_r = EvaluateDepositTerrain(
+				map, marker_pos, fresh_validation_context, true)
+			fresh_terrain_ok = fresh_ok == true
+			fresh_base_ok = fresh_terrain_ok and IsUnobstructedAt(
+				map, marker_pos, true, fresh_validation_context, fresh_q, fresh_r) == true
+			fresh_diagnostic = terrain_diagnostic(marker_pos, true, fresh_validation_context)
+		end
 		return terrain_ok and (base_ok or accepted_terrain_fallback)
 			and local_ok and not overlap, {
+			fresh_terrain_ok = fresh_terrain_ok,
+			fresh_base_ok = fresh_base_ok,
+			fresh_diagnostic = fresh_diagnostic,
 			marker_pos = marker_pos, spawner_pos = spawner_pos,
 			marker_q = marker_q, marker_r = marker_r,
 			spawner_q = spawner_q, spawner_r = spawner_r,
@@ -10271,16 +11152,18 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 				local terrain_ok, _, _, _, q, r = EvaluateDepositTerrain(
 					map, candidate_point, wonder_validation_context, true)
 				if not terrain_ok then
-					local diagnostic = terrain_diagnostic(candidate_point, false)
-					if not diagnostic.buildable then
-						ring.unbuildable = ring.unbuildable + 1
-						stats.candidate_unbuildable = stats.candidate_unbuildable + 1
-					elseif not diagnostic.passable then
-						ring.impassable = ring.impassable + 1
-						stats.candidate_impassable = stats.candidate_impassable + 1
-					elseif not diagnostic.flat_ok then
-						ring.nonflat = ring.nonflat + 1
-						stats.candidate_nonflat = stats.candidate_nonflat + 1
+					if observe then
+						local diagnostic = terrain_diagnostic(candidate_point, false)
+						if not diagnostic.buildable then
+							ring.unbuildable = ring.unbuildable + 1
+							stats.candidate_unbuildable = stats.candidate_unbuildable + 1
+						elseif not diagnostic.passable then
+							ring.impassable = ring.impassable + 1
+							stats.candidate_impassable = stats.candidate_impassable + 1
+						elseif not diagnostic.flat_ok then
+							ring.nonflat = ring.nonflat + 1
+							stats.candidate_nonflat = stats.candidate_nonflat + 1
+						end
 					end
 					return
 				end
@@ -10318,7 +11201,7 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 					other_sector_candidates[#other_sector_candidates + 1] = candidate
 				end
 			end)
-			if diagnostic_radii[radius] then
+			if observe and diagnostic_radii[radius] then
 				ring_diagnostics[#ring_diagnostics + 1] = diagnostic_class
 					.. ":r" .. tostring(radius)
 					.. "{tested=" .. tostring(ring.tested)
@@ -10353,7 +11236,7 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 		local valid, state = marker_state(marker, occupied)
 		local class_name = tostring(marker.SuperBigMapDeferredWonderClass
 			or marker.spawner and marker.spawner.class or "?")
-		if state.reachable ~= true then
+		if observe and state.reachable ~= true then
 			stats.entrance_disconnected = stats.entrance_disconnected + 1
 		end
 		if valid then
@@ -10363,8 +11246,10 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 			end
 			marker.SuperBigMapDeferredWonderAnomalyReachabilityValidated = true
 			marker.SuperBigMapDeferredWonderAnomalyDistanceHex = state.distance
-			details[#details + 1] = class_name .. "=valid:"
-				.. state_diagnostic_text(state)
+			if observe then
+				details[#details + 1] = class_name .. "=valid:"
+					.. state_diagnostic_text(state)
+			end
 		else
 			stats.invalid = stats.invalid + 1
 			if state.terrain_ok ~= true then
@@ -10378,8 +11263,10 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 			if not candidate or type(marker.SetPos) ~= "function" then
 				stats.unresolved = stats.unresolved + 1
 				marker.SuperBigMapDeferredWonderAnomalyReachabilityValidated = nil
-				details[#details + 1] = class_name .. "=unresolved:"
-					.. state_diagnostic_text(state)
+				if observe then
+					details[#details + 1] = class_name .. "=unresolved:"
+						.. state_diagnostic_text(state)
+				end
 			else
 				local old_pos = state.marker_pos
 				local old_x, old_y = old_pos:xy()
@@ -10413,24 +11300,61 @@ function DepositRules.EnsureDeferredUndergroundWonderAnomaliesReachable(map, rep
 						stats.terrain_fallbacks = stats.terrain_fallbacks + 1
 					end
 					StampResolvedBadgeHex(marker, candidate.q, candidate.r)
-					details[#details + 1] = class_name .. "=moved@"
-						.. tostring(state.marker_q) .. "," .. tostring(state.marker_r)
-						.. "->" .. tostring(candidate.q) .. "," .. tostring(candidate.r)
-						.. ":distance=" .. tostring(post_state.distance)
+					if observe then
+						details[#details + 1] = class_name .. "=moved@"
+							.. tostring(state.marker_q) .. "," .. tostring(state.marker_r)
+							.. "->" .. tostring(candidate.q) .. "," .. tostring(candidate.r)
+							.. ":radius=" .. tostring(candidate.radius)
+							.. ":distance=" .. tostring(post_state.distance)
+							-- The pre-move judgment is the record that must match run to run.
+							.. ":pre=" .. state_diagnostic_text(state)
+					end
 				else
 					stats.unresolved = stats.unresolved + 1
 					marker.SuperBigMapDeferredWonderAnomalyReachabilityValidated = nil
-					details[#details + 1] = class_name .. "=postmove_failed"
+					if observe then details[#details + 1] = class_name .. "=postmove_failed" end
 				end
 			end
 		end
 	end
-	stats.details = table.concat(details, ";")
-	stats.ring_diagnostics = table.concat(ring_diagnostics, ";")
-	stats.connectivity_cache_checks = reachability.checks
-	stats.connectivity_cache_rejected = reachability.rejected
-	stats.connectivity_failures = reachability.failures
-	AuditEmit("UNDERGROUND_WONDER_ANOMALY_REACHABILITY", stats, map)
+	if observe then
+		stats.details = table.concat(details, ";")
+		stats.ring_diagnostics = table.concat(ring_diagnostics, ";")
+		stats.connectivity_cache_checks = reachability.checks
+		stats.connectivity_cache_rejected = reachability.rejected
+		stats.connectivity_failures = reachability.failures
+		-- Opt-in seed-parity evidence, never a placement input. The release path
+		-- still returns the production validity/repair counts used by its caller.
+		local entrance_hexes = {}
+		for _, seed_pos in ipairs(reachability.seeds or {}) do
+			local ok_seed_hex, seed_q, seed_r = pcall(world_to_hex, seed_pos)
+			entrance_hexes[#entrance_hexes + 1] = ok_seed_hex
+				and (tostring(seed_q) .. "," .. tostring(seed_r)) or "?"
+		end
+		local wonder_report = type(map.SuperBigMapWonderReachabilityReport) == "table"
+			and map.SuperBigMapWonderReachabilityReport or {}
+		if #wonder_report < 8 then
+			wonder_report[#wonder_report + 1] = {
+				repair = repair_invalid == true,
+				markers = stats.markers, valid = stats.valid, invalid = stats.invalid,
+				moved = stats.moved, unresolved = stats.unresolved,
+				entrance_disconnected = stats.entrance_disconnected,
+				draws = type(deterministic_placement_rng) == "table"
+					and deterministic_placement_rng.calls or -1,
+				method = tostring(reachability.method),
+				entrance_seeds = table.concat(entrance_hexes, "|"),
+				connectivity_checks = reachability.checks,
+				connectivity_rejected = reachability.rejected,
+				connectivity_failures = reachability.failures,
+				details = stats.details,
+			}
+		end
+		map.SuperBigMapWonderReachabilityReport = wonder_report
+		AuditEmit("UNDERGROUND_WONDER_ANOMALY_REACHABILITY", stats, map)
+	else
+		-- Do not carry old diagnostic evidence forward as a current release verdict.
+		map.SuperBigMapWonderReachabilityReport = nil
+	end
 	return stats.unresolved == 0 and stats.valid == stats.markers, stats
 end
 
@@ -10520,34 +11444,15 @@ end
 -- Final correctness audit for stage-03 additions and the small subset of native markers whose
 -- proportional destination intersected a reserved wonder footprint. A marker that is not on
 -- reachable/buildable/unobstructed terrain is moved to a validated candidate.
-function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
-	local MAX_RELOCATION_CANDIDATES = 512
-	local MAX_NEIGHBOURHOOD_SAMPLES_PER_MARKER = 64
-	local MAX_GLOBAL_SAMPLES = 4096
-	local MAX_INVALID_MARKERS = 8
-	local MAX_COMMIT_ATTEMPTS_PER_MARKER = 64
-	local deadline_ms = type(options) == "table" and options.deadline_ms or nil
-	if deadline_ms ~= nil and (type(deadline_ms) ~= "number"
-		or deadline_ms ~= deadline_ms or deadline_ms <= 0) then
-		return false, { error = "materialization deadline is malformed", deadline_exceeded = true }
-	end
-	local deadline_clock = deadline_ms and Global("GetPreciseTicks") or nil
-	if deadline_ms and type(deadline_clock) ~= "function" then
-		return false, { error = "materialization deadline clock is unavailable", deadline_exceeded = true }
-	end
-	local function heartbeat(phase, edge, fields)
-		local emit = type(options) == "table" and options.diagnostic_heartbeat
-			or SuperBigMap.DiagnosticPhaseHeartbeat
-		if type(emit) == "function" then emit(map, phase, edge, fields) end
-	end
-	local function deadline_expired()
-		if not deadline_ms then return false end
-		local ok, now = pcall(deadline_clock)
-		return not ok or type(now) ~= "number" or now >= deadline_ms
-	end
-	heartbeat("underground-relocation-reachability-build", "BEFORE", {
-		deadline_ms = deadline_ms,
-	})
+function DepositRules.RelocationInitialPoolTarget(reused,invalid)
+	-- Start with a bounded working set. Connectivity on disconnected chambers
+	-- requires an exhaustive native path search; validating hundreds of unused
+	-- candidates up front is wasteful. The existing ranked search refills by256
+	-- whenever this pool cannot place a marker, retaining all placement checks.
+	return math.min(512,math.max(reused,64,invalid*8))
+end
+
+function DepositRules.RelocateUnreachableUndergroundEnrichments(map)
 	if not ExpansionStepEnabled(3)
 		or not ExpansionStepEnabled(11)
 		or not ExpansionStepEnabled(14) then
@@ -10558,18 +11463,10 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 	if not map or type(map.MapForEach) ~= "function" or type(point) ~= "function" then
 		return false, { error = "map/MapForEach/point unavailable" }
 	end
+	SeedDeterministicPlacement(map, "enrichment_relocation")
 	local reachable_state = BuildUndergroundReachability(map)
-	heartbeat("underground-relocation-reachability-build",
-		reachable_state and reachable_state.available == true and "AFTER" or "ERROR", {
-		checks = reachable_state and reachable_state.checks,
-		seeds = reachable_state and reachable_state.seeds and #reachable_state.seeds,
-	})
 	if not reachable_state or reachable_state.available ~= true then
 		return false, { error = "entrance connectivity unavailable", seeds = reachable_state and #reachable_state.seeds or 0 }
-	end
-	if deadline_expired() then
-		return false, { error = "materialization deadline exceeded after reachability build",
-			deadline_exceeded = true, deadline_phase = "reachability-build" }
 	end
 	local markers, invalid = {}, {}
 	local invalid_details, invalid_by_class, invalid_by_resource = {}, {}, {}
@@ -10711,64 +11608,10 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 		return false, { error = "placeable span unavailable", checked = #markers, invalid = #invalid }
 	end
 	local candidates, seen = {}, {}
-	-- Temporary persisted post-access diagnostic.  Keep only primitive bounded records so an
-	-- unresolved relocation remains attributable after the failure blocks underground access.
-	local relocation_debug = {
-		schema = 3, bounded = true, maximum_markers = MAX_INVALID_MARKERS,
-		maximum_attempts_per_marker = MAX_COMMIT_ATTEMPTS_PER_MARKER,
-		maximum_rejection_examples = 24, maximum_candidate_corpus = 256,
-		maximum_candidates = MAX_RELOCATION_CANDIDATES,
-		maximum_neighbourhood_samples_per_marker = MAX_NEIGHBOURHOOD_SAMPLES_PER_MARKER,
-		maximum_global_samples = MAX_GLOBAL_SAMPLES,
-		invalid = #invalid, records = {},
-		rejection_histogram = {}, rejection_examples = {},
-		truncated = #invalid > MAX_INVALID_MARKERS,
-	}
-	local function deadline_abort(phase, fields)
-		if not deadline_expired() then return nil end
-		relocation_debug.deadline_exceeded = true
-		relocation_debug.deadline_phase = tostring(phase)
-		relocation_debug.complete = false
-		if type(fields) == "table" then
-			for key, value in pairs(fields) do
-				if type(value) == "boolean" or type(value) == "number" or type(value) == "string" then
-					relocation_debug["deadline_" .. tostring(key):sub(1, 48)] = value
-				end
-			end
-		end
-		heartbeat("underground-enrichment-relocation", "ERROR", {
-			deadline_exceeded = true, deadline_phase = phase,
-		})
-		return false, {
-			error = "materialization deadline exceeded during enrichment relocation",
-			deadline_exceeded = true, deadline_phase = tostring(phase),
-			checked = #markers, invalid = #invalid,
-			candidates_built = #candidates,
-		}
-	end
-	local function update_state_hash(digest, value)
-		value = tostring(value == nil and "" or value)
-		for i = 1, #value do digest = (digest * 33 + value:byte(i)) % 2147483647 end
-		return digest
-	end
-	local before_hash = 5381
-	for i, item in ipairs(invalid) do
-		local x, y
-		if item.pos and type(item.pos.xy) == "function" then x, y = item.pos:xy() end
-		before_hash = update_state_hash(before_hash, i)
-		before_hash = update_state_hash(before_hash, item.marker and item.marker.class)
-		before_hash = update_state_hash(before_hash, item.marker and item.marker.resource)
-		before_hash = update_state_hash(before_hash, x)
-		before_hash = update_state_hash(before_hash, y)
-	end
-	relocation_debug.live_before_hash = before_hash
-	map.SuperBigMapUndergroundEnrichmentRelocationDebug = relocation_debug
 	local world_to_hex = Global("WorldToHex")
-	local hex_to_world = Global("HexToWorld")
 	local occupied_badges = BuildBadgeOccupancy(map, nil, nil, false)
 	local validation_context = SharedTopUpValidationContext(map)
-	local function append_candidate(x, y, known_q, known_r, source)
-		if #candidates >= MAX_RELOCATION_CANDIDATES then return false end
+	local function append_candidate(x, y, known_q, known_r)
 		if type(x) ~= "number" or type(y) ~= "number" then return false end
 		local pt = point(x, y)
 		if not CanReceiveDeposit(map, pt, validation_context) then return false end
@@ -10786,9 +11629,7 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 			return false
 		end
 		seen[key] = true
-		candidates[#candidates + 1] = {
-			x = x, y = y, q = q, r = r, source = tostring(source or "global"),
-		}
+		candidates[#candidates + 1] = { x = x, y = y, q = q, r = r }
 		return true
 	end
 
@@ -10798,146 +11639,42 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 	local cached_candidates = topup_candidate_pool_by_map[map]
 	if type(cached_candidates) == "table" then
 		for _, candidate in ipairs(cached_candidates) do
-			if #candidates >= MAX_RELOCATION_CANDIDATES then break end
-			append_candidate(candidate.x, candidate.y, candidate.q, candidate.r, "cached")
+			append_candidate(candidate.x, candidate.y, candidate.q, candidate.r)
 		end
+	end
+	-- Sampling draws from the private per-phase stream seeded above, never the engine RNG, so the
+	-- pool can be grown later without shifting any other phase's sequence. A saturated underground
+	-- needs far more than the first fill: at 15S67E on underground seed 1770951850272975454 every
+	-- one of the 160 initial candidates was rejected for enrichment repulsion alone.
+	local function fill_pool(target)
+		local before = #candidates
+		for _ = 1, math.max(2048, target * 30) do
+			if #candidates >= target then break end
+			local x, y = margin + RandInt(span_x), margin + RandInt(span_y)
+			append_candidate(x, y)
+		end
+		return #candidates - before
 	end
 	local pool_reused = #candidates
-	-- v991: rejected candidates are profile-specific and must not be destructively consumed by an
-	-- earlier marker. Add a bounded pseudo-random neighbourhood corpus for every invalid marker,
-	-- then fill a larger global corpus. append_candidate applies the complete terrain,
-	-- reachability and live-obstruction conjunction before either corpus can be considered.
-	local neighbourhood_samples, neighbourhood_accepted = 0, 0
-	heartbeat("underground-relocation-candidate-corpus", "BEFORE", {
-		invalid = #invalid, reused = pool_reused,
-	})
-	if type(hex_to_world) == "function" then
-		for invalid_i, item in ipairs(invalid) do
-			if invalid_i > relocation_debug.maximum_markers
-				or #candidates >= MAX_RELOCATION_CANDIDATES then break end
-			local pos = item.pos
-			local ok_center, center_q, center_r = false, nil, nil
-			if pos and type(world_to_hex) == "function" then
-				ok_center, center_q, center_r = pcall(world_to_hex, pos)
-			end
-			if ok_center and type(center_q) == "number" and type(center_r) == "number" then
-				for sample_i = 1, MAX_NEIGHBOURHOOD_SAMPLES_PER_MARKER do
-					if #candidates >= MAX_RELOCATION_CANDIDATES then break end
-					if sample_i % 16 == 1 then
-						local abort_ok, abort_stats = deadline_abort("neighbourhood-corpus", {
-							marker = invalid_i, sample = sample_i,
-							candidates = #candidates,
-						})
-						if abort_ok ~= nil then return abort_ok, abort_stats end
-					end
-					neighbourhood_samples = neighbourhood_samples + 1
-					local radius = 1 + RandInt(192)
-					local dq = RandInt(radius * 2 + 1) - radius
-					local dr_min = math.max(-radius, -dq - radius)
-					local dr_max = math.min(radius, -dq + radius)
-					local dr = dr_min + RandInt(dr_max - dr_min + 1)
-					local ok_world, x, y = pcall(
-						hex_to_world, center_q + dq, center_r + dr)
-					if ok_world and append_candidate(
-						x, y, center_q + dq, center_r + dr, "neighbourhood") then
-						neighbourhood_accepted = neighbourhood_accepted + 1
-					end
-				end
-			end
-		end
-	end
-	local target_pool = math.min(MAX_RELOCATION_CANDIDATES,
-		math.max(pool_reused, #candidates, 256,
-			#invalid * MAX_NEIGHBOURHOOD_SAMPLES_PER_MARKER))
-	local max_samples = math.min(MAX_GLOBAL_SAMPLES, math.max(2048, target_pool * 8))
-	local global_samples = 0
-	for sample_i = 1, max_samples do
-		if #candidates >= target_pool then break end
-		global_samples = global_samples + 1
-		if sample_i % 16 == 1 then
-			local abort_ok, abort_stats = deadline_abort("global-corpus", {
-				sample = sample_i, candidates = #candidates,
-			})
-			if abort_ok ~= nil then return abort_ok, abort_stats end
-		end
-		local x, y = margin + RandInt(span_x), margin + RandInt(span_y)
-		append_candidate(x, y, nil, nil, "global")
-	end
+	fill_pool(DepositRules.RelocationInitialPoolTarget(pool_reused,#invalid))
 	local pool_built = #candidates
-	heartbeat("underground-relocation-candidate-corpus", "AFTER", {
-		built = pool_built, global_samples = global_samples,
-		neighbourhood_samples = neighbourhood_samples,
-	})
-	relocation_debug.neighbourhood_samples = neighbourhood_samples
-	relocation_debug.neighbourhood_accepted = neighbourhood_accepted
-	relocation_debug.candidates_reused = pool_reused
-	relocation_debug.candidates_built = pool_built
-	relocation_debug.global_samples = global_samples
-	-- Preserve a bounded primitive sample for the post-failure diagnostic lab.  It is never read
-	-- by gameplay and cannot retain points, maps, markers, or functions.  The rolling digest binds
-	-- the sample's exact order and values so a controller cannot silently analyze a different
-	-- corpus after a failure.
-	local candidate_corpus, corpus_digest = {}, 5381
-	local function digest_text(value)
-		corpus_digest = update_state_hash(corpus_digest, value)
-	end
-	for i = 1, math.min(#candidates, relocation_debug.maximum_candidate_corpus) do
-		local candidate = candidates[i]
-		local record = {
-			index = i, x = candidate.x, y = candidate.y,
-			q = candidate.q, r = candidate.r, source = candidate.source,
-		}
-		candidate_corpus[#candidate_corpus + 1] = record
-		digest_text(record.index); digest_text(record.x); digest_text(record.y)
-		digest_text(record.q); digest_text(record.r); digest_text(record.source)
-	end
-	relocation_debug.candidate_corpus = candidate_corpus
-	relocation_debug.candidate_corpus_count = #candidate_corpus
-	relocation_debug.candidate_corpus_digest = corpus_digest
-	relocation_debug.candidate_corpus_truncated = #candidates > #candidate_corpus
+	local pool_refills, pool_refilled = 0, 0
 
-	-- Reachability relocation runs after the density fallbacks were selected. Preserve their exact
-	-- six-hex minimum while moving another enrichment.  A candidate below that threshold remains
-	-- invalid; it is never promoted as a relaxed fallback.
+	-- Reachability relocation runs after the density fallbacks were selected. Preserve their
+	-- preferred six-hex clearance while moving another enrichment. When the terrain/repulsion
+	-- constraints make six hexes impossible, rank the entire remaining pool by maximin clearance
+	-- and use the farthest valid candidate instead of dropping the marker.
 	local fallback_clearance_entries = {}
-	local fallback_minimum_hex = math.max(1, UndergroundFallbackMinimumHexDistance())
-	local fallback_bucket_size = fallback_minimum_hex
-	local fallback_buckets = {}
-	local function fallback_bucket_coordinate(value)
-		return math.floor((value + 0.0) / fallback_bucket_size)
-	end
-	local function fallback_bucket_at(bq, br, create)
-		local column = fallback_buckets[bq]
-		if not column and create then column = {}; fallback_buckets[bq] = column end
-		local bucket = column and column[br]
-		if not bucket and create then bucket = {}; column[br] = bucket end
-		return bucket
-	end
-	local function fallback_index_add(entry)
-		entry.bucket_q = fallback_bucket_coordinate(entry.q)
-		entry.bucket_r = fallback_bucket_coordinate(entry.r)
-		local bucket = fallback_bucket_at(entry.bucket_q, entry.bucket_r, true)
-		bucket[#bucket + 1] = entry
-	end
-	local function fallback_index_remove(entry)
-		local bucket = entry and fallback_bucket_at(entry.bucket_q, entry.bucket_r, false)
-		if not bucket then return end
-		for i = #bucket, 1, -1 do
-			if bucket[i] == entry then table.remove(bucket, i); return end
-		end
-	end
 	pcall(map.MapForEach, map, "map", "DepositMarker", function(marker)
 		if not IsEnrichmentMarker(marker) then return end
 		local pos = ObjectPos(marker)
 		if not pos then return end
 		local ok_hex, q, r = pcall(world_to_hex, pos)
 		if ok_hex and type(q) == "number" and type(r) == "number" then
-			local entry = {
+			fallback_clearance_entries[#fallback_clearance_entries + 1] = {
 				marker = marker, q = q, r = r,
 				fallback = marker.SuperBigMapUndergroundDensityFallback == true,
 			}
-			fallback_clearance_entries[#fallback_clearance_entries + 1] = entry
-			fallback_index_add(entry)
 		end
 	end)
 	local function fallback_clearance_hex(candidate, moving_marker)
@@ -10952,22 +11689,12 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 		local moving_is_fallback = moving_marker
 			and moving_marker.SuperBigMapUndergroundDensityFallback == true
 		local nearest
-		local bq, br = fallback_bucket_coordinate(q), fallback_bucket_coordinate(r)
-		-- The bucket width equals the required clearance, so the exact set of possible blockers is
-		-- contained in the surrounding 3x3 buckets. This replaces the old candidate-by-marker
-		-- all-pairs scan without weakening the axial-distance predicate.
-		for oq = -1, 1 do
-			for orr = -1, 1 do
-				local bucket = fallback_bucket_at(bq + oq, br + orr, false)
-				for _, entry in ipairs(bucket or empty_table) do
-					if entry.marker ~= moving_marker
-						and (moving_is_fallback or entry.fallback) then
-						local distance = AxialHexDistance(q, r, entry.q, entry.r)
-						if type(distance) == "number"
-							and (nearest == nil or distance < nearest) then
-							nearest = distance
-						end
-					end
+		for _, entry in ipairs(fallback_clearance_entries) do
+			if entry.marker ~= moving_marker and (moving_is_fallback or entry.fallback) then
+				local distance = AxialHexDistance(q, r, entry.q, entry.r)
+				if type(distance) == "number"
+					and (nearest == nil or distance < nearest) then
+					nearest = distance
 				end
 			end
 		end
@@ -10977,58 +11704,51 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 		if type(q) ~= "number" or type(r) ~= "number" then return false end
 		for _, entry in ipairs(fallback_clearance_entries) do
 			if entry.marker == marker then
-				fallback_index_remove(entry)
 				entry.q, entry.r = q, r
-				fallback_index_add(entry)
 				return true
 			end
 		end
-		local entry = {
+		fallback_clearance_entries[#fallback_clearance_entries + 1] = {
 			marker = marker, q = q, r = r,
 			fallback = marker and marker.SuperBigMapUndergroundDensityFallback == true,
 		}
-		fallback_clearance_entries[#fallback_clearance_entries + 1] = entry
-		fallback_index_add(entry)
 		return true
 	end
-	local function describe_candidate_neighborhood(candidate, moving_marker)
-		local q, r = candidate and candidate.q, candidate and candidate.r
-		local nearest = {}
-		if type(q) == "number" and type(r) == "number" then
-			local bq, br = fallback_bucket_coordinate(q), fallback_bucket_coordinate(r)
-			for oq = -2, 2 do
-				for orr = -2, 2 do
-					for _, entry in ipairs(fallback_bucket_at(bq + oq, br + orr, false)
-						or empty_table) do
-						if entry.marker ~= moving_marker then
-							local distance = AxialHexDistance(q, r, entry.q, entry.r)
-							if type(distance) == "number" then
-								nearest[#nearest + 1] = {
-									distance = distance,
-									text = tostring(entry.marker and entry.marker.class or "?") .. "/"
-										.. tostring(entry.marker and entry.marker.resource or "?") .. "@"
-										.. tostring(entry.q) .. "," .. tostring(entry.r) .. "#"
-										.. tostring(distance) .. (entry.fallback and ":fallback" or ""),
-								}
-							end
-						end
-					end
-				end
-		end
-		end
-		table.sort(nearest, function(a, b)
-			return a.distance < b.distance or (a.distance == b.distance and a.text < b.text)
-		end)
-		local parts = {}
-		for i = 1, math.min(8, #nearest) do parts[#parts + 1] = nearest[i].text end
-		return table.concat(parts, "|")
-	end
 
-	local function remove_committed_candidate(selected)
-		for i = #candidates, 1, -1 do
-			if candidates[i] == selected then table.remove(candidates, i); return true end
+	-- Candidate selection must not consume the pool: a candidate rejected for one marker's
+	-- repulsion is still perfectly good for the next marker. Handing every pick to table.remove
+	-- starved the tail of the invalid list -- at 15S67E on underground seed 1770951850272975454 the
+	-- four markers got 64, 64, 29 and 1 attempts before the pool hit zero, with no terrain
+	-- rejection anywhere. Rank the pool once per marker instead, in the same order the old
+	-- one-at-a-time pick produced (clearance first, then proximity to the old position); the
+	-- clearance values only change when a move commits, which ends that marker's search anyway.
+	local function ranked_candidates(pool, pos, moving_marker)
+		local ox, oy
+		if pos and type(pos.xy) == "function" then ox, oy = pos:xy() end
+		local ranked = {}
+		for i = 1, #pool do
+			local c = pool[i]
+			local clearance = fallback_clearance_hex(c, moving_marker)
+			local d = 0
+			if type(ox) == "number" then
+				local dx, dy = c.x - ox, c.y - oy
+				d = dx * dx + dy * dy
+			end
+			ranked[i] = {
+				candidate = c,
+				clearance = type(clearance) == "number" and clearance or -1,
+				distance = d,
+			}
 		end
-		return false
+		-- Candidates are unique hexes, so clearance/distance/x/y is a total order and the sort is
+		-- reproducible for a given seed.
+		table.sort(ranked, function(a, b)
+			if a.clearance ~= b.clearance then return a.clearance > b.clearance end
+			if a.distance ~= b.distance then return a.distance < b.distance end
+			if a.candidate.x ~= b.candidate.x then return a.candidate.x < b.candidate.x end
+			return a.candidate.y < b.candidate.y
+		end)
+		return ranked
 	end
 
 	local moved, unresolved = 0, 0
@@ -11069,20 +11789,7 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 	local repulsion_rejected, missing_repulsion_profile = 0, 0
 	local fallback_clearance_relaxed_moves = 0
 	local fallback_clearance_minimum_move
-	local function note_relocation_rejection(category, detail)
-		category = tostring(category or "unknown")
-		local histogram = relocation_debug.rejection_histogram
-		histogram[category] = (histogram[category] or 0) + 1
-		local examples = relocation_debug.rejection_examples
-		if #examples < relocation_debug.maximum_rejection_examples then
-			examples[#examples + 1] = category .. ":" .. tostring(detail or "")
-		end
-	end
-	for invalid_i, item in ipairs(invalid) do
-		local abort_ok, abort_stats = deadline_abort("marker-start", {
-			marker = invalid_i, candidates = #candidates,
-		})
-		if abort_ok ~= nil then return abort_ok, abort_stats end
+	for _, item in ipairs(invalid) do
 		local marker, old_pos = item.marker, item.pos
 		local class = tostring(marker and marker.class or "?")
 		local resource = tostring(marker and marker.resource or "?")
@@ -11093,14 +11800,6 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 		local ox, oy
 		if old_pos and type(old_pos.xy) == "function" then ox, oy = old_pos:xy() end
 		local diagnostic_prefix = tostring(item.diagnostic or (class .. "/" .. resource))
-		local debug_record
-		if invalid_i <= relocation_debug.maximum_markers then
-			debug_record = {
-				index = invalid_i, class = class, resource = resource,
-				original_x = ox, original_y = oy, diagnostic = diagnostic_prefix, attempts = {},
-			}
-			relocation_debug.records[#relocation_debug.records + 1] = debug_record
-		end
 		if not marker or type(marker.SetPos) ~= "function" then
 			unresolved = unresolved + 1
 			unresolved_by_class[class] = (unresolved_by_class[class] or 0) + 1
@@ -11115,135 +11814,93 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 			unresolved_details[#unresolved_details + 1] = diagnostic_prefix
 				.. ":failure=missing_repulsion_profile"
 		else
-			-- v991 evaluates the shared corpus through this marker's exact profile without removing
-			-- candidates rejected for a different resource/layer. v990 destructively removed up to
-			-- 64 profile-specific rejections per earlier marker and deterministically starved the
-			-- final four iter233 markers even though their own valid candidates could still exist.
-			-- NewTopUpRepulsionTracker and fallback_buckets are both neighbourhood indexes; this
-			-- bounded scan never performs a marker-by-marker all-pairs distance walk.
-			local active_repulsion = density_fallback and strict_repulsion
-				or marker_is_topup and strict_repulsion or topup_only_repulsion
-			local item_snapped_rejected, item_repulsion_rejected = 0, 0
-			local item_setpos_failed, item_postmove_rejected = 0, 0
-			local viable_candidates = {}
-			heartbeat("underground-relocation-marker", "BEFORE", {
-				index = invalid_i, class = class, resource = resource,
-				candidates = #candidates,
-			})
-			for candidate_index, c in ipairs(candidates) do
-				if candidate_index % 16 == 1 then
-					local candidate_abort, candidate_abort_stats = deadline_abort(
-						"marker-candidate-scan", {
-							marker = invalid_i, candidate = candidate_index,
-							viable = #viable_candidates,
-						})
-					if candidate_abort ~= nil then
-						return candidate_abort, candidate_abort_stats
-					end
-				end
-				local new_pos = point(c.x, c.y)
-				if type(new_pos.SetTerrainZ) == "function" then
-					local ok_z, snapped = pcall(new_pos.SetTerrainZ, new_pos, map)
-					if ok_z and snapped then new_pos = snapped end
-				end
-				local nx, ny
-				if new_pos and type(new_pos.xy) == "function" then nx, ny = new_pos:xy() end
-				local candidate_ok, candidate_passable, candidate_flatness,
-					candidate_buildable, candidate_q, candidate_r, candidate_unobstructed =
-					CanReceiveDeposit(map, new_pos, validation_context)
-				local candidate = {
-					x = nx, y = ny, q = candidate_q or c.q, r = candidate_r or c.r,
-					point = new_pos, source_candidate = c, source = c.source,
-					candidate_index = candidate_index,
-					passable = candidate_passable == true, flatness = candidate_flatness,
-					buildable = candidate_buildable == true,
-					unobstructed = candidate_unobstructed == true,
-				}
-				if candidate_ok ~= true then
-					note_relocation_rejection("terrain", tostring(candidate.q) .. ","
-						.. tostring(candidate.r) .. ":source=" .. tostring(candidate.source))
-				else
-					local clearance, clearance_q, clearance_r =
-						fallback_clearance_hex(candidate, marker)
-					candidate.q, candidate.r = clearance_q or candidate.q, clearance_r or candidate.r
-					candidate.fallback_clearance = clearance
-					if type(clearance) ~= "number" or clearance < fallback_minimum_hex then
-						note_relocation_rejection("fallback_minimum", tostring(candidate.q) .. ","
-							.. tostring(candidate.r) .. ":actual=" .. tostring(clearance)
-							.. ":required=" .. tostring(fallback_minimum_hex))
-					else
-						local spacing_ok
-						if density_fallback then
-							spacing_ok = active_repulsion.CanPlaceUnique(candidate)
-						else
-							spacing_ok = active_repulsion.CanPlace(candidate, profile)
-						end
-						if spacing_ok then
-							local dx, dy = type(ox) == "number" and nx - ox or 0,
-								type(oy) == "number" and ny - oy or 0
-							candidate.distance_sq = dx * dx + dy * dy
-							viable_candidates[#viable_candidates + 1] = candidate
-						else
-							repulsion_rejected = repulsion_rejected + 1
-							item_repulsion_rejected = item_repulsion_rejected + 1
-							local detail = tostring(active_repulsion.Stats().last_rejection or "")
-							note_relocation_rejection("repulsion", detail)
-						end
-					end
-				end
-			end
-			table.sort(viable_candidates, function(a, b)
-				local priority = { neighbourhood = 0, cached = 1, global = 2 }
-				local ap, bp = priority[a.source] or 3, priority[b.source] or 3
-				if ap ~= bp then return ap < bp end
-				if a.distance_sq ~= b.distance_sq then return a.distance_sq < b.distance_sq end
-				return a.candidate_index < b.candidate_index
-			end)
-			local max_attempts = math.min(
-				MAX_COMMIT_ATTEMPTS_PER_MARKER, #viable_candidates)
+			-- A candidate was reachable when sampled, but terrain-Z snapping or SetPos can alter the
+			-- effective point, so one attempt per marker is not enough. Walk the whole pool ranked
+			-- for this marker and, when it runs out, sample more reachable positions instead of
+			-- reporting the marker unresolved with the search barely started. The spacing rule is
+			-- never relaxed; only the search widens.
+			local max_attempts = 2048
+			local ranked = ranked_candidates(candidates, old_pos, marker)
+			local ranked_i, refills = 0, 0
 			local attempts, success = 0, false
-			local successful_pos, successful_candidate, successful_source_candidate,
-				successful_fallback_clearance
-			local last_reason = max_attempts > 0 and "no viable candidate attempted"
-				or "no candidate satisfies terrain/spacing/fallback intersection"
+			local successful_pos, successful_candidate, successful_fallback_clearance
+			local last_reason = #ranked > 0 and "no candidate attempted" or "candidate pool exhausted"
 			local last_candidate = "none"
 			local last_repulsion_detail = ""
+			local item_snapped_rejected, item_repulsion_rejected = 0, 0
+			local item_setpos_failed, item_postmove_rejected = 0, 0
 			local candidates_before = #candidates
+			local function next_candidate()
+				ranked_i = ranked_i + 1
+				local entry = ranked[ranked_i]
+				if entry then return entry.candidate end
+				if refills >= 6 or #candidates >= 1792 then return nil end
+				refills = refills + 1
+				pool_refills = pool_refills + 1
+				local added = fill_pool(math.min(1792, #candidates + 256))
+				pool_refilled = pool_refilled + added
+				if added <= 0 then return nil end
+				local fresh = {}
+				for pool_i = #candidates - added + 1, #candidates do
+					fresh[#fresh + 1] = candidates[pool_i]
+				end
+				ranked, ranked_i = ranked_candidates(fresh, old_pos, marker), 1
+				entry = ranked[1]
+				return entry and entry.candidate
+			end
 			while attempts < max_attempts and not success do
-				local attempt_abort, attempt_abort_stats = deadline_abort("marker-commit", {
-					marker = invalid_i, attempt = attempts + 1,
-					viable = #viable_candidates,
-				})
-				if attempt_abort ~= nil then return attempt_abort, attempt_abort_stats end
-				local candidate = viable_candidates[attempts + 1]
+				local c = next_candidate()
+				if not c then
+					last_reason = "candidate pool exhausted"
+					break
+				end
 				attempts = attempts + 1
 				relocation_attempts = relocation_attempts + 1
 				if attempts > 1 then relocation_retries = relocation_retries + 1 end
-				local new_pos, nx, ny = candidate.point, candidate.x, candidate.y
-				last_candidate = "world=" .. tostring(nx) .. "," .. tostring(ny)
-					.. ":sample_hex=" .. tostring(candidate.q) .. "," .. tostring(candidate.r)
-				local attempt_debug
-				if debug_record and #debug_record.attempts
-					< relocation_debug.maximum_attempts_per_marker then
-					attempt_debug = {
-						attempt = attempts, sample_q = candidate.q, sample_r = candidate.r,
-						x = nx, y = ny, source = candidate.source, pre_ok = true,
-						passable = candidate.passable, flatness = candidate.flatness,
-						buildable = candidate.buildable, unobstructed = candidate.unobstructed,
-						fallback_clearance = candidate.fallback_clearance,
-						neighborhood = describe_candidate_neighborhood(candidate, marker),
-					}
-					debug_record.attempts[#debug_record.attempts + 1] = attempt_debug
-				end
-				local before_move = ObjectPos(marker)
-				local ok_move, move_error = pcall(marker.SetPos, marker, new_pos)
-				if not ok_move then
-					setpos_failed = setpos_failed + 1
-					item_setpos_failed = item_setpos_failed + 1
-					last_reason = "SetPos failed: " .. tostring(move_error)
-					note_relocation_rejection("setpos", last_reason)
-					if attempt_debug then attempt_debug.rejection = last_reason end
+				-- Terrain-Z snapping preserves x and y, so the spacing verdict is the same before
+				-- and after it. Take it first: at a saturated site nearly every candidate is
+				-- rejected here, and the tracker memoises the verdict per candidate table, so the
+				-- later markers of a cluster reuse it instead of re-probing terrain.
+				local spacing_ok, active_repulsion
+				if density_fallback then
+					active_repulsion = strict_repulsion
+					spacing_ok = strict_repulsion.CanPlaceUnique(c)
+				elseif marker_is_topup then
+					active_repulsion = strict_repulsion
+					spacing_ok = strict_repulsion.CanPlace(c, profile)
 				else
+					active_repulsion = topup_only_repulsion
+					spacing_ok = topup_only_repulsion.CanPlace(c, profile)
+				end
+				if not spacing_ok then
+					repulsion_rejected = repulsion_rejected + 1
+					item_repulsion_rejected = item_repulsion_rejected + 1
+					last_candidate = "world=" .. tostring(c.x) .. "," .. tostring(c.y)
+						.. ":sample_hex=" .. tostring(c.q) .. "," .. tostring(c.r)
+					last_repulsion_detail = tostring(
+						active_repulsion and active_repulsion.Stats().last_rejection or "")
+					last_reason = "candidate violates enrichment repulsion"
+				else
+					local new_pos = point(c.x, c.y)
+					if type(new_pos.SetTerrainZ) == "function" then
+						local ok_z, snapped = pcall(new_pos.SetTerrainZ, new_pos, map)
+						if ok_z and snapped then new_pos = snapped end
+					end
+					local nx, ny
+					if new_pos and type(new_pos.xy) == "function" then nx, ny = new_pos:xy() end
+					last_candidate = "world=" .. tostring(nx) .. "," .. tostring(ny)
+						.. ":sample_hex=" .. tostring(c.q) .. "," .. tostring(c.r)
+					if not CanReceiveDeposit(map, new_pos, validation_context) then
+						snapped_rejected = snapped_rejected + 1
+						item_snapped_rejected = item_snapped_rejected + 1
+						last_reason = "terrain-snapped candidate not reachable/buildable/unobstructed"
+					else
+						local ok_move, move_error = pcall(marker.SetPos, marker, new_pos)
+						if not ok_move then
+							setpos_failed = setpos_failed + 1
+							item_setpos_failed = item_setpos_failed + 1
+							last_reason = "SetPos failed: " .. tostring(move_error)
+						else
 							local actual_pos = ObjectPos(marker)
 							local ax, ay
 							if actual_pos and type(actual_pos.xy) == "function" then
@@ -11253,9 +11910,9 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 							local actual_fallback_clearance, actual_q, actual_r =
 								fallback_clearance_hex(actual_candidate, marker)
 							actual_candidate.q, actual_candidate.r = actual_q, actual_r
-							local actual_spacing_ok = ax == nx and ay == ny
-								and type(actual_fallback_clearance) == "number"
-								and actual_fallback_clearance >= fallback_minimum_hex
+							-- The spacing verdict above only covers the point it was taken at, so
+							-- re-check whenever snapping or SetPos landed the marker elsewhere.
+							local actual_spacing_ok = ax == c.x and ay == c.y
 							if not actual_spacing_ok and type(ax) == "number" then
 								if density_fallback then
 									actual_spacing_ok = strict_repulsion.CanPlaceUnique(actual_candidate)
@@ -11266,28 +11923,22 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 									actual_spacing_ok = topup_only_repulsion.CanPlace(
 										actual_candidate, profile)
 								end
-								actual_spacing_ok = actual_spacing_ok == true
-									and type(actual_fallback_clearance) == "number"
-									and actual_fallback_clearance >= fallback_minimum_hex
 							end
-							-- The exact destination was fully obstruction-checked immediately before SetPos.
-							-- Moving the marker is the only intervening object-grid mutation, so rerunning
-							-- IsDepositObstructed here can see the marker itself and falsely reject Metals.
-							-- Require exact coordinate identity and recheck the complete terrain/reachability
-							-- conjunction; any snap/drift remains a hard rejection.
-							local actual_exact = actual_pos and ax == nx and ay == ny
-							local actual_terrain_ok = actual_exact
-								and CanReceiveDepositTerrain(map, actual_pos, validation_context) == true
-							if actual_terrain_ok and actual_spacing_ok then
+							if actual_pos and CanReceiveDeposit(
+								map, actual_pos, validation_context)
+								and actual_spacing_ok then
 								success = true
 								successful_pos = actual_pos
 								successful_candidate = actual_candidate
-								successful_source_candidate = candidate.source_candidate
 								successful_fallback_clearance = actual_fallback_clearance
-								if attempt_debug then
-									attempt_debug.result = "accepted"
-									attempt_debug.actual_q = actual_q
-									attempt_debug.actual_r = actual_r
+								-- A committed position leaves the shared pool: a density fallback
+								-- commits nothing to either tracker, so this removal is what stops
+								-- a later marker from reusing the same hex.
+								for pool_i = 1, #candidates do
+									if candidates[pool_i] == c then
+										table.remove(candidates, pool_i)
+										break
+									end
 								end
 							else
 								postmove_rejected = postmove_rejected + 1
@@ -11295,7 +11946,7 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 								if not actual_spacing_ok then
 									repulsion_rejected = repulsion_rejected + 1
 									item_repulsion_rejected = item_repulsion_rejected + 1
-									local active_repulsion = density_fallback
+									active_repulsion = density_fallback
 										and strict_repulsion or marker_is_topup
 										and strict_repulsion or topup_only_repulsion
 									last_repulsion_detail = tostring(
@@ -11304,29 +11955,12 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 								last_reason = actual_pos
 									and "actual marker position failed terrain/repulsion validation"
 									or "actual marker position unavailable"
-								if attempt_debug then
-									attempt_debug.rejection = last_reason
-									attempt_debug.actual_x = ax
-									attempt_debug.actual_y = ay
-									attempt_debug.actual_exact = actual_exact == true
-									attempt_debug.terrain_ok = actual_terrain_ok == true
-									attempt_debug.repulsion = last_repulsion_detail
-								end
-								local rollback_ok = before_move and pcall(marker.SetPos, marker, before_move)
-								if not rollback_ok then
-									last_reason = last_reason .. ":rollback_failed"
-									note_relocation_rejection("rollback", last_reason)
-									break
-								end
 							end
+						end
+					end
 				end
 			end
 			if success then
-				remove_committed_candidate(successful_source_candidate)
-				if debug_record then
-					debug_record.result = "moved"
-					debug_record.attempt_count = attempts
-				end
 				if not density_fallback then
 					strict_repulsion.Commit(successful_candidate, profile, marker)
 					if marker_is_topup then
@@ -11334,12 +11968,15 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 					end
 				end
 				moved = moved + 1
-				marker.SuperBigMapUndergroundFallbackSpacingRelaxed = nil
 				if type(successful_fallback_clearance) == "number"
 					and successful_fallback_clearance < math.huge then
 					fallback_clearance_minimum_move = fallback_clearance_minimum_move == nil
 						and successful_fallback_clearance
 						or math.min(fallback_clearance_minimum_move, successful_fallback_clearance)
+					if successful_fallback_clearance < UndergroundFallbackMinimumHexDistance() then
+						fallback_clearance_relaxed_moves = fallback_clearance_relaxed_moves + 1
+						marker.SuperBigMapUndergroundFallbackSpacingRelaxed = true
+					end
 					marker.SuperBigMapReachabilityRelocationFallbackClearanceHex =
 						successful_fallback_clearance
 				end
@@ -11368,13 +12005,6 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 					marker.SuperBigMapWonderConflictRelocated = true
 				end
 			else
-				if debug_record then
-					debug_record.result = "unresolved"
-					debug_record.attempt_count = attempts
-					debug_record.failure = tostring(last_reason)
-					debug_record.last_candidate = tostring(last_candidate)
-					debug_record.last_repulsion = tostring(last_repulsion_detail)
-				end
 				unresolved = unresolved + 1
 				unresolved_by_class[class] = (unresolved_by_class[class] or 0) + 1
 				unresolved_by_resource[resource] = (unresolved_by_resource[resource] or 0) + 1
@@ -11382,6 +12012,7 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 					.. ":failure=" .. tostring(last_reason)
 					.. ":attempts=" .. tostring(attempts)
 					.. ":max_attempts=" .. tostring(max_attempts)
+					.. ":refills=" .. tostring(refills)
 					.. ":candidates_before=" .. tostring(candidates_before)
 					.. ":candidates_after=" .. tostring(#candidates)
 					.. ":last_candidate=" .. tostring(last_candidate)
@@ -11391,10 +12022,6 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 					.. ":postmove_rejected=" .. tostring(item_postmove_rejected)
 					.. ":last_repulsion=" .. tostring(last_repulsion_detail)
 			end
-			heartbeat("underground-relocation-marker", success and "AFTER" or "ERROR", {
-				index = invalid_i, class = class, resource = resource,
-				attempts = attempts, viable = #viable_candidates, success = success,
-			})
 		end
 	end
 	if #concrete_moves > 0 then MoveConcreteImprints(map, concrete_moves) end
@@ -11403,6 +12030,7 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 		unrevealed_placed = unrevealed_placed,
 		unresolved = unresolved, candidates_built = pool_built,
 		candidates_reused = pool_reused,
+		pool_refills = pool_refills, candidates_refilled = pool_refilled,
 		relocation_attempts = relocation_attempts, relocation_retries = relocation_retries,
 		snapped_rejected = snapped_rejected, setpos_failed = setpos_failed,
 		postmove_rejected = postmove_rejected, repulsion_rejected = repulsion_rejected,
@@ -11429,27 +12057,6 @@ function DepositRules.RelocateUnreachableUndergroundEnrichments(map, options)
 		topup_only_first_rejection = topup_only_repulsion.Stats().first_rejection,
 		topup_only_last_rejection = topup_only_repulsion.Stats().last_rejection,
 	}
-	relocation_debug.complete = true
-	relocation_debug.moved = moved
-	relocation_debug.unresolved = unresolved
-	relocation_debug.unresolved_details = stats.unresolved_details
-	relocation_debug.records_count = #relocation_debug.records
-	local after_hash = 5381
-	for i, item in ipairs(invalid) do
-		local pos = item.marker and ObjectPos(item.marker)
-		local x, y
-		if pos and type(pos.xy) == "function" then x, y = pos:xy() end
-		after_hash = update_state_hash(after_hash, i)
-		after_hash = update_state_hash(after_hash, item.marker and item.marker.class)
-		after_hash = update_state_hash(after_hash, item.marker and item.marker.resource)
-		after_hash = update_state_hash(after_hash, x)
-		after_hash = update_state_hash(after_hash, y)
-	end
-	relocation_debug.live_after_hash = after_hash
-	heartbeat("underground-enrichment-relocation", unresolved == 0 and "AFTER" or "ERROR", {
-		invalid = #invalid, moved = moved, unresolved = unresolved,
-		candidates_built = pool_built, relocation_attempts = relocation_attempts,
-	})
 	AuditEmit("UNDERGROUND_ENRICHMENT_REACHABILITY", stats, map)
 	return unresolved == 0, stats
 end
@@ -11698,18 +12305,6 @@ function DepositRules.DebugAuditFinalEnrichments(map, reason)
 		repulsion_first_duplicate_hex_pair = tostring(
 			repulsion_stats and repulsion_stats.first_duplicate_hex_pair),
 		repulsion_violations = tostring(repulsion_stats and repulsion_stats.repulsion_violations),
-		repulsion_spatial_index_requested = tostring(repulsion_stats
-			and repulsion_stats.hard_spacing_spatial_index_requested),
-		repulsion_spatial_index_used = tostring(repulsion_stats
-			and repulsion_stats.hard_spacing_spatial_index_used),
-		repulsion_spatial_index_fallback = tostring(repulsion_stats
-			and repulsion_stats.hard_spacing_spatial_index_fallback_reason),
-		repulsion_spatial_index_checked_pairs = tostring(repulsion_stats
-			and repulsion_stats.checked_pairs),
-		repulsion_spatial_index_candidate_pairs = tostring(repulsion_stats
-			and repulsion_stats.hard_spacing_spatial_index_candidate_pairs),
-		repulsion_spatial_index_pruned_pairs = tostring(repulsion_stats
-			and repulsion_stats.hard_spacing_spatial_index_pruned_pairs),
 		ring_ok = tostring(ring_ok), ring_violations = tostring(ring_stats and ring_stats.violations),
 		resource_status = type(density.resources) == "table" and tostring(density.resources.complete) or "missing",
 		resource_shortfall = type(density.resources) == "table" and density.resources.remaining_shortfall or "missing",
@@ -11778,18 +12373,139 @@ end
 
 DepositRules.IsResourceDepositMarker = IsResourceDepositMarker
 
--- Reveal the clones inside a scanned sector's area (called from the SectorScanned handler).
+-- A commander grants one discovered deposit independently of sector scanning.
+-- Persist the exact grant, including completion after depletion, so scan cleanup
+-- cannot erase it and a repeated initialization cannot grant another deposit.
+local function IsCommanderStartDeposit(map, obj)
+	local grant = map and map.SuperBigMapCommanderStartDeposit
+	return type(grant) == "table" and obj ~= nil
+		and (obj == grant.deposit or obj == grant.marker)
+end
+
+function DepositRules.RevealCommanderStartDeposit(map, repairing_save)
+	local grid = SuperBigMap.SectorGrid
+	if not map or not grid or not grid.IsModMap(map) or IsUndergroundMap(map)
+		or not map.City or not map.City.InitialSector then return true end
+	if type(map.SuperBigMapCommanderStartDeposit) == "table" then return true end
+	local get_profile = Global("GetCommanderProfile")
+	local profile = type(get_profile) == "function" and get_profile()
+	local id = profile and profile.id
+	local class, resource
+	if id == "hydroengineer" then
+		class, resource = "SubsurfaceDepositWater", "Water"
+	elseif id == "astrogeologist" then
+		class, resource = "SubsurfaceDepositPreciousMetals", "PreciousMetals"
+	else
+		return true
+	end
+	local center = map.City.InitialSector.area:Center()
+	local valid = Global("IsValid")
+	local function HasPlacedDeposit(marker)
+		return marker.placed_obj and (type(valid) ~= "function" or valid(marker.placed_obj))
+	end
+	-- A physically placed start-footprint deposit can still be undiscovered.
+	-- Only an actually revealed deposit already satisfies the commander bonus.
+	local deposit = map:MapFindNearest(center, "map", class, function(obj)
+		return obj.revealed == true
+	end)
+	local marker = deposit and deposit.marker
+	if not deposit then
+		-- Old saves have no grant record. A revealed, spent marker is evidence
+		-- that discovery already happened; never replace an exhausted deposit.
+		if repairing_save then
+			local spent = map:MapFindNearest(center, "map", "SubsurfaceDepositMarker", function(obj)
+				return obj.resource == resource and obj.revealed == true
+					and obj.is_placed == true and not HasPlacedDeposit(obj)
+			end)
+			if spent then
+				map.SuperBigMapCommanderStartDeposit = { profile = id, marker = spent, deposit = false }
+				return true
+			end
+		end
+		marker = map:MapFindNearest(center, "map", "SubsurfaceDepositMarker", function(obj)
+			return obj.resource == resource and type(obj.depth_layer) == "number"
+				and obj.depth_layer <= 1
+				and (obj.is_placed ~= true or HasPlacedDeposit(obj))
+		end)
+		if not marker then return false, "commander start deposit marker unavailable: " .. id end
+		deposit = marker.placed_obj
+		if not deposit or (type(valid) == "function" and not valid(deposit)) then
+			marker.revealed = true
+			deposit = marker:PlaceDeposit()
+		end
+		if not deposit then return false, "commander start deposit placement failed: " .. id end
+	end
+	map.SuperBigMapCommanderStartDeposit = { profile = id, marker = marker, deposit = deposit }
+	local pending = map.SuperBigMapScanHiddenDeposits
+	if type(pending) == "table" then pending[deposit] = nil end
+	if marker then marker.revealed = true end
+	SetRevealedState(deposit, true)
+	return true
+end
+
+-- Placement parity does not grant discovery in a different destination sector.
+-- Called in the existing start-placement loop, before deferred GameInit/FX.
+-- Return false only when discovery must wait for the actual destination scan.
+function DepositRules.InitializeSurfaceDepositDiscovery(map, obj)
+	local grid = SuperBigMap.SectorGrid
+	if not map or not obj or not grid or not grid.IsModMap(map) or IsUndergroundMap(map)
+		or not map.City or cfg().STRETCH_ENFORCE_SCAN_GATE ~= true then return true end
+	if IsCommanderStartDeposit(map, obj) then return true end
+	if not IsScanGatedDeposit(obj) and not IsKindOfSafe(obj, "TerrainDeposit") then return true end
+	local pos = ObjectPos(obj)
+	if not pos then return true end
+	local x, y = pos:xy()
+	local sector = SectorAtPoint(map, x, y)
+	if sector and (sector.status == "scanned" or sector.status == "deep scanned") then return true end
+	local pending = map.SuperBigMapScanHiddenDeposits
+	if type(pending) ~= "table" then pending = {}; map.SuperBigMapScanHiddenDeposits = pending end
+	pending[obj] = true
+	obj.revealed = false
+	obj:SetVisible(false)
+	return false
+end
+
+-- Only the small set of start objects awaiting discovery is visited, never the
+-- whole map. The MapVar survives saves; TerrainDeposit's default-true flag does
+-- not, so restore that flag from the pending set on load before UI display.
+function DepositRules.RestorePendingSurfaceDiscovery(map, scanned_sector)
+	local grid = SuperBigMap.SectorGrid
+	local pending = map and map.SuperBigMapScanHiddenDeposits
+	if type(pending) ~= "table" or not grid or not grid.IsModMap(map) or IsUndergroundMap(map)
+		or not map.City or cfg().STRETCH_ENFORCE_SCAN_GATE ~= true then return end
+	local valid, restored = Global("IsValid"), 0
+	for obj in pairs(pending) do
+		if type(valid) == "function" and not valid(obj) then
+			pending[obj] = nil
+		else
+			local pos = ObjectPos(obj)
+			local x, y
+			if pos then x, y = pos:xy() end
+			local sector = pos and SectorAtPoint(map, x, y)
+			if not scanned_sector or sector == scanned_sector then
+				if sector and (sector.status == "scanned" or sector.status == "deep scanned") then
+					pending[obj] = nil
+					SetRevealedState(obj, true)
+					if type(obj.PickVisibilityState) ~= "function" then
+						local show_icons = Global("ShouldShowResourceIcons")
+						obj:SetVisible(Global("g_SignsVisible") == true
+							and type(show_icons) == "function" and show_icons())
+					end
+					restored = restored + 1
+				elseif not scanned_sector then
+					obj.revealed = false
+					obj:SetVisible(false)
+				end
+			end
+		end
+	end
+	return restored
+end
+
 -- STRETCH scan-gate enforcement (config STRETCH_ENFORCE_SCAN_GATE). The stretch moves every
--- generated marker AND every already-spawned deposit/anomaly to position * (full/source). The
--- start sector's enrichments were REVEALED at generation; after the move they land in OTHER,
--- unscanned sectors -- still visible (the "enrichments visible in G15/H15 while only K11 is
--- scanned" report). Conversely, markers that moved INTO the already-scanned start sector never
--- got their scan-time placement. Fix both:
---   A) any revealed scan-gated deposit/anomaly now sitting in an UNSCANNED sector is hidden and
---      flagged SuperBigMapEnrichmentClone, so the existing OnSectorScanned reveal shows it when its
---      sector is actually scanned;
---   B) every SCANNED sector gets vanilla's own RevealDeposits over its markers (places/reveals
---      what moved in), plus a reveal of any hidden scan-gated objects inside it.
+-- generated marker to position * (full/source). Start replay initializes discovery at placement;
+-- this existing pass keeps physical surface-spawn parity and fills the scanned destination.
+-- It does not add a whole-map badge-visibility sweep.
 function DepositRules.EnforceScanGateAfterStretch(map)
 	if not ExpansionStepEnabled(2) or not ExpansionStepEnabled(20) then return end
 	if cfg().STRETCH_ENFORCE_SCAN_GATE ~= true then return end
@@ -11799,38 +12515,7 @@ function DepositRules.EnforceScanGateAfterStretch(map)
 	if not map or not city or type(map.MapForEach) ~= "function" or type(get_sector) ~= "function" then
 		return
 	end
-	-- A) hide revealed scan-gated objects that now sit in unscanned sectors.
-	-- EXCEPT the staged start spawns: those ARE vanilla's own initial reveal, replayed by source
-	-- identity, so their reveal state is not a stretch leak to be corrected. Un-revealing one here
-	-- also runs BEFORE the engine's deferred ExplorableObject:GameInit, which is what plays the
-	-- free "Revealed"/moment-"true" FX carrier (Particles_1LtXWp8i) from the object's reveal state;
-	-- the carrier is then never created and the map is short exactly that ParSystem (b2-07,
-	-- artifacts/b207_parsystem_verdict.md). A later un-reveal would not have destroyed it - the
-	-- "Revealed" ActionFXRemove rules key on FxId "Revealed", which that preset does not set.
-	local hidden, staged_reveal_kept = 0, 0
-	local function hide_leaks(class_name)
-		pcall(map.MapForEach, map, "map", class_name, function(obj)
-			if not (obj and IsScanGatedDeposit(obj)) then return end
-			if obj.revealed ~= true then return end
-			if rawget(obj, "SuperBigMapStagedStartSpawn") == true then
-				staged_reveal_kept = staged_reveal_kept + 1
-				return
-			end
-			local pos = ObjectPos(obj)
-			if not pos or type(pos.xy) ~= "function" then return end
-			local px, py = pos:xy()
-			if px == nil then return end
-			local ok_s, sector = pcall(get_sector, city, px, py)
-			if ok_s and sector and not SectorIsScanned(sector) then
-				SetRevealedState(obj, false)
-				-- Flag so the existing OnSectorScanned reveal path shows it on a real scan.
-				obj.SuperBigMapEnrichmentClone = true
-				hidden = hidden + 1
-			end
-		end)
-	end
-	hide_leaks("SubsurfaceDeposit")
-	hide_leaks("SubsurfaceAnomaly")
+	-- Start objects already have their destination-based discovery state at placement.
 	-- A2) spawned SURFACE / CONCRETE deposits: these spawn at scan time, so the only pre-spawned
 	-- ones are the start sector's -- which the stretch moved into unscanned sectors (visible
 	-- deposit icons + painted regolith, the "concrete still visible" report). Despawn the spawned
@@ -11853,8 +12538,8 @@ function DepositRules.EnforceScanGateAfterStretch(map)
 	local fx1 = tonumber(map.SuperBigMapStartFootprintX1)
 	local fy1 = tonumber(map.SuperBigMapStartFootprintY1)
 	local footprint_ok = fx0 ~= nil and fy0 ~= nil and fx1 ~= nil and fy1 ~= nil
-	-- Vanilla's fallback initial reveal scans a second, nearest-concrete sector; its
-	-- stretched image is a second exempt footprint (SuperBigMapStartFootprint2*).
+	-- Older expanded generations could publish a second fallback footprint. New generations clear
+	-- it to enforce one initial reveal, but honoring it here preserves compatibility with old saves.
 	local gx0 = tonumber(map.SuperBigMapStartFootprint2X0)
 	local gy0 = tonumber(map.SuperBigMapStartFootprint2Y0)
 	local gx1 = tonumber(map.SuperBigMapStartFootprint2X1)
@@ -11868,6 +12553,7 @@ function DepositRules.EnforceScanGateAfterStretch(map)
 	pcall(map.MapForEach, map, "map", "DepositMarker", function(marker)
 		if not (marker and IsResourceDepositMarker(marker)) then return end
 		if marker.is_placed ~= true then return end
+		if IsCommanderStartDeposit(map, marker) then return end
 		local pos = ObjectPos(marker)
 		if not pos or type(pos.xy) ~= "function" then return end
 		local px, py = pos:xy()
@@ -11951,7 +12637,7 @@ function DepositRules.EnforceScanGateAfterStretch(map)
 	map.SuperBigMapScanGateFootprintKept = footprint_kept
 	map.SuperBigMapScanGateDespawned = despawned
 	map.SuperBigMapScanGateStagedSkipped = staged_skipped
-	map.SuperBigMapScanGateStagedRevealKept = staged_reveal_kept
+	map.SuperBigMapScanGateStagedRevealKept = 0
 end
 
 function DepositRules.OnSectorScanned(status, sector)
@@ -11986,12 +12672,13 @@ function DepositRules.OnSectorScanned(status, sector)
 			SetRevealedState(obj, true)
 		end
 	end)
-	-- SubsurfaceAnomaly is not a SubsurfaceDeposit subclass; sweep it too.
+	-- Keep the explicit anomaly path for older game versions too.
 	pcall(map.MapForEach, map, area, "SubsurfaceAnomaly", function(obj)
 		if obj and obj.SuperBigMapEnrichmentClone and IsScanGatedDeposit(obj) then
 			SetRevealedState(obj, true)
 		end
 	end)
+	DepositRules.RestorePendingSurfaceDiscovery(map, sector)
 end
 
 DepositRules.ClearTopUpPlacementPool = ClearTopUpPlacementPool

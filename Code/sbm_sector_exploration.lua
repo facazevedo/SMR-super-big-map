@@ -31,7 +31,7 @@ local function UndergroundExplorationUiOn(city)
 	if (SuperBigMap.Config or {}).UNDERGROUND_EXPLORATION_UI ~= true or not city then return false end
 	local ok, map, env = pcall(function()
 		local current_map = city:GetMap()
-		return current_map, current_map and current_map.mapdata and current_map.mapdata.Environment
+		return current_map, current_map and current_map.mapdata and Engine.MapDataEnvironment(current_map.mapdata)
 	end)
 	-- IsExplorationAvailable_Queue is also consulted by vanilla InitSectors. Advertising the
 	-- informational underground UI before the atomic stretch is complete makes vanilla run
@@ -719,6 +719,7 @@ end
 local function DestroyMapSectorObjects(map, keep)
 	local done_object = Global("DoneObject")
 	local is_valid = Global("IsValid")
+	local delete_thread, current_thread = Global("DeleteThread"), Global("CurrentThread")
 	if type(done_object) ~= "function" then return 0, 0 end
 	local objects = MapSectorObjects(map)
 	local removed = 0
@@ -726,8 +727,26 @@ local function DestroyMapSectorObjects(map, keep)
 		local sector = objects[i]
 		local valid = type(is_valid) ~= "function" or SafeCall(is_valid, sector) == true
 		if valid and not (keep and keep[sector]) then
-			pcall(done_object, sector)
-			removed = removed + 1
+			-- MapObject:CreateGameTimeThread is map-owned, not object-owned.
+			-- Vanilla's scan notification sleeps before reading sector:GetMap();
+			-- deleting an obsolete sector alone leaves that worker using a dead
+			-- CObject after unpausing/loading. Cancel only the discarded owner's
+			-- worker, before destruction. Kept sectors are never touched.
+			local notification = sector.notify_thread
+			local stopped = not notification
+			if notification and type(delete_thread) == "function"
+				and (type(current_thread) ~= "function" or notification ~= current_thread()) then
+				stopped = pcall(delete_thread, notification)
+				if stopped then sector.notify_thread = false end
+			end
+			-- Defer a caller-owned worker or failed cancellation instead of
+			-- destroying its owner and allowing a delayed invalid-object access.
+			if stopped then
+				local ok = pcall(done_object, sector)
+				if ok and (type(is_valid) ~= "function" or SafeCall(is_valid, sector) == false) then
+					removed = removed + 1
+				end
+			end
 		end
 	end
 	return removed, #objects
@@ -1217,10 +1236,17 @@ local function StageNativeStartSpawns(map, revealed, spawn_positions)
 					local ok_xy, vx, vy = pcall(spawn.xy, spawn)
 					if ok_xy then spawn_x, spawn_y = tonumber(vx), tonumber(vy) end
 				end
+				-- Vanilla's own measure of a deposit (InitialReveal ranks sectors by it); the start
+				-- sector choice on the expanded map ranks the stretched footprint's sectors by it too.
+				local amount
+				if (marker.resource or "") ~= "" and type(marker.GetEstimatedAmount) == "function" then
+					local ok_amount, value = pcall(marker.GetEstimatedAmount, marker)
+					if ok_amount then amount = tonumber(value) end
+				end
 				local record = {
 					sector = tostring(sec.id), winner = wi, depth = depth, order = i,
 					class = tostring(marker.class or "?"),
-					resource = tostring(marker.resource or ""),
+					resource = tostring(marker.resource or ""), amount = amount,
 					depth_layer = tonumber(rawget(marker, "depth_layer")),
 					source_x = sx, source_y = sy, source_z = sz,
 					source_hash = rawget(marker, "SuperBigMapNativeSourceHash"),
@@ -1276,6 +1302,7 @@ local function StageNativeBreakthroughOrder(map)
 		end
 		order[#order + 1] = {
 			class = tostring(marker.class or "?"), source_x = sx, source_y = sy,
+			source_handle = marker.handle,
 		}
 	end
 	return order
@@ -1401,7 +1428,9 @@ local function VanillaStartPick(city, map)
 	-- taken under exactly the geometry vanilla's own scan would have used.
 	local staged, staged_stats, staged_error
 	if ok_pick and type(revealed) == "table" and #revealed > 0 then
-		local ok_stage, result, extra = pcall(StageNativeStartSpawns, map, revealed, spawn_positions)
+		-- The expanded-map contract reveals exactly one initial sector. Vanilla may return an
+		-- auxiliary fallback sector, but importing it would silently reveal a second sector.
+		local ok_stage, result, extra = pcall(StageNativeStartSpawns, map, { revealed[1] }, spawn_positions)
 		if ok_stage and type(result) == "table" then
 			staged, staged_stats = result, extra
 		else
@@ -1415,17 +1444,13 @@ local function VanillaStartPick(city, map)
 	if not (ok_pick and type(revealed) == "table" and #revealed > 0) then
 		return nil, "InitialReveal failed: " .. tostring(revealed)
 	end
-	-- Vanilla can return a second, nearest-concrete sector in its fallback branch, and it SCANS
-	-- that sector, so its content spawns. Capture every winner: the first stays the transform
-	-- anchor, the second drives the auxiliary reveal (its absence measured as b2-04's missing
-	-- TerrainDepositConcrete).
-	local winners = {}
-	for _, sec in ipairs(revealed) do
-		local mn, mx = sec.area:min(), sec.area:max()
-		local x0, y0 = mn:xy()
-		local x1, y1 = mx:xy()
-		winners[#winners + 1] = { x0 = x0, y0 = y0, x1 = x1, y1 = y1, id = sec.id }
-	end
+	-- Preserve only the deterministic primary anchor. This keeps destination initialization at the
+	-- rule-required single revealed sector even when vanilla's fallback returns an auxiliary one.
+	local sec = revealed[1]
+	local mn, mx = sec.area:min(), sec.area:max()
+	local x0, y0 = mn:xy()
+	local x1, y1 = mx:xy()
+	local winners = { { x0 = x0, y0 = y0, x1 = x1, y1 = y1, id = sec.id } }
 	if type(staged) ~= "table" then
 		error("native start spawn staging failed: " .. tostring(staged_error))
 	end
@@ -1464,14 +1489,16 @@ local function StageVanillaStartSelection(map, selection, reason)
 	map.SuperBigMapVanillaStartSourceY0 = winner.y0
 	map.SuperBigMapVanillaStartSourceX1 = winner.x1
 	map.SuperBigMapVanillaStartSourceY1 = winner.y1
-	-- Vanilla's InitialReveal fallback also reveals the nearest concrete sector (revealed[2],
-	-- Exploration.lua:971-976). Its content spawns in vanilla, so it must spawn here too.
-	local second = selection.winners[2]
-	map.SuperBigMapVanillaStartSource2Sector = second and second.id or nil
-	map.SuperBigMapVanillaStartSource2X0 = second and second.x0 or nil
-	map.SuperBigMapVanillaStartSource2Y0 = second and second.y0 or nil
-	map.SuperBigMapVanillaStartSource2X1 = second and second.x1 or nil
-	map.SuperBigMapVanillaStartSource2Y1 = second and second.y1 or nil
+	-- Clear obsolete auxiliary annotations in case this path is re-entered after a Lua reload.
+	map.SuperBigMapVanillaStartSource2Sector = nil
+	map.SuperBigMapVanillaStartSource2X0 = nil
+	map.SuperBigMapVanillaStartSource2Y0 = nil
+	map.SuperBigMapVanillaStartSource2X1 = nil
+	map.SuperBigMapVanillaStartSource2Y1 = nil
+	map.SuperBigMapStartFootprint2X0 = nil
+	map.SuperBigMapStartFootprint2Y0 = nil
+	map.SuperBigMapStartFootprint2X1 = nil
+	map.SuperBigMapStartFootprint2Y1 = nil
 	-- The staged native spawn set travels with the destination map: it is the single source of
 	-- truth for what the initial reveal may spawn, and the parity dump reads it back as evidence.
 	if type(selection.staged) ~= "table" then
@@ -1527,7 +1554,7 @@ local function PatchInitialExplore()
 		local desired = map and map.SuperBigMapDesiredWidthTiles
 		local gen_t = map and map.SuperBigMapGeneratorWidthTiles
 		local expanded = type(desired) == "number" and type(gen_t) == "number" and desired > gen_t
-		local env = map and map.mapdata and map.mapdata.Environment
+		local env = map and map.mapdata and Engine.MapDataEnvironment(map.mapdata)
 		if not (expanded and env == "Surface"
 			and (SuperBigMap.Config or {}).STRETCH_VANILLA_START_SECTOR == true) then
 			-- Exact vanilla path with no reconstruction or extra random stream.
@@ -1618,14 +1645,15 @@ end
 -- Vanilla's RevealDeposits tail for one placed deposit: sector resource bookkeeping, the sector's
 -- revealed list, and the revealed flag its class uses. PlaceDeposit itself already registered the
 -- marker with the sector that owns the spawn position.
-local function RegisterStagedDeposit(city, record, marker, deposit, x, y)
+local function RegisterStagedDeposit(map, city, record, marker, deposit, x, y)
 	local get_sector = Global("GetMapSectorXY")
 	local is_kind = Global("IsKindOf")
+	local discovered = SuperBigMap.DepositRules.InitializeSurfaceDepositDiscovery(map, deposit)
 	if type(is_kind) == "function" then
 		if is_kind(deposit, "CrystalsBuilding") and type(deposit.SetRevealed) == "function" then
 			pcall(deposit.SetRevealed, deposit, true)
 		elseif is_kind(deposit, "ExplorableObject") then
-			deposit.revealed = true
+			deposit.revealed = discovered
 		end
 	end
 	if type(get_sector) ~= "function" then return end
@@ -1669,6 +1697,7 @@ local function ReplayStagedStartSpawns(map, city, staged, geom)
 				staged_markers[marker] = true
 				if marker.is_placed then
 					stats.already_placed = stats.already_placed + 1
+					SuperBigMap.DepositRules.InitializeSurfaceDepositDiscovery(map, marker.placed_obj)
 				else
 					local spawn = StagedDestinationSpawnPoint(record, marker, geom)
 					local deposit
@@ -1678,16 +1707,12 @@ local function ReplayStagedStartSpawns(map, city, staged, geom)
 					end
 					if deposit then
 						stats.placed = stats.placed + 1
-						-- Vanilla revealed this object during ITS start reveal, and the free
-						-- "Revealed"/moment-"true" FX carrier is played by the engine's own
-						-- ExplorableObject:GameInit from that reveal state. Any destination-side
-						-- pass that un-reveals the object before its GameInit runs deletes the
-						-- carrier from the map (b2-07: artifacts/b207_parsystem_verdict.md), so mark
-						-- it as vanilla's own and let those passes leave its reveal state alone.
+						-- Preserve placement provenance, not a discovery exemption. The final
+						-- destination sector controls visibility, including staged start spawns.
 						deposit.SuperBigMapStagedStartSpawn = true
 						if record.depth == "block" then stats.blockers = stats.blockers + 1 end
 						local sx, sy = spawn:xy()
-						RegisterStagedDeposit(city, record, marker, deposit, sx, sy)
+						RegisterStagedDeposit(map, city, record, marker, deposit, sx, sy)
 						placed_records[#placed_records + 1] = { record = record, marker = marker, deposit = deposit }
 					else
 						stats.failed = stats.failed + 1
@@ -1734,12 +1759,79 @@ local function SweepUnstagedStartSpawns(map, city, staged_markers)
 	return despawned
 end
 
+-- START_ANCHOR_HELPER_BEGIN
+local function SelectTransformedStartAnchor(overlaps, x0, y0, x1, y1)
+	local cx, cy = (x0 + x1 + 0.0) / 2, (y0 + y1 + 0.0) / 2
+	for i = 1, #overlaps do
+		local entry = overlaps[i]
+		if cx >= entry.x0 and cx < entry.x1 and cy >= entry.y0 and cy < entry.y1 then
+			return entry.sector
+		end
+	end
+	error("no expanded sector contains the transformed vanilla start anchor")
+	return nil -- The engine may log error() and continue instead of throwing.
+end
+-- START_ANCHOR_HELPER_END
+
+-- START_SECTOR_RULE_BEGIN
+-- Owner rule 2026-09-28. Vanilla's start sector stretches over exactly four expanded sectors and
+-- vanilla never starts in an empty one, but the sector under the stretched centre can be. Choose
+-- among the overlapped sectors by vanilla's own opening deposits at their expanded positions: if
+-- vanilla's sector had a Concrete deposit, only the sectors holding one qualify; then the most
+-- resources (vanilla's estimated amounts), then the most deposits, then the sector closest to the
+-- stretched centre, then the top-most, left-most - a fixed order, so a seed always gives one answer.
+-- `deposits` holds { x, y, amount, concrete } in expanded coordinates. Returns the chosen overlap
+-- entry's sector, the rule that decided, and a per-sector tally, or nil without deposits.
+local function ChooseStartSector(overlaps, deposits, cx, cy)
+	if type(deposits) ~= "table" or #deposits == 0 then return nil end
+	local tallies, had_concrete = {}, false
+	for i = 1, #overlaps do tallies[i] = { amount = 0, count = 0, concrete = false } end
+	for _, deposit in ipairs(deposits) do
+		if deposit.concrete then had_concrete = true end
+		for i = 1, #overlaps do
+			local entry = overlaps[i]
+			if deposit.x >= entry.x0 and deposit.x < entry.x1
+				and deposit.y >= entry.y0 and deposit.y < entry.y1 then
+				local tally = tallies[i]
+				tally.amount = tally.amount + (tonumber(deposit.amount) or 0)
+				tally.count = tally.count + 1
+				if deposit.concrete then tally.concrete = true end
+				break
+			end
+		end
+	end
+	local function pick(concrete_only)
+		local best_i, best
+		for i = 1, #overlaps do
+			local entry, tally = overlaps[i], tallies[i]
+			if not concrete_only or tally.concrete then
+				local ex, ey = (entry.x0 + entry.x1) / 2.0, (entry.y0 + entry.y1) / 2.0
+				local d2 = (ex - cx) * (ex - cx) + (ey - cy) * (ey - cy)
+				local key = { tally.amount, tally.count, -d2, -entry.y0, -entry.x0 }
+				local better = not best
+				if not better then
+					for k = 1, #key do
+						if key[k] ~= best[k] then better = key[k] > best[k]; break end
+					end
+				end
+				if better then best_i, best = i, key end
+			end
+		end
+		return best_i
+	end
+	local rule = "most resources"
+	local chosen = had_concrete and pick(true) or nil
+	if chosen then rule = "concrete" else chosen = pick(false) end
+	if not chosen then return nil end
+	return overlaps[chosen].sector, rule, tallies
+end
+-- START_SECTOR_RULE_END
+
 -- Post-stretch reveal: transform the annotated vanilla winner box and collect every live expanded
--- sector with positive-area overlap. Those sectors are the positional equivalents of the stretched
--- vanilla footprint. Run vanilla's own InitialReveal over that complete candidate set so its normal
--- metals/concrete, buildability, heat, and seeded-random rules choose the single initial winner.
--- Only that first winner is scanned; then replicate InitialExplore's tail (commander bonus deposit
--- plus forced overview SelectSector).
+-- sector with positive-area overlap. Keep vanilla's InitialReveal over that complete candidate set
+-- for its spawn-position decisions and seeded draws, but reveal only one of those sectors, chosen
+-- by ChooseStartSector from vanilla's opening deposits (the stretched centre only when there are
+-- none). Then replicate InitialExplore's tail.
 local function RevealVanillaStartSectors(map)
 	local State = SuperBigMap.State or {}
 	map = map or Global("MainMap")
@@ -1803,15 +1895,16 @@ local function RevealVanillaStartSectors(map)
 			if ok_heat and type(avg_heat) == "number" then sector.avg_heat = avg_heat end
 		end
 		local overlap = ix * iy
-		overlaps[#overlaps + 1] = { sector = sector, overlap = overlap }
+		overlaps[#overlaps + 1] = { sector = sector, overlap = overlap,
+			x0 = ax0, y0 = ay0, x1 = ax1, y1 = ay1 }
 	end)
 	if #overlaps == 0 then
 		error("no expanded sector intersects the transformed vanilla start sector")
 	end
 
 	-- A stretched 10x10 source sector can cover several 20x20 destination sectors. Every positive
-	-- intersection belongs to that transformed footprint, so let the exact vanilla selection logic
-	-- decide between all of them instead of imposing a second geometric policy.
+	-- intersection belongs to that transformed footprint. Preserve the complete candidate set for
+	-- vanilla's placement decisions and random stream; anchor selection is geometric below.
 	local candidates = {}
 	for i = 1, #overlaps do
 		local sector = overlaps[i].sector
@@ -1835,53 +1928,47 @@ local function RevealVanillaStartSectors(map)
 		and candidates[revealed[1]] == true) then
 		error("vanilla InitialReveal failed for transformed start candidates: " .. tostring(revealed))
 	end
-	local selected = revealed[1]
-	-- Vanilla's fallback branch returns an auxiliary nearest-concrete sector (revealed[2]) and
-	-- SCANS it, so its content spawns. The anchor (camera, InitialSector) stays vanilla's first
-	-- winner, but the scan set must be the whole revealed set or the auxiliary sector's deposits
-	-- are missing from the expanded map (measured: b2-04's TerrainDepositConcrete).
-	-- The staged native set is the source of truth for which deposits this reveal spawns,
-	-- and the scan below runs with marker lists emptied when it is active. Vanilla's
-	-- auxiliary nearest-concrete sector therefore no longer needs to be SCANNED for its
-	-- deposits to exist - the replay places them - and scanning it revealed a second
-	-- destination sector at game start when only the anchor should be explored.
-	local staged_set = data.staged
-	local staged_replay_active = (SuperBigMap.Config or {}).START_SPAWN_STAGED_REPLAY == true
-		and type(staged_set) == "table" and #staged_set > 0
-	local reveal_targets = { selected }
-	local winner2 = data.winners and data.winners[2]
-	if winner2 then
-		local w2cx = math.floor(origin_x + ((winner2.x0 + winner2.x1) * 0.5 - origin_x) * scale_x + 0.5)
-		local w2cy = math.floor(origin_y + ((winner2.y0 + winner2.y1) * 0.5 - origin_y) * scale_y + 0.5)
-		local w2_sector
-		Grid.ForEachSector(city, function(sector)
-			local a = sector and sector.area
-			if not a or w2_sector then return end
-			local mn, mx = a:min(), a:max()
-			local ax0, ay0 = mn:xy()
-			local ax1, ay1 = mx:xy()
-			if w2cx >= ax0 and w2cx < ax1 and w2cy >= ay0 and w2cy < ay1 then w2_sector = sector end
-		end)
-		if not w2_sector then
-			error("no expanded sector contains the transformed auxiliary concrete sector center")
-		end
-		if w2_sector ~= selected then
-			if not staged_replay_active then
-				reveal_targets[#reveal_targets + 1] = w2_sector
-			end
-			-- InitialReveal precomputed CanPlaceDeposit spawn positions only for the first
-			-- winner's candidate sectors; replicate its inner loop for the auxiliary sector
-			-- (Exploration.lua:900-906) so its surface markers spawn exactly the same way.
-			for j = 1, #(w2_sector.markers and w2_sector.markers.surface or "") do
-				local marker = w2_sector.markers.surface[j]
-				if marker and not spawn_positions[marker]
-					and type(marker.CanPlaceDeposit) == "function" then
-					local ok_sp, sp = pcall(marker.CanPlaceDeposit, marker)
-					if ok_sp and sp then spawn_positions[marker] = sp end
+	-- Vanilla's own opening deposits (the staged set), at the positions the replay below gives them.
+	local start_deposits = {}
+	if type(data.staged) == "table" and #data.staged > 0 then
+		local marker_index = BuildNativeSourceMarkerIndex(map)
+		local geom = { origin_x = origin_x, origin_y = origin_y, scale_x = scale_x, scale_y = scale_y }
+		for _, record in ipairs(data.staged) do
+			if record.can_place == true and record.resource ~= ""
+				and (record.depth == "surface" or record.depth == "subsurface") then
+				local marker = marker_index[tostring(record.class) .. ":" .. tostring(record.source_x)
+					.. ":" .. tostring(record.source_y)]
+				local spawn = marker and StagedDestinationSpawnPoint(record, marker, geom)
+				if spawn then
+					local sx, sy = spawn:xy()
+					start_deposits[#start_deposits + 1] = { x = sx, y = sy,
+						amount = tonumber(record.amount) or 0, concrete = record.resource == "Concrete" }
 				end
 			end
 		end
 	end
+	local selected, start_rule, tallies = ChooseStartSector(overlaps, start_deposits,
+		(x0 + x1) / 2.0, (y0 + y1) / 2.0)
+	if not selected then
+		-- No opening deposit to rank by (vanilla always has one): keep the stretched centre.
+		selected, start_rule = SelectTransformedStartAnchor(overlaps, x0, y0, x1, y1), "centre"
+	end
+	if not selected then return 0 end -- Do not clear existing reveals after a failed lookup.
+	-- Evidence for the rules probe: the decision and every candidate's tally.
+	local tally_parts = {}
+	for i = 1, #overlaps do
+		local t = tallies and tallies[i] or {}
+		tally_parts[#tally_parts + 1] = string.format("%s:%s:%s:%s:%s,%s,%s,%s",
+			tostring(overlaps[i].sector.id), tostring(t.amount or 0), tostring(t.count or 0),
+			t.concrete and "concrete" or "-", tostring(overlaps[i].x0), tostring(overlaps[i].y0),
+			tostring(overlaps[i].x1), tostring(overlaps[i].y1))
+	end
+	map.SuperBigMapStartSectorRule = start_rule
+	map.SuperBigMapStartSectorChosen = tostring(selected.id)
+	map.SuperBigMapStartSectorTally = table.concat(tally_parts, ";")
+	-- The expanded-map rule contract permits exactly one initial reveal. InitialReveal may return
+	-- multiple candidates or a neighbouring winner, but only the start anchor is scanned here.
+	local reveal_targets = { selected }
 	-- This is still initial generation: remove any accidental destination reveal produced while the
 	-- class wrapper was being reclaimed, then persist only vanilla's selected initial winner.
 	local done_object = Global("DoneObject")
@@ -1995,7 +2082,8 @@ local function RevealVanillaStartSectors(map)
 		-- for OnDepositsSpawned.
 		for i = 1, #placed_records do
 			local entry = placed_records[i]
-			if entry.record.depth == "subsurface" and entry.deposit.rare then
+			if entry.record.depth == "subsurface" and entry.deposit.rare
+				and entry.deposit.revealed == true then
 				local play_fx = Global("PlayFX")
 				local delayed = Global("DelayedCall")
 				if type(play_fx) == "function" and type(delayed) == "function" then
@@ -2015,8 +2103,8 @@ local function RevealVanillaStartSectors(map)
 			end)
 		end
 		-- The scan gate (DepositRules.EnforceScanGateAfterStretch) despawns deposits in unscanned
-		-- sectors. Part of vanilla's own start footprint necessarily lands in one, so the stretched
-		-- winner rects travel with the map exactly as the footprint path published them.
+		-- sectors. Preserve physical start deposits in the transformed footprint; their
+		-- discovery was initialized at placement to wait for the actual sector scan.
 		map.SuperBigMapStartFootprintX0 = x0
 		map.SuperBigMapStartFootprintY0 = y0
 		map.SuperBigMapStartFootprintX1 = x1
@@ -2024,12 +2112,6 @@ local function RevealVanillaStartSectors(map)
 		map.SuperBigMapStartFootprintBox = string.format("%s,%s,%s,%s", tostring(x0), tostring(y0),
 			tostring(x1), tostring(y1))
 		map.SuperBigMapStartFootprintSectors = #overlaps
-		if winner2 then
-			map.SuperBigMapStartFootprint2X0 = math.floor(origin_x + (winner2.x0 - origin_x) * scale_x + 0.5)
-			map.SuperBigMapStartFootprint2Y0 = math.floor(origin_y + (winner2.y0 - origin_y) * scale_y + 0.5)
-			map.SuperBigMapStartFootprint2X1 = math.floor(origin_x + (winner2.x1 - origin_x) * scale_x + 0.5)
-			map.SuperBigMapStartFootprint2Y1 = math.floor(origin_y + (winner2.y1 - origin_y) * scale_y + 0.5)
-		end
 		-- Evidence for the parity dump: every staged record must resolve and place, and the sweep
 		-- reports how much destination-side placement it had to undo.
 		map.SuperBigMapStartReplayRecords = stats.records
@@ -2093,7 +2175,10 @@ local function RevealVanillaStartSectors(map)
 			local sweep_valid = Global("IsValid")
 			pcall(map.MapForEach, map, "map", "DepositMarker", function(marker)
 				if not rawget(marker, "is_placed") then return end
-				if source_membership(marker) ~= false then return end
+				if source_membership(marker) ~= false then
+					SuperBigMap.DepositRules.InitializeSurfaceDepositDiscovery(map, marker.placed_obj)
+					return
+				end
 				local obj = rawget(marker, "placed_obj")
 				if obj and type(sweep_done) == "function"
 					and (type(sweep_valid) ~= "function" or sweep_valid(obj)) then
@@ -2166,6 +2251,9 @@ local function RevealVanillaStartSectors(map)
 					error("stretched start footprint " .. depth .. " placement failed: " .. tostring(count))
 				end
 				placed_extra = placed_extra + (tonumber(count) or 0)
+				for i = 1, #list do
+					SuperBigMap.DepositRules.InitializeSurfaceDepositDiscovery(map, list[i].placed_obj)
+				end
 			end
 		end
 		-- Vanilla's rare-anomaly "Revealed" FX (a persistent ParSystem carrier) fires from
@@ -2176,7 +2264,7 @@ local function RevealVanillaStartSectors(map)
 		for i = 1, #pending.subsurface do
 			local marker = pending.subsurface[i].marker
 			local obj = rawget(marker, "placed_obj")
-			if obj and rawget(obj, "rare") then
+			if obj and rawget(obj, "rare") and obj.revealed == true then
 				local play_fx = Global("PlayFX")
 				local delayed = Global("DelayedCall")
 				if type(play_fx) == "function" and type(delayed) == "function" then
@@ -2198,7 +2286,7 @@ local function RevealVanillaStartSectors(map)
 		end
 		-- The scan gate (DepositRules.EnforceScanGateAfterStretch, step 5) despawns deposits that
 		-- sit in unscanned sectors. Part of vanilla's own start footprint necessarily does, so the
-		-- box travels with the map and that pass exempts it.
+		-- box travels with the map to preserve physical placement, not badge visibility.
 		map.SuperBigMapStartFootprintX0 = x0
 		map.SuperBigMapStartFootprintY0 = y0
 		map.SuperBigMapStartFootprintX1 = x1
@@ -2210,12 +2298,6 @@ local function RevealVanillaStartSectors(map)
 		map.SuperBigMapStartFootprintPending = pending_total
 		map.SuperBigMapStartFootprintDeposits = placed_extra
 		map.SuperBigMapStartFootprintDespawned = despawned
-		if winner2 then
-			map.SuperBigMapStartFootprint2X0 = math.floor(origin_x + (winner2.x0 - origin_x) * scale_x + 0.5)
-			map.SuperBigMapStartFootprint2Y0 = math.floor(origin_y + (winner2.y0 - origin_y) * scale_y + 0.5)
-			map.SuperBigMapStartFootprint2X1 = math.floor(origin_x + (winner2.x1 - origin_x) * scale_x + 0.5)
-			map.SuperBigMapStartFootprint2Y1 = math.floor(origin_y + (winner2.y1 - origin_y) * scale_y + 0.5)
-		end
 	end
 
 	if selected then
@@ -2233,27 +2315,9 @@ local function RevealVanillaStartSectors(map)
 				end
 			end
 		end)
-		-- Vanilla tail: commander-profile bonus subsurface deposit near the start.
-		pcall(function()
-			local get_profile = Global("GetCommanderProfile")
-			local profile = type(get_profile) == "function" and get_profile().id or nil
-			local deposit, resource
-			if profile == "hydroengineer" then
-				deposit, resource = "SubsurfaceDepositWater", "Water"
-			elseif profile == "astrogeologist" then
-				deposit, resource = "SubsurfaceDepositPreciousMetals", "PreciousMetals"
-			end
-			if deposit and not map:MapHasAny("map", deposit) then
-				local marker = map:MapFindNearest(city.InitialSector.area:Center(), "map",
-					"SubsurfaceDepositMarker", function(o)
-						return not o.is_placed and o.resource == resource and o.depth_layer <= 1
-					end)
-				if marker then
-					marker.revealed = true
-					marker:PlaceDeposit()
-				end
-			end
-		end)
+		-- Commander discovery is independent of the one scanned starting sector.
+		local granted, reason = SuperBigMap.DepositRules.RevealCommanderStartDeposit(map)
+		if not granted then error(reason) end
 	end
 	return scanned_total
 end
@@ -2394,7 +2458,15 @@ local function InstallSectorPatch()
 	function UnexploredSectorsExist(city)
 		if not UsesCustomCitySectors(city) then
 			local original = State.original_unexplored_sectors_exist
-			if type(original) == "function" then return original(city) end
+			-- Other mods can keep a vanilla city active beside the expanded one.
+			-- Its background exploration tick must use its own saved grid, not the
+			-- current map's process-global SectorCount (20 versus Second Colony's 10).
+			local cols, rows = LiveSectorGridDimensions(city and city.MapSectors)
+			local constants = Global("const")
+			local count = constants and constants.SectorCount
+			if type(original) == "function" and (cols == 0 or (cols == count and rows == count)) then
+				return original(city)
+			end
 		end
 		local can_scan
 		local fully_scanned = true

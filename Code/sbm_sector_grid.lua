@@ -39,6 +39,32 @@ end
 do
 	local register = Global("MapVar")
 	local registry = Global("MapVarValues")
+	if type(register) == "function" and (type(registry) ~= "table" or registry.SuperBigMapScanHiddenDeposits == nil) then
+		register("SuperBigMapScanHiddenDeposits", false)
+	end
+	if type(register) == "function" and (type(registry) ~= "table" or registry.SuperBigMapForcedImpassSource == nil) then
+		-- 1.1's generator adds a forced-impassability raster. Persist its original
+		-- compact grid bytes until deferred underground stretching consumes it.
+		register("SuperBigMapForcedImpassSource", false)
+	end
+	-- First access may occur in a different process. These are serializable
+	-- records (including saved object references), not generator instances,
+	-- closures or scratch grids.
+	for _, name in ipairs({
+		"SuperBigMapCommanderStartDeposit",
+		"SuperBigMapRequestedAnomalies",
+		"SuperBigMapForcedImpassDeferred",
+		"SuperBigMapPlacementSeed", "SuperBigMapDeferredUndergroundWonderRecords",
+		"SuperBigMapDeferredUndergroundWondersPending", "SuperBigMapDeferredUndergroundWonderCount",
+		"SuperBigMapSurfaceStretchFailed", "SuperBigMapUndergroundStretchFailed",
+		"SuperBigMapLegacySurfaceRecovery",
+		"SuperBigMapPassageFailureRecovery",
+		"SuperBigMapDeferredStartupTechSpawns",
+	}) do
+		if type(register) == "function" and (type(registry) ~= "table" or registry[name] == nil) then
+			register(name, false)
+		end
+	end
 	if type(register) == "function" and (type(registry) ~= "table" or registry["SuperBigMapExpanded"] == nil) then
 		register("SuperBigMapExpanded", false)
 	end
@@ -84,23 +110,6 @@ do
 	registry = Global("MapVarValues")
 	if type(register) == "function" and (type(registry) ~= "table" or registry["SuperBigMapVanillaRepulsionProfiles"] == nil) then
 		register("SuperBigMapVanillaRepulsionProfiles", false)
-	end
-	-- v965 lazy-underground feasibility evidence is stored on the Surface because the candidate's
-	-- defining invariant is that no underground Map/City exists yet. Keep only primitive values and
-	-- primitive arrays in this MapVar; engine objects, closures, grids, and MapData instances are
-	-- intentionally forbidden so an immediate surface save/load can reproduce the same descriptor.
-	-- Do not even enlarge the per-map persistence schema in ordinary/default-off gameplay. A probe
-	-- build enables this static config before modules load; only that build registers these fields.
-	if cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION_FEASIBILITY", false)
-		or cfg_bool("LAZY_UNDERGROUND_SOURCE_GENERATION", false) then
-		registry = Global("MapVarValues")
-		if type(register) == "function" and (type(registry) ~= "table" or registry["SuperBigMapLazyUndergroundDescriptor"] == nil) then
-			register("SuperBigMapLazyUndergroundDescriptor", false)
-		end
-		registry = Global("MapVarValues")
-		if type(register) == "function" and (type(registry) ~= "table" or registry["SuperBigMapLazyUndergroundFeasibilityReport"] == nil) then
-			register("SuperBigMapLazyUndergroundFeasibilityReport", false)
-		end
 	end
 end
 
@@ -179,7 +188,14 @@ local function IsModMap(map)
 			return false
 		end
 	end
-	-- Persisted per-map marker (survives save/load) -- set when the mod expands the map.
+	-- Ownership and completion are different: a failed pipeline has already changed
+	-- the terrain, but intentionally leaves Expanded=false and access blocked. Its
+	-- persisted failure still identifies this map after SyncMapDataToGrids consumes
+	-- the world/preset-size fallback. Do not clear the failure or publish readiness.
+	for _, name in ipairs({ "SuperBigMapSurfaceStretchFailed", "SuperBigMapUndergroundStretchFailed" }) do
+		if type(map[name]) == "string" and map[name] ~= "" then return true end
+	end
+	-- Persisted completion marker (survives save/load).
 	if map.SuperBigMapExpanded == true then
 		return true
 	end
@@ -213,13 +229,13 @@ local function CustomSectorStatus(map)
 	end
 
 	local mapdata = MapData(map)
-	if mapdata and mapdata.Environment ~= "Surface" then
+	if mapdata and Engine.MapDataEnvironment(mapdata) ~= "Surface" then
 		-- Expanded UNDERGROUND maps get the 20x20 custom grid too when the underground stretch is
 		-- enabled (config STRETCH_UNDERGROUND): same layout math, driven by the same mapdata
 		-- markers (SuperBigMapOriginalWidthTiles set by the prepare step). Without this exemption
 		-- the underground otherwise keeps vanilla 10x10 sectors over the 8192 allocation.
 		local underground_ok = cfg_bool("STRETCH_UNDERGROUND", false)
-			and mapdata.Environment == "Underground"
+			and Engine.MapDataEnvironment(mapdata) == "Underground"
 		if not underground_ok then
 			return false, "not surface"
 		end
@@ -386,7 +402,7 @@ local function DescribeMap(map)
 	return string.format(
 		"map=%s env=%s terrain=%s x %s mapdata=%s x %s sourceTiles=%s desiredTiles=%s custom=%s reason=%s count=%s const=%s",
 		MapName(map),
-		tostring(mapdata and mapdata.Environment),
+		tostring(mapdata and Engine.MapDataEnvironment(mapdata)),
 		tostring(width),
 		tostring(height),
 		tostring(mapdata and mapdata.Width),

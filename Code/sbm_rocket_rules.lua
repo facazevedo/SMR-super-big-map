@@ -459,28 +459,44 @@ end
 -- file environment. Patch the class method itself and reproduce its short vanilla implementation,
 -- changing only the two calls to explicitly pass no_flatten=true. This is the authoritative
 -- boundary and cannot be bypassed by Elevator.lua's environment.
-local ELEVATOR_METHOD_PATCH_VERSION = 2
+--
+-- BuildingTemplates.Elevator is not patched: it has no PlaceConstructionSite of its own and its
+-- metatable resolves methods through g_Classes.Elevator (measured 2026-09-27), so the construction
+-- controller's template_obj:PlaceConstructionSite already reaches the patched class. A function
+-- stored on the template broke saves: every construction site keeps the template as
+-- building_class_proto, the savegame persists it by value, and persisting the wrapper's closure
+-- fails on its C-function upvalues ("Fatal persist errors" while an Elevator was being built).
+local ELEVATOR_METHOD_PATCH_VERSION = 3
+local function ElevatorTemplateTable()
+	local templates = Global("BuildingTemplates")
+	local template = type(templates) == "table" and templates.Elevator or nil
+	return type(template) == "table" and template or nil
+end
+
+-- Remove a wrapper an earlier build of this process stored on the template itself.
+local function RemoveElevatorTemplateWrapper(wrapper)
+	local template = ElevatorTemplateTable()
+	if template and wrapper ~= nil and rawget(template, "PlaceConstructionSite") == wrapper then
+		rawset(template, "PlaceConstructionSite", nil)
+	end
+end
+
 local function PatchElevatorBasePlaceConstructionSite()
 	local State = SuperBigMap.State or {}
 	local ElevatorBase = Engine.ClassTable("ElevatorBase")
 	local ElevatorClass = Engine.ClassTable("Elevator")
-	local templates = Global("BuildingTemplates")
-	local ElevatorTemplate = type(templates) == "table" and templates.Elevator or nil
 	local current = type(ElevatorBase) == "table" and ElevatorBase.PlaceConstructionSite or nil
 	local class_current = type(ElevatorClass) == "table" and ElevatorClass.PlaceConstructionSite or nil
-	local template_current = type(ElevatorTemplate) == "table" and ElevatorTemplate.PlaceConstructionSite or nil
 	if type(current) ~= "function" then
 		return false
 	end
 	local stored_wrapper = State.elevator_base_place_construction_site_wrapper
+	RemoveElevatorTemplateWrapper(stored_wrapper)
 	local class_verified = type(ElevatorClass) ~= "table" or ElevatorClass == ElevatorBase
 		or class_current == stored_wrapper
-	local template_verified = type(ElevatorTemplate) ~= "table"
-		or ElevatorTemplate == ElevatorBase or ElevatorTemplate == ElevatorClass
-		or template_current == stored_wrapper
 	if current == stored_wrapper
 		and State.elevator_base_place_construction_site_version == ELEVATOR_METHOD_PATCH_VERSION
-		and class_verified and template_verified then
+		and class_verified then
 		return true
 	end
 	-- Hot reload of a newer patch version: peel off our older wrapper before capturing the
@@ -545,24 +561,19 @@ local function PatchElevatorBasePlaceConstructionSite()
 		return site1
 	end
 	-- Classes are method-flattened during ClassesBuilt, so changing ElevatorBase alone may not
-	-- affect the already-built Elevator class. The construction controller dispatches through
-	-- BuildingTemplates.Elevator; install the same wrapper on every distinct runtime target.
+	-- affect the already-built Elevator class; install the same wrapper on both. The construction
+	-- controller dispatches through BuildingTemplates.Elevator, which resolves to the class.
 	local original_class = class_current == stored_wrapper
 		and State.original_elevator_class_place_construction_site or class_current
-	local original_template = template_current == stored_wrapper
-		and State.original_elevator_template_place_construction_site or template_current
 	ElevatorBase.PlaceConstructionSite = wrapper
 	if type(ElevatorClass) == "table" and ElevatorClass ~= ElevatorBase then
 		ElevatorClass.PlaceConstructionSite = wrapper
 	end
-	if type(ElevatorTemplate) == "table" and ElevatorTemplate ~= ElevatorBase and ElevatorTemplate ~= ElevatorClass then
-		ElevatorTemplate.PlaceConstructionSite = wrapper
-	end
 	State.original_elevator_base_place_construction_site = original
 	State.original_elevator_class_place_construction_site = original_class
-	State.original_elevator_template_place_construction_site = original_template
+	State.original_elevator_template_place_construction_site = nil
 	State.elevator_class_place_construction_site_target = ElevatorClass
-	State.elevator_template_place_construction_site_target = ElevatorTemplate
+	State.elevator_template_place_construction_site_target = nil
 	State.elevator_base_place_construction_site_wrapper = wrapper
 	State.elevator_base_place_construction_site_version = ELEVATOR_METHOD_PATCH_VERSION
 	return true
@@ -594,7 +605,7 @@ end
 
 -- Construction.lua can redefine this global during a new-game Lua reload, so installation is
 -- state-verified on every module load rather than guarded by a module-local flag.
-local LANDING_FLATTEN_PATCH_VERSION = 3
+local LANDING_FLATTEN_PATCH_VERSION = 1
 local function PatchLandingFlatten()
 	local State = SuperBigMap.State or {}
 	local current = Global("FlattenTerrainInBuildShape")
@@ -624,17 +635,8 @@ local function PatchLandingFlatten()
 		local landing = site_obj or landing_mode or context_depth > 0
 		local elevator_mode = ActiveElevatorConstruction()
 		local elevator = IsElevatorObject(obj) or elevator_mode
-		-- The final linked-passage transaction is the sole owner allowed to sculpt an Elevator
-		-- footprint after the expanded terrain has been published.  PREVENT_ELEVATOR_FLATTEN must
-		-- continue to suppress every ambient/vanilla call; a truthy third argument alone is not
-		-- authority because stock passage creation also supplies "flatten unbuildable".
-		local passage_pad_preparation = flatten_unbuildable
-			and (tonumber(State.passage_pad_preparation_depth) or 0) > 0
-		local passage_trace = passage_pad_preparation
-			and State.passage_pad_preparation_trace_current or nil
 		local runtime_config = RuntimeConfig()
-		if elevator and mod_map and runtime_config.PREVENT_ELEVATOR_FLATTEN == true
-			and not passage_pad_preparation then
+		if elevator and mod_map and runtime_config.PREVENT_ELEVATOR_FLATTEN == true then
 			return
 		end
 		if landing and mod_map and runtime_config.PREVENT_LANDING_PAD_FLATTEN == true then
@@ -648,43 +650,6 @@ local function PatchLandingFlatten()
 			and runtime_config.FLATTEN_SKIP_WHEN_UNBUILDABLE ~= false
 			and IsFlattenAnchorUnbuildable(map, obj) then
 			return
-		end
-		-- A deferred underground capsule can commit to a final-domain hex whose source-domain
-		-- backing is wholly unbuildable.  The stock helper derives its level from the destination
-		-- BuildableGrid and therefore has no level to apply in that exact case.  The game's own
-		-- underground-wonder path supplies an explicit certified level to FlattenTerrainInShape.
-		-- Grant that overload only to the synchronous, object/map-bound passage-pad capability.
-		if passage_pad_preparation then
-			local explicit_z = tonumber(State.passage_pad_preparation_target_z)
-			local native = Global("FlattenTerrainInShape")
-			local inner = Global("g_NCF_FlatInner")
-			local outer = Global("g_NCF_FlatOuter")
-			local exact_owner = type(passage_trace) == "table"
-				and passage_trace.anchor == obj and passage_trace.map == map
-				and passage_trace.target_z == explicit_z
-			local exact_z = type(explicit_z) == "number" and explicit_z == math.floor(explicit_z)
-				and explicit_z >= 0 and explicit_z < 65535
-			local exact_inputs = exact_owner and exact_z and type(native) == "function"
-				and map and map.buildable and map.buildable.z_grid and map.object_hex_grid
-				and type(inner) == "number" and type(outer) == "number"
-			if passage_trace then
-				passage_trace.wrapper_entered = true
-				passage_trace.wrapper_owner_exact = exact_owner == true
-				passage_trace.wrapper_inputs_exact = exact_inputs == true
-				passage_trace.native_called = false
-			end
-			if not exact_inputs then
-				error("invalid scoped passage-pad explicit-level capability")
-			end
-			if passage_trace then passage_trace.native_called = true end
-			local ok_native, result = pcall(native, shape_data, obj,
-				map.buildable.z_grid, map.object_hex_grid, inner, outer, -1, explicit_z)
-			if passage_trace then
-				passage_trace.native_ok = ok_native == true
-				passage_trace.native_result_type = type(result)
-			end
-			if not ok_native then error(result) end
-			return result
 		end
 		return original(shape_data, obj, flatten_unbuildable)
 	end
@@ -856,13 +821,10 @@ function RocketRules.RestoreVanillaBehavior()
 	State.universal_rocket_cmd_land_token = nil
 	local ElevatorBase = Engine.ClassTable("ElevatorBase")
 	local ElevatorClass = State.elevator_class_place_construction_site_target
-	local ElevatorTemplate = State.elevator_template_place_construction_site_target
 	local elevator_wrapper = State.elevator_base_place_construction_site_wrapper
-	if type(ElevatorTemplate) == "table" and ElevatorTemplate ~= ElevatorBase and ElevatorTemplate ~= ElevatorClass
-		and ElevatorTemplate.PlaceConstructionSite == elevator_wrapper
-		and type(State.original_elevator_template_place_construction_site) == "function" then
-		ElevatorTemplate.PlaceConstructionSite = State.original_elevator_template_place_construction_site
-	end
+	-- Never write a method onto the template (see ELEVATOR_METHOD_PATCH_VERSION); only remove one
+	-- an earlier build left there.
+	RemoveElevatorTemplateWrapper(elevator_wrapper)
 	if type(ElevatorClass) == "table" and ElevatorClass ~= ElevatorBase
 		and ElevatorClass.PlaceConstructionSite == elevator_wrapper
 		and type(State.original_elevator_class_place_construction_site) == "function" then
