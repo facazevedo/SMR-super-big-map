@@ -21,6 +21,48 @@ SuperBigMap.State = State
 
 local ModCompat = {}
 
+local PHOBOS_SAVE_BUFFER_BYTES = 128 * 1024 * 1024
+
+local function HasExpandedColonyWithPhobos()
+	local config = SuperBigMap.Config
+	if config and config.ENABLE_MOD == false then return false end
+	local sectors = SuperBigMap.SectorGrid
+	local phobos = Global("Fobos_Ficha")
+	local moon = type(phobos) == "table" and phobos.map
+	local maps = Global("Maps")
+	if type(moon) ~= "table" or not maps or maps[moon.slot] ~= moon
+		or not sectors or type(sectors.IsModMap) ~= "function"
+		or not sectors.IsModMap(Global("MainMap")) then
+		return false
+	end
+	for _, mod in ipairs(Global("ModsLoaded") or {}) do
+		if mod.id == "Fobos" then return true end
+	end
+	return false
+end
+
+local function ReservePhobosSaveBuffer()
+	local config = Global("config")
+	local original = config and config.MemorySavegameSize
+	if State.phobos_save_buffer or type(original) ~= "number"
+		or original >= PHOBOS_SAVE_BUFFER_BYTES or not HasExpandedColonyWithPhobos() then
+		return
+	end
+	-- The native writer creates its in-memory archive after SaveGameStart.
+	-- Make room for the additional generated terrain using the stock save format.
+	config.MemorySavegameSize = PHOBOS_SAVE_BUFFER_BYTES
+	State.phobos_save_buffer = {config = config, original = original}
+end
+
+local function RestorePhobosSaveBuffer()
+	local saved = State.phobos_save_buffer
+	if not saved then return end
+	if saved.config.MemorySavegameSize == PHOBOS_SAVE_BUFFER_BYTES then
+		saved.config.MemorySavegameSize = saved.original
+	end
+	State.phobos_save_buffer = nil
+end
+
 local function DevBuild()
 	local platform = Global("Platform")
 	return type(platform) == "table" and (platform.debug or platform.developer) and true or false
@@ -82,6 +124,12 @@ end
 SuperBigMap.ModCompat = ModCompat
 
 if Engine.ChainOnMsg then
+	Engine.ChainOnMsg("SaveGameStart", ReservePhobosSaveBuffer)
+	Engine.ChainOnMsg("SaveGameDone", RestorePhobosSaveBuffer)
+	Engine.ChainOnMsg("DoneGame", RestorePhobosSaveBuffer)
+	Engine.ChainOnMsg("ModUnloadLua", function(mod_id)
+		if mod_id == (rawget(_G, "CurrentModId") or "SuperBigMap") then RestorePhobosSaveBuffer() end
+	end)
 	Engine.ChainOnMsg("ClassesBuilt", function()
 		ModCompat.ApplyModBehavior()
 		-- Run once more after the remaining ClassesBuilt handlers (other mods) have finished.
