@@ -136,10 +136,72 @@ local function ShouldUseModZoom()
 	return false
 end
 
+-- The engine's InGameInterface:SetMode runs synchronously: it sets self.switching_mode, closes
+-- the current mode dialog, opens the replacement, then clears the flag. ZoomPlus.Disable's
+-- "camera is beyond the vanilla far limit" branch hands the camera back to the engine by calling
+-- igi:SetMode("overview"). If we disable ZoomPlus synchronously while a mode switch is already in
+-- flight -- as happens when a Phobos map-slot change routes CameraTransitionEnd into
+-- RestoreVanillaBehavior -- that inner SetMode closes the half-torn-down SelectionModeDialog a
+-- second time, and the engine logs "XWindow:Close window is neither closing nor open". ZoomPlus
+-- guards camera transitions but not the interface mode switch, and we keep ZoomPlus.lua drop-in
+-- pristine, so the guard lives here: hold the disable until the outer switch clears. The flag is
+-- only ever set for the duration of the synchronous SetMode, so a real-time thread that yields a
+-- frame always resumes after it has cleared.
+local function InGameInterfaceModeSwitching()
+	local get_interface = Global("GetInGameInterface")
+	if type(get_interface) ~= "function" then return false end
+	local ok, igi = pcall(get_interface)
+	return ok and type(igi) == "table" and igi.switching_mode == true
+end
+
+-- Only the newest pending deferral runs; an intervening re-enable clears it (see ApplyNormalZoom).
+local pending_disable_token = false
+
+local function PerformDisable(zoom_plus)
+	if type(zoom_plus) == "table" and type(zoom_plus.Disable) == "function" then
+		SafeCall(zoom_plus.Disable)
+	end
+end
+
+local function DeferDisableUntilModeSettled(zoom_plus, source)
+	local create_thread = Global("CreateRealTimeThread")
+	local wait_frame = Global("WaitNextFrame")
+	if type(create_thread) ~= "function" or type(wait_frame) ~= "function" then
+		-- No thread/frame facility (host tests, non-game hosts): disabling now is safer than
+		-- leaking ZoomPlus hooks. The reentrancy only bites the live engine mid-switch.
+		PerformDisable(zoom_plus)
+		return
+	end
+	local token = {}
+	pending_disable_token = token
+	ZoomAudit("DISABLE_DEFERRED", { source = tostring(source or "?"), reason = "igi_switching_mode" })
+	create_thread(function()
+		-- Yield until the in-flight SetMode clears the flag. The bound is a fail-safe: a switch
+		-- that never settles still gets the disable rather than leaking ZoomPlus hooks forever.
+		local waited = 0
+		while InGameInterfaceModeSwitching() and waited < 600 do
+			waited = waited + 1
+			wait_frame(1)
+		end
+		if pending_disable_token == token then
+			pending_disable_token = false
+			PerformDisable(zoom_plus)
+			ZoomAudit("DISABLE_DEFERRED_DONE", { source = tostring(source or "?"), waited_frames = waited })
+		end
+	end)
+end
+
 local function DisableZoomPlus(zoom_plus, source)
 	ZoomAudit("DISABLE_BEGIN", { source = tostring(source or "?") })
 	if type(zoom_plus) == "table" and type(zoom_plus.Disable) == "function" then
-		SafeCall(zoom_plus.Disable)
+		local enabled = type(zoom_plus.IsEnabled) == "function" and SafeCall(zoom_plus.IsEnabled) == true
+		if enabled and InGameInterfaceModeSwitching() then
+			-- A mode switch is mid-flight: defer so ZoomPlus.Disable's overview handoff does not
+			-- re-enter igi:SetMode and tear down the switching dialog twice.
+			DeferDisableUntilModeSettled(zoom_plus, source)
+		else
+			SafeCall(zoom_plus.Disable)
+		end
 	end
 	last_applied_multiplier = false
 	ZoomAudit("DISABLE_END", { source = tostring(source or "?") })
@@ -184,6 +246,10 @@ local function ApplyNormalZoom(source)
 		DisableZoomPlus(zoom_plus, source .. ":mod_editor")
 		return false
 	end
+
+	-- We are re-applying zoom on this map: cancel any disable still waiting on a mode switch so
+	-- it cannot run a frame later and tear down the zoom we are about to (re)establish.
+	pending_disable_token = false
 
 	zoom_plus.Config = type(zoom_plus.Config) == "table" and zoom_plus.Config or {}
 	zoom_plus.Config.PRE_AIM_OVERVIEW_EXIT = PRE_AIM_OVERVIEW_EXIT

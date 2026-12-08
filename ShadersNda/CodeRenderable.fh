@@ -1,0 +1,109 @@
+#ifndef __CODE_RENDERABLE_FH
+#define __CODE_RENDERABLE_FH
+
+#if !defined(CUSTOM_PARAMS)
+#	define CUSTOM_PARAMS
+#endif
+
+BEGIN_CBUFFER(ObjectParams, 0)
+	DECL_UNIFORM(matrix, World)
+	DECL_UNIFORM(matrix, WorldInverse)
+	DECL_UNIFORM(matrix, WorldViewProjection)
+	DECL_UNIFORM(float4, ColorModifier)
+	DECL_UNIFORM(float3, TerrainCursorPos)
+	DECL_UNIFORM(float, Padding1)
+	DECL_UNIFORM(uint, ObjTime)
+	DECL_UNIFORM(uint, MeshFlags)
+#if defined(PRECISE_SELECTION)
+	DECL_UNIFORM(uint, PreciseSelectionID)
+#endif
+	DECL_UNIFORM(BindlessDescriptor, Texture0)
+	DECL_UNIFORM(BindlessDescriptor, Texture1)
+	#if defined(MOTION_DATA)
+		DECL_UNIFORM(matrix, WorldMotion)
+	#endif
+	CUSTOM_PARAMS
+END_CBUFFER
+
+#ifndef CUSTOM_VERTEX_FORMAT
+DEFINE_VERT_INP
+	DECL_VATTR(float32_c3, pos);
+	DECL_VATTR(float32_c3, normal);
+	DECL_VATTR(unorm8_c4, color);
+	DECL_VATTR(uint16_c2, tc1);
+ENDDEF_VERT_INP
+#endif
+
+#if !defined(BLEND_MATERIALS) && (defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD) || defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING))
+	#include "AtmosphereCommon.fh"
+
+	DefineTexture2D(VS, ExtinctionLUT_VS, regExtinctionLUT_VS, FLOAT3_FMT);
+	DefineTexture3D(VS, ScatteringLUT_VS, regScatteringLUT_VS, FLOAT3_FMT);
+
+	DefineTexture2D(PS, SceneCopyMap, regSceneCopyMap, FLOAT3_FMT)
+#endif
+
+float4 CRVertPosModify(float4 pos)
+{
+	uint mfOffsetByTerrainCursor = 1 << 1;
+	uint mfTerrainHeightFieldSnapped = 1 << 4;
+	uint mfPassabilityFieldSnapped = 1 << 5;
+	uint mfTerrainDistorted = 1 << 15;
+
+	if (MeshFlags & mfOffsetByTerrainCursor)
+	{
+		float3 terrainCursor = TerrainCursorPos;
+
+		float3 posDelta = terrainCursor - (float3)TRANSFORM(float4(0, 0, 0, 1), World);
+
+		pos.xyz += TRANSFORM(float4(posDelta, 0), WorldInverse).xyz;
+	}
+
+	if((MeshFlags & mfTerrainHeightFieldSnapped) != 0)
+	{
+		pos.xy = round(pos.xy / TerrainScale) * TerrainScale;
+	}
+	else if((MeshFlags & mfPassabilityFieldSnapped) != 0)
+	{
+		pos.xy = ceil(pos.xy / TerrainScale) * TerrainScale;
+		pos.xy -= TerrainRoadmapOffset;
+	}
+
+	if((MeshFlags & mfTerrainDistorted) != 0)
+	{
+		pos.z += GetTerrainHeight( pos.xy, PointRepeatVS ) - TRANSFORM(float4(0, 0, 0, 1), World).z;
+	}
+
+	return pos;
+}
+
+float4 CRVertPosToWorld(float4 pos)
+{
+	return CRVertPosModify(TRANSFORM(pos, World));
+}
+
+#ifdef RENDER_STATE
+	CULL = CULL_MODE;
+	PRIMITIVE_TOPOLOGY = TOPOLOGY_TYPE;
+
+	DEPTH = True;
+	#if defined(Z_ENABLE)
+		DEPTH_FUNC = D_FUNC;
+	#else
+		DEPTH_FUNC = Always;
+	#endif
+	#if defined(Z_WRITE)
+		DEPTH_WRITE = True;
+	#else
+		DEPTH_WRITE = False;
+	#endif
+
+	#if defined(PASS_DEFER)
+		SLOTS_LAYOUT = DeferredObject;
+	#elif defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD) || defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+		SLOTS_LAYOUT = ForwardObject;
+	#endif
+	WIREFRAME_CLASS = Object;
+#endif
+
+#endif // __CODE_RENDERABLE_FH

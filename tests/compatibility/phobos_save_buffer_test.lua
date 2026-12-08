@@ -58,4 +58,33 @@ assert(cfg.MemorySavegameSize == 2 * expanded_buffer, "preserve a setting change
 handlers.SaveGameStart()
 handlers.SaveGameDone("test")
 assert(cfg.MemorySavegameSize == 2 * expanded_buffer, "preserve an already larger buffer")
-print("Phobos buffer is scoped to expanded saves with the moon loaded")
+-- Without Phobos the compatibility path is inert: it never reads Phobos state and never changes
+-- the save buffer, whatever the colony looks like.
+assert(SuperBigMap.ModCompat.PhobosDetected() == true, "Phobos is in the loaded mods list")
+cfg.MemorySavegameSize = stock
+globals.ModsLoaded = {{id = "SuperBigMap"}}
+assert(SuperBigMap.ModCompat.PhobosDetected() == false, "no Phobos in the loaded mods list")
+local reads = {}
+SuperBigMap.Engine.Global = function(k) reads[k] = true; return globals[k] end
+for _, colony in ipairs({expanded, vanilla}) do
+	globals.MainMap = colony
+	for _ = 1, 2 do
+		handlers.SaveGameStart()
+		assert(cfg.MemorySavegameSize == stock, "no Phobos: stock buffer at write")
+		handlers.SaveGameDone("test")
+	end
+	handlers.SaveGameStart()
+	handlers.DoneGame()
+	handlers.ModUnloadLua("SuperBigMap")
+end
+assert(cfg.MemorySavegameSize == stock and SuperBigMap.State.phobos_save_buffer == nil, "no Phobos: nothing changed")
+assert(not reads.Fobos_Ficha and not reads.Maps and not reads.config, "no Phobos: Phobos state is never read")
+-- A buffer reserved while Phobos was loaded is still restored after Phobos goes away.
+globals.ModsLoaded = {{id = "SuperBigMap"}, {id = "Fobos"}}
+globals.MainMap = expanded
+handlers.SaveGameStart()
+assert(cfg.MemorySavegameSize == expanded_buffer)
+globals.ModsLoaded = {{id = "SuperBigMap"}}
+handlers.SaveGameDone("test")
+assert(cfg.MemorySavegameSize == stock, "restore what was reserved even after Phobos is unloaded")
+print("Phobos buffer is scoped to expanded saves with the moon loaded; inert without Phobos")

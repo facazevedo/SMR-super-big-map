@@ -1,0 +1,294 @@
+#ifndef GBUFFER_UTILS_FH
+#define GBUFFER_UTILS_FH
+
+#include "Normals.fh"
+
+// Current GBuffer0-3 layout:
+// +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+-----------------------+
+// |00|01|02|03|04|05|06|07|08|09|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31| format:               |
+// +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+-----------------------+
+// |           normal.x          |           normal.y          |         displacement        |##|DS| fmt_unorm_r10g10b10a2 |
+// +-----------------------+-----+-----------------+-----------+-----------+--------+--------+--+--+-----------------------+
+// |      base_color.r     |      base_color.g     |      base_color.b     |material| selection id | fmt_srgb_c4           |
+// +-----------------------+-----------------------+-----------------------+--------+--------------+-----------------------+
+// |        roughness      |        metallic       |           SI          |           AO          | fmt_unorm8_c4         |
+// +-----------------------+-----------------------+-----------------------+--------------+--+-----+-----------------------+
+// |               geometry_normal                 |        special        |##############|IE| NMB | fmt_unorm8_c4         |
+// +-----------------------------------------------+-----------------------+--------------+--+-----+-----------------------+
+// 
+// Legend:
+// DS - Disable Contact Shadows
+// IE - Interior/Exterior
+// NB - Multiple bases normal encoding base
+//  # - Unused bits
+
+#define DECODE_VIEWSPACE_NORMAL 1
+
+#ifdef PROJ_GBUFFER_COMPRESS_NORMALS
+	#define PROJ_GBUFFER_VIEWSPACE_NORMALS
+	#define NORMAL_MULTIPLE_BASES
+
+	#define NORMAL_ENCODING_SPHEREMAP
+	// #define NORMAL_ENCODING_STEREO
+#endif
+
+#ifdef NORMAL_MULTIPLE_BASES
+	#define NORMAL_SPHEREMAP_SCALE 2.0
+	#define NORMAL_STEREO_SCALE 0.6
+#else 
+	#define NORMAL_SPHEREMAP_SCALE 1.2
+	#define NORMAL_STEREO_SCALE 1.2
+#endif
+
+GLOBAL_CONST float DepthDisplacementMax = 1.0f;
+
+float3 DecodeGBufferNormal(float2 encoded, uint normal_encode_base)
+{
+	float3 normal;
+
+#if defined( NORMAL_ENCODING_STEREO )
+	normal = DecodeNormalStereo(encoded, NORMAL_STEREO_SCALE);
+#elif defined ( NORMAL_ENCODING_SPHEREMAP )
+	normal = DecodeNormalSpheremap(encoded, NORMAL_SPHEREMAP_SCALE);
+#endif	
+
+#if defined( NORMAL_MULTIPLE_BASES )
+	normal = DecodeBase(normal, normal_encode_base);
+#endif
+
+	return normal;
+}
+
+float2 EncodeGBufferNormal(float3 normal, uint normal_encode_base)
+{
+#if defined( NORMAL_MULTIPLE_BASES )
+	normal = EncodeBase(normal, normal_encode_base);
+#endif
+
+#if defined(NORMAL_ENCODING_STEREO)
+	return EncodeNormalStereo(normal, NORMAL_STEREO_SCALE);
+#elif defined(NORMAL_ENCODING_SPHEREMAP)
+	return EncodeNormalSpheremap(normal, NORMAL_SPHEREMAP_SCALE);
+#endif
+}
+
+void EncodeGBuffer0(inout MaterialData material_data, out FRAG_FMT(PROJ_GB0_RT_FMT) gb0)
+{
+	float3 normal = material_data.normal;
+#if defined(PROJ_GBUFFER_VIEWSPACE_NORMALS)
+	normal = TRANSFORM3(normal, MAT4TO3(View));
+#endif
+	material_data.normal_encode_base = GetNormalBase(normal);
+#if defined(PROJ_GBUFFER_COMPRESS_NORMALS)
+	gb0.xy = EncodeGBufferNormal(normal, material_data.normal_encode_base);
+	gb0.z = material_data.depth_displacement / DepthDisplacementMax;
+	gb0.w = material_data.is_disable_contact_shadows;
+#else
+#	error Not Implemented! 
+#endif
+}
+
+uint EncodeGBufferMaterialProperties()
+{
+	return PROJ_MAT_PROPS_NORMAL;
+}
+
+uint EncodeGBufferMaterialProperties(in MaterialData material_data)
+{
+	if (material_data.is_terrain)
+		return PROJ_MAT_PROPS_TERRAIN;
+	else if (material_data.is_translucent && material_data.is_sss)
+		return PROJ_MAT_PROPS_TRANSLUCENT_SSS;
+	else if (material_data.is_translucent)
+		return PROJ_MAT_PROPS_TRANSLUCENT;
+	else if (material_data.is_sss)
+		return PROJ_MAT_PROPS_SSS;
+	else if (material_data.is_three_point_lighted)
+		return PROJ_MAT_PROPS_THREE_POINT_LIGHTED;
+	else if (material_data.is_water)
+		return PROJ_MAT_PROPS_WATER;
+	else if (material_data.is_custom_specular)
+		return PROJ_MAT_PROPS_CUSTOM_SPECULAR;
+	else
+		return PROJ_MAT_PROPS_NORMAL;
+}
+
+void EncodeGBuffer1(in MaterialData material_data, out FRAG_FMT(PROJ_GB1_RT_FMT) gb1)
+{
+	gb1.xyz = material_data.base_color.xyz;
+	uint material_props = EncodeGBufferMaterialProperties(material_data);
+#if defined(PRECISE_SELECTION)
+	gb1.w = (material_props | material_data.precise_selection_id) / 255.0f;
+#else
+	gb1.w = material_props / 255.0f;
+#endif
+}
+
+void EncodeGBuffer2(in MaterialData material_data, out FRAG_FMT(PROJ_GB2_RT_FMT) gb2)
+{
+	gb2.x = material_data.roughness;
+	gb2.y = GetMetallic(material_data) + GetTranslucency(material_data);
+	gb2.z = material_data.emissive;
+	gb2.w = material_data.self_ao;
+}
+
+void EncodeGBuffer3(in MaterialData material_data, out FRAG_FMT(PROJ_GB3_RT_FMT) gb3)
+{
+#if !defined(CAPTURE_COLORIZATION)
+	gb3.xy = EncodeNormalOct16(material_data.geometry_normal);
+#else
+	gb3.xy = material_data.geometry_normal.xy;
+#endif
+
+	gb3.z = material_data.special;
+	gb3.w = (((material_data.is_exterior > 0.5f) << 2u) | material_data.normal_encode_base) / 255.0f;
+}
+
+void EncodeGBuffers(in MaterialData material_data, out FRAG_FMT(PROJ_GB0_RT_FMT) gb0, out FRAG_FMT(PROJ_GB1_RT_FMT) gb1, out FRAG_FMT(PROJ_GB2_RT_FMT) gb2, out FRAG_FMT(PROJ_GB3_RT_FMT) gb3)
+{
+	EncodeGBuffer0(material_data, gb0);
+	EncodeGBuffer1(material_data, gb1);
+	EncodeGBuffer2(material_data, gb2);
+	EncodeGBuffer3(material_data, gb3);
+}
+
+void EncodeGBuffer0Blend(in MaterialData material_data, out FRAG_FMT(PROJ_GB0_RT_FMT) gb0)
+{
+	float3 normal = material_data.normal;
+#if defined(PROJ_GBUFFER_VIEWSPACE_NORMALS)
+	normal = TRANSFORM3(normal, MAT4TO3(View));
+#endif
+#if defined(PROJ_GBUFFER_COMPRESS_NORMALS)
+	gb0.xy = EncodeGBufferNormal(normal, material_data.normal_encode_base);
+	gb0.z = material_data.depth_displacement / DepthDisplacementMax;
+#else
+#	error Not Implemented! 
+#endif
+	gb0.w = material_data.base_color.a;
+}
+void EncodeGBuffer1Blend(in MaterialData material_data, out FRAG_FMT(PROJ_GB1_RT_FMT) gb1)
+{
+	gb1.xyz = material_data.base_color.xyz;
+	gb1.w = material_data.base_color.a;
+}
+void EncodeGBuffer2Blend(in MaterialData material_data, out FRAG_FMT(PROJ_GB2_RT_FMT) gb2)
+{
+	gb2.x = material_data.roughness;
+	gb2.y = GetMetallic(material_data) + GetTranslucency(material_data);
+	gb2.z = material_data.emissive;
+	gb2.w = material_data.base_color.a;
+}
+
+void EncodeGBuffersBlend(in MaterialData material_data, out FRAG_FMT(PROJ_GB0_RT_FMT) gb0, out FRAG_FMT(PROJ_GB1_RT_FMT) gb1, out FRAG_FMT(PROJ_GB2_RT_FMT) gb2)
+{
+	EncodeGBuffer0Blend(material_data, gb0);
+	EncodeGBuffer1Blend(material_data, gb1);
+	EncodeGBuffer2Blend(material_data, gb2);
+}
+
+void DecodeGBuffer0(in SDR_FMT(PROJ_GB0_RT_FMT) gb0, inout MaterialData material_data, uint flags)
+{
+	material_data.depth_displacement = gb0.z * DepthDisplacementMax;
+	material_data.is_disable_contact_shadows = gb0.w > 0.0f;
+
+#ifdef PROJ_GBUFFER_COMPRESS_NORMALS
+	material_data.normal = DecodeGBufferNormal(gb0.xy, material_data.normal_encode_base);
+#else
+#	error Not Implemented! 
+#endif
+
+#if defined(PROJ_GBUFFER_VIEWSPACE_NORMALS)
+	if ((flags & DECODE_VIEWSPACE_NORMAL) == 0)
+	{
+		material_data.normal = TRANSFORM3(material_data.normal, MAT4TO3(ViewInverse));
+	}
+#else
+	if ((flags & DECODE_VIEWSPACE_NORMAL) != 0)
+	{
+		material_data.normal = TRANSFORM3(material_data.normal, MAT4TO3(View));
+	}
+#endif
+}
+
+void DecodeGBuffer0(in SDR_FMT(PROJ_GB0_RT_FMT) gb0, inout MaterialData material_data)
+{
+	return DecodeGBuffer0(gb0, material_data, 0);
+}
+
+void DecodeGBuffer1(in SDR_FMT(PROJ_GB1_RT_FMT) gb1, inout MaterialData material_data)
+{
+	material_data.base_color = float4(gb1.xyz, 1.0);
+
+	switch (uint(gb1.w * 255.0f) & PROJ_MAT_PROPS_MASK)
+	{
+	case PROJ_MAT_PROPS_TERRAIN:
+		material_data.is_terrain = true;
+		break;
+	case PROJ_MAT_PROPS_TRANSLUCENT:
+		material_data.is_translucent = true;
+		break;
+	case PROJ_MAT_PROPS_SSS:
+		material_data.is_sss = true;
+		material_data.is_three_point_lighted = true;
+		break;
+	case PROJ_MAT_PROPS_TRANSLUCENT_SSS:
+		material_data.is_translucent = true;
+		material_data.is_sss = true;
+		material_data.is_three_point_lighted = true;
+		break;
+	case PROJ_MAT_PROPS_THREE_POINT_LIGHTED:
+		material_data.is_three_point_lighted = true;
+		break;
+	case PROJ_MAT_PROPS_WATER:
+		material_data.is_water = true;
+		break;
+	case PROJ_MAT_PROPS_CUSTOM_SPECULAR:
+		material_data.is_custom_specular = true;
+		break;
+	}
+}
+
+void DecodeGBuffer2(in SDR_FMT(PROJ_GB2_RT_FMT) gb2, inout MaterialData material_data)
+{
+	material_data.roughness = gb2.x;
+	SetMetallic(material_data, gb2.y);
+	SetTranslucency(material_data, gb2.y);
+	material_data.emissive = gb2.z;
+	material_data.self_ao = gb2.w;
+}
+
+void DecodeGBuffer3(in SDR_FMT(PROJ_GB3_RT_FMT) gb3, inout MaterialData material_data)
+{
+#if !defined(CAPTURE_COLORIZATION)
+	material_data.geometry_normal = DecodeNormalOct16(gb3.xy);
+#else
+	material_data.geometry_normal.xy = gb3.xy;
+#endif
+	material_data.special = gb3.z;
+
+	uint packed_params = uint(gb3.w * 255.0f);
+	material_data.is_exterior = (packed_params & (1 << 2)) != 0;
+#ifdef NORMAL_MULTIPLE_BASES
+	material_data.normal_encode_base = packed_params & 0b11;
+#endif
+}
+
+MaterialData DecodeGBuffers(SDR_FMT(PROJ_GB0_RT_FMT) gb0, SDR_FMT(PROJ_GB1_RT_FMT) gb1, SDR_FMT(PROJ_GB2_RT_FMT) gb2, SDR_FMT(PROJ_GB3_RT_FMT) gb3, uint flags)
+{
+	MaterialData material_data;
+	InitializeMaterialData(material_data);
+	
+	DecodeGBuffer3(gb3, material_data);
+	DecodeGBuffer2(gb2, material_data);
+	DecodeGBuffer1(gb1, material_data);
+	DecodeGBuffer0(gb0, material_data, flags);
+
+	return material_data;
+}
+
+MaterialData DecodeGBuffers(SDR_FMT(PROJ_GB0_RT_FMT) gb0, SDR_FMT(PROJ_GB1_RT_FMT) gb1, SDR_FMT(PROJ_GB2_RT_FMT) gb2, SDR_FMT(PROJ_GB3_RT_FMT) gb3)
+{
+	return DecodeGBuffers(gb0, gb1, gb2, gb3, 0);
+}
+
+#endif // GBUFFER_UTILS_FH

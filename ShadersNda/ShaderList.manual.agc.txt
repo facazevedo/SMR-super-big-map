@@ -1,0 +1,3 @@
+PsslMemCopyDispatch.fx|METADATA_TYPE_DCC
+PsslClearDispatch.fx|METADATA_TYPE_DCC
+Mouse.fx

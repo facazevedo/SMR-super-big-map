@@ -302,7 +302,8 @@ local function Relevant(obj,skip,important)
 		parent=parent:GetParent()
 	end
 	if not SBM.ObjectClone.ObjectScalesWithTerrain(obj) then return false end
-	local data=Global("EntityData")[obj:GetEntity()]
+	local entity = SBM.AxisScale and SBM.AxisScale.SourceEntity(obj) or obj:GetEntity()
+	local data=Global("EntityData")[entity]
 	if data and data.editor_category=="StonesRocksCliffs" then return true end
 	return not skip and not important
 end
@@ -2888,6 +2889,10 @@ end
 
 -- Read-only evidence for the separate correction service. Unknown geometry,
 -- attachments, stacks and dependent formations cannot be treated as loose stones.
+local function RetainsNativePosition(map, obj)
+	return map.SuperBigMapRetainNativeDecorationPositions and obj.SuperBigMapDecorEnginePass ~= true
+end
+
 function Validator.SeatingEvidence(map,bounds_only)
 	local context=contexts[map];local result,refused_native={},{}
 	if not context or context.incomplete or not context.index then return result end
@@ -2895,6 +2900,7 @@ function Validator.SeatingEvidence(map,bounds_only)
 	for _,record in ipairs(context.list) do
 		local obj=record.obj;local row=IsValid(obj) and obj.SuperBigMapSupportValidation
 		if row and (row.status=="confirmed defect" or row.seating_proposal) and record.complete and eligible and eligible(obj)
+			and not RetainsNativePosition(map, obj)
 			and (not context.correction_only or context.repair_targets[obj])
 			and not record.pose.parent and #record.nodes>0 then
 			local safe=not (record.foundation and record.foundation.incomplete);local unsupported=record.foundation~=nil
@@ -2945,7 +2951,7 @@ function Validator.SeatingEvidence(map,bounds_only)
 				if other.record~=record then
 					for _,edge in ipairs(other.edges or {}) do
 						if edge.record==record and not record.foundation and not unrooted_pair(other,edge) then
-							if RigidGroupDependent(context,other.record) then group_root=true else safe=false end
+							if not RetainsNativePosition(map, other.record.obj) and RigidGroupDependent(context,other.record) then group_root=true else safe=false end
 						end
 					end
 				end
@@ -3014,6 +3020,7 @@ function Validator.SeatingGroup(map,entry)
 	while cursor<=#members do
 		local support=members[cursor];cursor=cursor+1
 		for _,candidate in ipairs(dependents[support] or {}) do if not member_set[candidate] then
+				if RetainsNativePosition(map, candidate.obj) then return nil end
 				if context.seated and context.seated[candidate.obj] then return nil end
 				local validation=candidate.obj.SuperBigMapSupportValidation
 				local covered=validation and (validation.foundation_support_covered or validation.supported_overhang_preserved
@@ -3186,7 +3193,7 @@ Validator.NativeAllowedTarget=NativeAllowedTarget
 function Validator.SurfaceSupportSummary(map)
 	local context=contexts[map]
 	if not context then return nil,"surface support context unavailable" end
-	local result={eligible=0,terrain=0,graph=0,native_composition=0,kept_in_place=0,unresolved=0,findings={}}
+	local result={eligible=0,terrain=0,graph=0,native_composition=0,retained_native=0,kept_in_place=0,unresolved=0,findings={}}
 	local eligible=SBM.RockGrounding and SBM.RockGrounding.Eligible
 	if not eligible then return nil,"rock eligibility unavailable" end
 	for _,record in ipairs(context.list) do
@@ -3195,7 +3202,9 @@ function Validator.SurfaceSupportSummary(map)
 		if IsValid(record.obj) and is_eligible then
 		result.eligible=result.eligible+1
 		local row=record.obj.SuperBigMapSupportValidation
-		if record.support_terrain_witness and not (context.repair_targets and context.repair_targets[record.obj]) then
+		if RetainsNativePosition(map, record.obj) then
+			result.retained_native=result.retained_native+1
+		elseif record.support_terrain_witness and not (context.repair_targets and context.repair_targets[record.obj]) then
 			result.terrain=result.terrain+1
 		elseif record.relevant and record.complete and row and row.geometry_complete and row.current_geometry_status=="valid"
 			and not row.foundation_unresolved then
@@ -3714,6 +3723,12 @@ function Validator.Correction(map,layer,apply,native_capture,excluded)
 			local object_bounds=BoxBounds(obj:GetObjectBBox())
 			record.nomination_bounds=object_bounds
 			bounds_index:Add({bounds=object_bounds,record=record})
+			if layer == "Surface" and RetainsNativePosition(map, obj) then
+				-- Keep native props in the neighbour index as possible supports or
+				-- obstructions for top-ups, but never nominate them for relocation.
+				record.eligible_rock = eligible and eligible(obj) or false
+				return
+			end
 			local near_cut=false
 			for _,b in ipairs(cuts) do
 				if object_bounds[1]<=b[4] and b[1]<=object_bounds[4]

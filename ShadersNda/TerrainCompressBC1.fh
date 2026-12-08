@@ -1,0 +1,396 @@
+#if !defined(LOW_QUALITY)
+
+BEGIN_CBUFFER(ExpandParams, 3)
+	DECL_UNIFORM_ARR(int4, Expand5, 8)
+	DECL_UNIFORM_ARR(int4, Expand6, 16)
+	DECL_UNIFORM_ARR(int4, OMatch5Max, 64)
+	DECL_UNIFORM_ARR(int4, OMatch5Min, 64)
+	DECL_UNIFORM_ARR(int4, OMatch6Max, 64)
+	DECL_UNIFORM_ARR(int4, OMatch6Min, 64)
+END_CBUFFER
+
+int Mul8Bit(in int a, in int b)
+{
+	int t = a * b + 128;
+	return (t + (t >> 8)) >> 8;
+}
+
+int As16Bit(in int r, in int g, in int b)
+{
+	return (Mul8Bit(r, 31) << 11) + (Mul8Bit(g, 63) << 5) + Mul8Bit(b, 31);
+}
+
+// linear interpolation at 1/3 point between a and b, using desired rounding type
+int Lerp13(in int a, in int b)
+{
+	return ((2 * a + b) * 0xaaab) >> 17;
+}
+
+void EvalColors(out int color[16], in int c0, in int c1)
+{
+	int rv = (c0 & 0xf800) >> 11;
+	int gv = (c0 & 0x07e0) >> 5;
+	int bv = (c0 & 0x001f) >> 0;
+
+	color[0] = Expand5[rv / 4u][rv % 4u];
+	color[1] = Expand6[gv / 4u][gv % 4u];
+	color[2] = Expand5[bv / 4u][bv % 4u];
+	color[3] = 0;
+
+	rv = (c1 & 0xf800) >> 11;
+	gv = (c1 & 0x07e0) >> 5;
+	bv = (c1 & 0x001f) >> 0;
+
+	color[4] = Expand5[rv / 4u][rv % 4u];
+	color[5] = Expand6[gv / 4u][gv % 4u];
+	color[6] = Expand5[bv / 4u][bv % 4u];
+	color[7] = 0;
+
+	color[8] = Lerp13(color[0], color[4]);
+	color[9] = Lerp13(color[1], color[5]);
+	color[10] = Lerp13(color[2], color[6]);
+
+	color[12] = Lerp13(color[4], color[0]);
+	color[13] = Lerp13(color[5], color[1]);
+	color[14] = Lerp13(color[6], color[2]);
+}
+
+// The color matching function
+uint MatchColorsBlock(in int3 block[16], in int color[16])
+{
+	uint mask = 0;
+	int dirr = color[0] - color[4];
+	int dirg = color[1] - color[5];
+	int dirb = color[2] - color[6];
+	int dots[16];
+	int stops[4];
+	int i;
+	int c0Point, halfPoint, c3Point;
+
+	for (i = 0; i < 16; ++i)
+		dots[i] = block[i].x * dirr + block[i].y * dirg + block[i].z * dirb;
+
+	for (i = 0; i < 4; ++i)
+		stops[i] = color[i * 4 + 0] * dirr + color[i * 4 + 1] * dirg + color[i * 4 + 2] * dirb;
+
+	c0Point = (stops[1] + stops[3]) >> 1;
+	halfPoint = (stops[3] + stops[2]) >> 1;
+	c3Point = (stops[2] + stops[0]) >> 1;
+
+	for (i = 15; i >= 0; i--) 
+	{
+		int dot_i = dots[i];
+
+		mask <<= 2;
+
+		if (dot_i < halfPoint)
+			mask |= (dot_i < c0Point) ? 1u : 3u;
+		else
+			mask |= (dot_i < c3Point) ? 2u : 0u;
+	}
+
+	return mask;
+}
+
+void OptimizeColorsBlock(in int3 block[16], out int max_block, out int min_block)
+{
+	int mind = 0x7fffffff;
+	int maxd = -int(0x7fffffff);
+	int3 minp = int3(0, 0, 0);
+	int3 maxp = int3(0, 0, 0);
+	float magn;
+	int v_r, v_g, v_b;
+	const int nIterPower = 4;
+	float covf[6], vfr, vfg, vfb;
+
+	// determine color distribution
+	int cov[6];
+	int mu[3], cmin[3], cmax[3];
+	int ch, i, iter;
+
+	for (ch = 0; ch<3; ch++)
+	{
+		int muv, minv, maxv;
+
+		muv = minv = maxv = block[0][ch];
+		for (i = 1; i < 16; ++i)
+		{
+			int curr_color = block[i][ch];
+			muv += curr_color;
+			if (curr_color < minv)
+				minv = curr_color;
+			else if (int(curr_color) > maxv) 
+				maxv = curr_color;
+		}
+
+		mu[ch] = (muv + 8) >> 4;
+		cmin[ch] = minv;
+		cmax[ch] = maxv;
+	}
+
+	// determine covariance matrix
+	for (i = 0; i < 6; ++i)
+		cov[i] = 0;
+
+	for (i = 0; i < 16; ++i)
+	{
+		int3 curr_color = block[i];
+		int r = curr_color.x - mu[0];
+		int g = curr_color.y - mu[1];
+		int b = curr_color.z - mu[2];
+
+		cov[0] += r*r;
+		cov[1] += r*g;
+		cov[2] += r*b;
+		cov[3] += g*g;
+		cov[4] += g*b;
+		cov[5] += b*b;
+	}
+
+	// convert covariance matrix to float, find principal axis via power iter
+	for (i = 0; i < 6; ++i)
+		covf[i] = cov[i] * 0.00392156862f;
+
+	vfr = float(cmax[0] - cmin[0]);
+	vfg = float(cmax[1] - cmin[1]);
+	vfb = float(cmax[2] - cmin[2]);
+
+	for (iter = 0; iter < nIterPower; ++iter)
+	{
+		float r = vfr*covf[0] + vfg*covf[1] + vfb*covf[2];
+		float g = vfr*covf[1] + vfg*covf[3] + vfb*covf[4];
+		float b = vfr*covf[2] + vfg*covf[4] + vfb*covf[5];
+
+		vfr = r;
+		vfg = g;
+		vfb = b;
+	}
+
+	magn = abs(vfr);
+	magn = max(magn, abs(vfg));
+	magn = max(magn, abs(vfb));
+
+	magn = 512.0f / magn;
+	v_r = int(vfr * magn);
+	v_g = int(vfg * magn);
+	v_b = int(vfb * magn);
+
+	// Pick colors at extreme points
+	for (i = 0; i < 16; ++i)
+	{
+		int dot_i = block[i].x * v_r + block[i].y * v_g + block[i].z * v_b;
+
+		if (dot_i < mind) 
+		{
+			mind = dot_i;
+			minp = block[i].xyz;
+		}
+		if (dot_i > maxd) 
+		{
+			maxd = dot_i;
+			maxp = block[i].xyz;
+		}
+	}
+
+	max_block = As16Bit(maxp.x, maxp.y, maxp.z);
+	min_block = As16Bit(minp.x, minp.y, minp.z);
+}
+
+bool RefineBlock(in int3 block[16], inout int maximum, inout int minimum, in uint mask)
+{
+	int w1Tab[4]; 
+	w1Tab[0] = 3;
+	w1Tab[1] = 0;
+	w1Tab[2] = 2;
+	w1Tab[3] = 1; 
+	int prods[4];
+	prods[0] = 0x090000;
+	prods[1] = 0x000900;
+	prods[2] = 0x040102;
+	prods[3] = 0x010402;
+
+	float frb, fg;
+	int oldMin, oldMax, min_temp, max_temp;
+	int i, akku = 0, xx, xy, yy;
+	int At1_r, At1_g, At1_b;
+	int At2_r, At2_g, At2_b;
+	uint cm = mask;
+
+	oldMin = minimum;
+	oldMax = maximum;
+
+	if ((mask ^ (mask << 2)) < 4) 
+	{
+		int r = 8, g = 8, b = 8;
+		for (i = 0; i < 16; ++i) 
+		{
+			r += block[i].x;
+			g += block[i].y;
+			b += block[i].z;
+		}
+
+		r >>= 4; 
+		g >>= 4; 
+		b >>= 4;
+
+		max_temp = (OMatch5Max[r / 4u][r % 4u] << 11) | (OMatch6Max[g / 4u][g % 4u] << 5) | OMatch5Max[b / 4u][b % 4u];
+		min_temp = (OMatch5Min[r / 4u][r % 4u] << 11) | (OMatch6Min[g / 4u][g % 4u] << 5) | OMatch5Min[b / 4u][b % 4u];
+	}
+	else 
+	{
+		At1_r = At1_g = At1_b = 0;
+		At2_r = At2_g = At2_b = 0;
+		for (i = 0; i < 16; ++i, cm >>= 2u)
+		{
+			uint index = cm & 3u;
+			int w1 = w1Tab[index];
+			int r = block[i].x;
+			int g = block[i].y;
+			int b = block[i].z;
+
+			akku += prods[index];
+			At1_r += w1*r;
+			At1_g += w1*g;
+			At1_b += w1*b;
+			At2_r += r;
+			At2_g += g;
+			At2_b += b;
+		}
+
+		At2_r = 3 * At2_r - At1_r;
+		At2_g = 3 * At2_g - At1_g;
+		At2_b = 3 * At2_b - At1_b;
+
+		// extract solutions and decide solvability
+		xx = akku >> 16;
+		yy = (akku >> 8) & 0xff;
+		xy = (akku >> 0) & 0xff;
+
+		frb = 3.0f * 31.0f / 255.0f / (xx*yy - xy*xy);
+		fg = frb * 63.0f / 31.0f;
+
+		max_temp =  clamp(int((At1_r * yy - At2_r * xy) * frb + 0.5f), 0, 31) << 11;
+		max_temp |= clamp(int((At1_g * yy - At2_g * xy) * fg + 0.5f),  0, 63) << 5;
+		max_temp |= clamp(int((At1_b * yy - At2_b * xy) * frb + 0.5f), 0, 31) << 0;
+
+		min_temp =  clamp(int((At2_r * xx - At1_r*xy) * frb + 0.5f), 0, 31) << 11;
+		min_temp |= clamp(int((At2_g * xx - At1_g*xy) * fg + 0.5f),  0, 63) << 5;
+		min_temp |= clamp(int((At2_b * xx - At1_b*xy) * frb + 0.5f), 0, 31) << 0;
+	}
+
+	minimum = min_temp;
+	maximum = max_temp;
+	return bool(oldMin != minimum || oldMax != maximum);
+}
+
+void CompressBC1(out uint2 dest, in float3 fblock[16])
+{
+	uint mask;
+	int maximum, minimum;
+	int color[16];
+
+	int3 block[16];
+	for(int i = 0; i < 16; ++i)
+		block[i] = int3(fblock[i] * 255);
+
+	OptimizeColorsBlock(block, maximum, minimum);
+	EvalColors(color, maximum, minimum);
+	mask = MatchColorsBlock(block, color);
+
+	if (RefineBlock(block, maximum, minimum, mask))
+	{
+		EvalColors(color, maximum, minimum);
+		mask = MatchColorsBlock(block, color);
+	}
+
+	// write the color block
+	if (maximum < minimum)
+	{
+		int t = minimum;
+		minimum = maximum;
+		maximum = t;
+		mask = mask ^ 0x55555555u;
+	}
+
+	dest.x = maximum | (minimum << 16);
+	dest.y = mask;
+}
+
+#else
+
+uint ColorTo565( float3 color )
+{
+    uint3 rgb = uint3(round(color * float3(31.0f, 63.0f, 31.0f)));
+    return (rgb.r << 11) | (rgb.g << 5) | rgb.b;
+}
+
+uint GetIndicesRGB( float3 block[16], float3 minColor, float3 maxColor )
+{
+    uint indices = 0;
+
+    float3 diag = minColor - maxColor;
+    float stepInc = 3.0f / dot(diag, diag);
+    diag *= stepInc;
+    float c = stepInc * ( dot(maxColor, maxColor) - dot(maxColor, minColor) ) ;
+    
+    for(int i = 15; i >= 0; --i)
+    {
+        uint index = uint(round(dot(block[i], diag) + c));
+        uint bit0_in = index & 1u;
+        uint bit1_in = index >> 1u;
+        indices |= ((bit0_in^bit1_in) << 1u) | bit1_in;
+
+        if(i != 0)
+        {
+            indices <<= 2;
+        }
+    }
+
+    return indices;
+}
+
+void GetMinMaxRGB( float3 colorBlock[16], out float3 minColor, out float3 maxColor )
+{
+    minColor = colorBlock[0];
+    maxColor = colorBlock[0];
+
+    for(int i = 1; i < 16; ++i)
+    {
+        minColor = min(minColor, colorBlock[i]);
+        maxColor = max(maxColor, colorBlock[i]);
+    }
+}
+
+void InsetMinMaxRGB(inout float3 minColor, inout float3 maxColor)
+{
+    // Since we have four points, (1/16) * (max-min) will give us half the distance between
+    //  two points on the line in color space
+    float3 offset = (1.0f / 16.0f) * (maxColor - minColor);
+
+    // After applying the offset, we want to round up or down to the next integral color value (0 to 255)   
+    maxColor = ceil((maxColor - offset) * 255.0f) / 255.0f;
+    minColor = floor((minColor + offset) * 255.0f) / 255.0f;
+}
+
+void CompressBC1(out uint2 dest, in float3 block[16])
+{
+    float3 minColor, maxColor;
+    GetMinMaxRGB(block, minColor, maxColor);
+
+    // Inset the min and max values
+    InsetMinMaxRGB(minColor, maxColor);
+
+    // Pack our colors into uints
+    uint minColor565 = ColorTo565(minColor);
+    uint maxColor565 = ColorTo565(maxColor);
+
+    uint indices = 0;
+    if(minColor565 < maxColor565)
+    {
+        indices = GetIndicesRGB(block, minColor, maxColor);
+    }
+
+    dest = uint2((minColor565 << 16) | maxColor565, indices);
+}
+
+#endif

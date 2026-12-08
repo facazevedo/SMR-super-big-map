@@ -1,0 +1,194 @@
+#ifndef __MESH_FRAGMENT_OUTPUTS_FH
+#define __MESH_FRAGMENT_OUTPUTS_FH
+
+#if !defined(MOTION_DATA)
+#	if !defined(NO_MOTION_VECTORS)
+#		define NO_MOTION_VECTORS
+#	endif
+#	if !defined(NO_REACTIVE_MASK)
+#		define NO_REACTIVE_MASK
+#	endif
+#endif
+
+#if defined(PASS_DEFER)
+
+DEFINE_FRAG_OUTP
+	DECL_FO_RT(PROJ_GB0_RT_FMT, gbuffer0, 0);
+	DECL_FO_RT(PROJ_GB1_RT_FMT, gbuffer1, 1);
+	DECL_FO_RT(PROJ_GB2_RT_FMT, gbuffer2, 2);
+	DECL_FO_RT(PROJ_GB3_RT_FMT, gbuffer3, 3);
+
+#if !defined(NO_MOTION_VECTORS)
+	#define MOTION_VECTORS_SLOT 4
+	DECL_FO_RT(float16_c2, motion_vectors, MOTION_VECTORS_SLOT);
+#endif
+#if !defined(NO_REACTIVE_MASK)
+	#define REACTIVE_MASK_SLOT 5
+	DECL_FO_RT(unorm8_c1, reactive_mask, REACTIVE_MASK_SLOT);
+#endif
+
+#if defined(PASS_FO_DEPTH) || defined(PASS_FO_LE_DEPTH) || defined(PASS_FO_GE_DEPTH)
+	#if defined(PASS_FO_LE_DEPTH)
+		DECL_FO_LE_DEPTH;
+	#elif defined(PASS_FO_GE_DEPTH)
+		DECL_FO_GE_DEPTH;
+	#else
+		DECL_FO_DEPTH;
+	#endif
+#endif
+ENDDEF_FRAG_OUTP
+
+#elif defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD)
+
+DEFINE_FRAG_OUTP
+	DECL_FO_RT(PROJ_MAIN_RT_FMT, main, 0);
+
+#if defined(PASS_SOLID_FORWARD)
+	DECL_FO_RT(PROJ_GB0_RT_FMT, gbuffer0, 1);
+	DECL_FO_RT(PROJ_GB1_RT_FMT, gbuffer1, 2);
+	DECL_FO_RT(PROJ_GB2_RT_FMT, gbuffer2, 3);
+	DECL_FO_RT(PROJ_GB3_RT_FMT, gbuffer3, 4);
+#elif defined(PRECISE_SELECTION) && defined(PASS_FORWARD)
+	DECL_FO_RT(PROJ_GB1_RT_FMT, gbuffer1, 2);
+#endif
+
+#if !defined(NO_MOTION_VECTORS)
+	#define MOTION_VECTORS_SLOT 5
+	DECL_FO_RT(float16_c2, motion_vectors, MOTION_VECTORS_SLOT);
+#endif
+#if !defined(NO_REACTIVE_MASK)
+	#define REACTIVE_MASK_SLOT 6
+	DECL_FO_RT(unorm8_c1, reactive_mask, REACTIVE_MASK_SLOT);
+#endif
+
+#if defined(PASS_FO_DEPTH) || defined(PASS_FO_LE_DEPTH) || defined(PASS_FO_GE_DEPTH)
+	#if !defined(PASS_SOLID_FORWARD)
+	#	error Pixel shader depth output is not supported for this pass! Writable depth buffer is needed.
+	#endif
+
+	#if defined(PASS_FO_LE_DEPTH)
+		DECL_FO_LE_DEPTH;
+	#elif defined(PASS_FO_GE_DEPTH)
+		DECL_FO_GE_DEPTH;
+	#else
+		DECL_FO_DEPTH;
+	#endif
+#endif
+ENDDEF_FRAG_OUTP
+
+#elif defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+
+DEFINE_FRAG_OUTP
+	DECL_FO_RT(PROJ_BACK_BUFFER_FMT, main, 0);
+
+#if !defined(NO_MOTION_VECTORS)
+	#define MOTION_VECTORS_SLOT 1
+	DECL_FO_RT(float16_c2, motion_vectors, MOTION_VECTORS_SLOT);
+#endif
+#if !defined(NO_REACTIVE_MASK)
+	#define REACTIVE_MASK_SLOT 2
+	DECL_FO_RT(unorm8_c1, reactive_mask, REACTIVE_MASK_SLOT);
+#endif
+
+#if defined(PASS_FO_DEPTH) || defined(PASS_FO_LE_DEPTH) || defined(PASS_FO_GE_DEPTH)
+	#if !defined(PASS_SOLID_POST_LIGHTING)
+	#	error Pixel shader depth output is not supported for this pass! Writable depth buffer is needed.
+	#endif
+
+	#if defined(PASS_FO_LE_DEPTH)
+		DECL_FO_LE_DEPTH;
+	#elif defined(PASS_FO_GE_DEPTH)
+		DECL_FO_GE_DEPTH;
+	#else
+		DECL_FO_DEPTH;
+	#endif
+#endif
+ENDDEF_FRAG_OUTP
+
+#endif
+
+#ifdef RENDER_STATE
+
+#if defined(ALPHA_BLENDING)
+	USE_BLEND_TYPE = 1;
+#endif
+
+#if defined(PASS_DEFER)
+	WRITE_MASK_RT0 = 15;
+	WRITE_MASK_RT1 = 15;
+	WRITE_MASK_RT2 = 15;
+	WRITE_MASK_RT3 = 15;
+#elif defined(PASS_FORWARD)
+	WRITE_MASK_RT0 = 15;
+	WRITE_MASK_RT1 = 0;
+	#if defined(PRECISE_SELECTION)
+		WRITE_MASK_RT2 = 8;
+	#else
+		WRITE_MASK_RT2 = 0;
+	#endif
+	WRITE_MASK_RT3 = 0;
+	WRITE_MASK_RT4 = 0;
+#elif defined(PASS_SOLID_FORWARD)
+	WRITE_MASK_RT0 = 15;
+	WRITE_MASK_RT1 = 15;
+	WRITE_MASK_RT2 = 15;
+	WRITE_MASK_RT3 = 15;
+	WRITE_MASK_RT4 = 15;
+#elif defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+	WRITE_MASK_RT0 = 15;
+#endif
+
+#if defined(PASS_DEFER)
+	JOIN(BLEND_RT, MOTION_VECTORS_SLOT) = False;
+	JOIN(BLEND_RT, REACTIVE_MASK_SLOT) = False;
+	#if !defined(NO_MOTION_VECTORS)
+		JOIN(WRITE_MASK_RT, MOTION_VECTORS_SLOT) = 3;
+	#else
+		JOIN(WRITE_MASK_RT, MOTION_VECTORS_SLOT) = 0;
+	#endif
+	#if !defined(NO_REACTIVE_MASK)
+		JOIN(WRITE_MASK_RT, REACTIVE_MASK_SLOT) = 1;
+	#else
+		JOIN(WRITE_MASK_RT, REACTIVE_MASK_SLOT) = 0;
+	#endif
+#elif defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD) || defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+	#if defined(ALPHA_BLENDING) && (IS_BLENDING(Dynamic) || !IS_BLENDING(Additive))
+		#define ENCODE_MOTION_DATA_BLEND_MOTION_VECTORS
+		#define ENCODE_MOTION_DATA_BLEND_REACTIVE_MASK
+	#elif !defined(ALPHA_BLENDING) && (defined(PASS_SOLID_FORWARD) || defined(PASS_SOLID_POST_LIGHTING))
+		#define ENCODE_MOTION_DATA_NO_REACTIVE_MASK
+	#else
+		#define ENCODE_MOTION_DATA_NO_MOTION_VECTORS
+	#endif
+	#if !defined(NO_MOTION_VECTORS) && !defined(ENCODE_MOTION_DATA_NO_MOTION_VECTORS)
+		JOIN(WRITE_MASK_RT, MOTION_VECTORS_SLOT) = 3;
+		#if defined(ENCODE_MOTION_DATA_BLEND_MOTION_VECTORS)
+			JOIN(BLEND_RT, MOTION_VECTORS_SLOT) = True;
+			JOIN(BLEND_SRC_RT, MOTION_VECTORS_SLOT) = SrcAlpha;
+			JOIN(BLEND_DST_RT, MOTION_VECTORS_SLOT) = InvSrcAlpha;
+			JOIN(BLEND_FUNC_RT, MOTION_VECTORS_SLOT) = Add;
+		#else
+			JOIN(BLEND_RT, MOTION_VECTORS_SLOT) = False;
+		#endif
+	#else
+		JOIN(WRITE_MASK_RT, MOTION_VECTORS_SLOT) = 0;
+	#endif
+
+	#if !defined(NO_REACTIVE_MASK) && !defined(ENCODE_MOTION_DATA_NO_REACTIVE_MASK)
+		JOIN(WRITE_MASK_RT, REACTIVE_MASK_SLOT) = 1;
+		#if defined(ENCODE_MOTION_DATA_BLEND_REACTIVE_MASK)
+			JOIN(BLEND_RT, REACTIVE_MASK_SLOT) = True;
+			JOIN(BLEND_SRC_RT, REACTIVE_MASK_SLOT) = One;
+			JOIN(BLEND_DST_RT, REACTIVE_MASK_SLOT) = SrcAlpha;
+			JOIN(BLEND_FUNC_RT, REACTIVE_MASK_SLOT) = Add;
+		#else
+			JOIN(BLEND_RT, REACTIVE_MASK_SLOT) = False;
+		#endif
+	#else
+		JOIN(WRITE_MASK_RT, REACTIVE_MASK_SLOT) = 0;
+	#endif
+#endif
+
+#endif // RENDER_STATE
+
+#endif // __MESH_FRAGMENT_OUTPUTS_FH

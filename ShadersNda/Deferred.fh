@@ -1,0 +1,30 @@
+#ifndef DEFERRED_FH
+#define DEFERRED_FH
+
+#include "GBufferUtils.fh"
+
+#ifndef RESOURCE_REGISTERS
+#define RESOURCE_REGISTERS
+#	define regEnvSpecular            0
+#	define regMarkedEnvSpecular      1
+#	define regDepthMap               2
+#	define regLightShadows			 3
+#	define regGBuffer0               4
+#	define regGBuffer1               5
+#	define regGBuffer2               6
+#	define regGBuffer3               7
+#	define regShadowMap              8
+#	define regOcclusionBuffer        9
+#	define regContactShadow          10
+// Feature SRVs
+#	define regHeatMap                22
+#	define regOverlayGrid            23
+#	define regSoilGrid               24
+
+#	define regShadowParams           3
+#	define regLightsCB               4
+#	define regLightShadowParams      5
+#	define regAtmosphereParams       6
+#endif // RESOURCE_REGISTERS
+
+#endif // DEFERRED_FH

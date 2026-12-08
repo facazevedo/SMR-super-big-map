@@ -1,0 +1,60 @@
+#if !defined(TRANSPARENT_DECAL_FH)
+#define TRANSPARENT_DECAL_FH
+
+// sync with the definition in reTransparentDecal.h and its type info
+struct TransparentDecalData {
+	float3 position;
+	float width;
+	float3 normal;
+	float _pad0;
+	float3 up;
+	float _pad1;
+	uint baseColorMapHandle, normalMapHandle, rmMapHandle;
+	uint _pad2;
+};
+
+#if defined(TRANSPARENT_DECAL)
+
+void ApplyTransparentDecals(int decalDataOffset, float3 wpos, inout MaterialData materialData, uniform DECL_SAMPLER(SAMPLER, sampler))
+{
+	if (decalDataOffset < 0 || bufferSize(PerObjDataBuffer) < decalDataOffset + sizeof(int))
+		return;
+	int decalDataSize = rawBufferLoad(PerObjDataBuffer, decalDataOffset, int);
+	decalDataOffset += int(sizeof(int));
+	int decalDataEnd = decalDataOffset + decalDataSize;
+	while (decalDataOffset < decalDataEnd) {
+		TransparentDecalData decalData = rawBufferLoad(PerObjDataBuffer, decalDataOffset, TransparentDecalData);
+		decalDataOffset += int(sizeof(TransparentDecalData));
+		float3 fromCenter = wpos - decalData.position;
+		float3 normal = decalData.normal;
+		float3 up = decalData.up;
+		float3 side_unit = normalize(cross(decalData.up, decalData.normal));
+		float len2Normal = dot(normal, normal);
+		float len2Up = dot(up, up);
+		float3 boxRelative = float3(
+			dot(fromCenter, side_unit) / decalData.width,
+			dot(fromCenter, up) / len2Up,
+			dot(fromCenter, normal) / len2Normal
+		);
+		if (all(lessThanEqual(abs(boxRelative), 1))) {
+			float2 tc = boxRelative.xy * 0.5 + 0.5;
+			float4 baseColor = tex2D(GetBindlessTexture(decalData.baseColorMapHandle), tc, sampler);
+			float3 texNormal = FetchCompressedNormalmap(GetBindlessTexture(decalData.normalMapHandle), tc, sampler);
+			float3x3 worldInverse = float3x3(up / sqrt(len2Up), side_unit, normal / sqrt(len2Normal));
+			texNormal = TRANSFORM3(texNormal, Transpose(worldInverse));
+			float4 rm = tex2D(GetBindlessTexture(decalData.rmMapHandle), tc, sampler);
+
+			materialData.base_color = lerp(materialData.base_color, baseColor, baseColor.w);
+			materialData.normal = lerp(materialData.normal, texNormal, baseColor.w);
+			materialData.roughness = lerp(materialData.roughness, rm.x, baseColor.w);
+			float metallic = GetMetallic(materialData);
+			metallic = lerp(metallic, rm.y, baseColor.w);
+			SetMetallic(materialData, metallic);
+			//materialData.base_color.w = 1;
+		}
+	}
+}
+
+#endif // defined(TRANSPARENT_DECAL)
+
+#endif // !defined(TRANSPARENT_DECAL_FH)

@@ -55,4 +55,36 @@ p:close()
 check(count == 47, "expected 47 cache bypass entries, found " .. count)
 check(nonzero == 0, "cache bypass entries must be zero bytes")
 check(not read("ShaderCache/12784368302082105887"), "the darkness shader's cache entry must not be bypassed")
+
+-- The NDA editor mount shadows whole virtual folders, so this build ships a complete shader
+-- source tree and cache. Keep the reflection changes and the intentional cache misses together.
+local nda_sources = {
+	["SbmReflectionMark.fh"] = { "#define SBM_MARK_FLAG 1396853041", "SbmEncodeMark", "SbmDecodeMark" },
+	["Reflections.fx"] = { '#include "SbmReflectionMark.fh"', "SbmStoreValue(pixPos" },
+	["ReflectionDenoising.fx"] = { '#include "SbmReflectionMark.fh"', "SbmDecodeMark" },
+	["ReflectionConvolution.fx"] = { '#include "SbmReflectionMark.fh"', "SbmSample2x2" },
+	["ApplyReflections.fx"] = { '#include "SbmReflectionMark.fh"', "SbmIsMarked" },
+}
+for name, needles in pairs(nda_sources) do
+	local source = read("ShadersNda/" .. name)
+	check(source, "NDA shader source missing: " .. name)
+	for _, needle in ipairs(needles) do
+		check(source:find(needle, 1, true), "NDA shader source " .. name .. " lacks: " .. needle)
+	end
+end
+local nda_index = read("ShaderCacheNda/index.txt")
+check(nda_index and #nda_index > 600000, "complete NDA cache index missing")
+check(read("ShaderCacheNda/index.bin"), "complete NDA binary cache index missing")
+local nda_entries, nda_bypasses = 0, 0
+local nda_dir = assert(io.popen('dir /b "ShaderCacheNda"'))
+for name in nda_dir:lines() do
+	if name:match("^%d+$") then
+		nda_entries = nda_entries + 1
+		local entry = assert(read("ShaderCacheNda/" .. name))
+		if #entry == 0 then nda_bypasses = nda_bypasses + 1 end
+	end
+end
+nda_dir:close()
+check(nda_entries == 2984, "NDA cache must contain the complete 2984-entry build payload")
+check(nda_bypasses == 60, "NDA reflection cache must contain 60 intentional misses")
 print("underground darkness payload: " .. checks .. " checks passed")

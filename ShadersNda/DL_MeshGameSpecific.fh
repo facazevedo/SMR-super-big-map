@@ -1,0 +1,15 @@
+#ifndef DL_MESH_GAME_SPECIFIC_FH
+#define DL_MESH_GAME_SPECIFIC_FH
+
+#define DECL_INTERP_GAME_SPECIFIC
+#define GAME_SPECIFIC_INTERP_ARGS 0
+
+void FillGameSpecificInterpolators(in float4 wpos, in float4 opos, in float interp_dummy)
+{
+}
+
+void GameSpecificModifyMaterialData(in uint flags, in float interp_dummy, inout MaterialData materialData)
+{
+}
+
+#endif // DL_MESH_GAME_SPECIFIC_FH

@@ -1,0 +1,85 @@
+
+BEGIN_CBUFFER(BonesBuffersData, regBonesMetaBuffer)
+	DECL_UNIFORM(BindlessResourceArrayData, Bones)
+	DECL_UNIFORM(BindlessResourceArrayData, PrevBones)
+END_CBUFFER
+
+
+float3 Transform4x3Normal( float3 N, float4 mat[3] )
+{
+	return float3( dot( N, mat[0].xyz ), dot( N, mat[1].xyz ), dot( N, mat[2].xyz ));
+}
+
+void SkinCalculateNormal(inout StdVertex _v_, in float4 _matSkin_[3])
+{
+#if defined(NORMAL_MAP)
+	_v_.tangent.xyz = Transform4x3Normal( _v_.tangent.xyz, _matSkin_ );
+	_v_.normal = Transform4x3Normal( _v_.normal, _matSkin_ ); 
+#elif !defined(PASS_DEPTH_ONLY)
+	_v_.normal = Transform4x3Normal( _v_.normal, _matSkin_ );
+#else
+#endif
+}
+
+Mat3x4 AccumulateSkinMatrix(const StdVertex _v_, const int baseOffset, RESOURCE_TYPE(BUFFER, FLOAT4_FMT) buffer)
+{
+	Mat3x4 _matSkin_ = { {
+		{1, 0, 0, 0},
+		{0, 1, 0, 0},
+		{0, 0, 1, 0},
+	} };
+
+	if (_v_.bw[0][0] != 0) {
+		int b = (int)_v_.bi[0][0] * 3 + baseOffset;
+		_matSkin_.mat[0] = bufferLoad(buffer, b + 0) * _v_.bw[0][0];
+		_matSkin_.mat[1] = bufferLoad(buffer, b + 1) * _v_.bw[0][0];
+		_matSkin_.mat[2] = bufferLoad(buffer, b + 2) * _v_.bw[0][0];
+	}
+
+	[unroll]
+	for (int i = 1; i < NUM_BONES; ++i) {
+		int set = i / 4;
+		int comp = i % 4;
+		float w = _v_.bw[set][comp];
+		if (w != 0) {
+			int b = (int)_v_.bi[set][comp] * 3 + baseOffset;
+			_matSkin_.mat[0] += bufferLoad(buffer, b + 0) * w;
+			_matSkin_.mat[1] += bufferLoad(buffer, b + 1) * w;
+			_matSkin_.mat[2] += bufferLoad(buffer, b + 2) * w;
+		}
+	}
+
+	return _matSkin_;
+}
+
+Mat3x4 GetSkinMatrix(const StdVertex _v_, const int bonesOffset, const bool prev)
+{
+	// we know all bones of a mesh are contained in a single buffer
+	// it's important to not join the conditional branches here because this screws up the compiler and it start compiling the access as uniform, which is wrong
+	if (prev) {
+		RESOURCE_TYPE(BUFFER, FLOAT4_FMT) buffer = PrevBones.GetResource< RESOURCE_TYPE(BUFFER, FLOAT4_FMT) >(bonesOffset);
+		return AccumulateSkinMatrix(_v_,(int)PrevBones.GetOffsetInResource(bonesOffset), buffer);
+	} else {
+		RESOURCE_TYPE(BUFFER, FLOAT4_FMT) buffer = Bones.GetResource< RESOURCE_TYPE(BUFFER, FLOAT4_FMT) >(bonesOffset);
+		return AccumulateSkinMatrix(_v_,(int)Bones.GetOffsetInResource(bonesOffset), buffer);
+	}
+}
+
+void SkinVertexN(inout StdVertex _v_, const InstanceDataStruct id_vs)
+{
+	float4 _matSkin_[3] = GetSkinMatrix(_v_, id_vs.BonesOffset, false).mat;
+	_v_.pos = Transform(_v_.pos, _matSkin_);
+	SkinCalculateNormal(_v_, _matSkin_);
+
+	float4 prev_pos = _v_.prev_pos;
+	_v_.prev_pos = _v_.pos;
+	#if defined(MOTION_DATA)
+		if (id_vs.PrevBonesOffset >= 0) {
+			float4 prevMatSkin[3] = GetSkinMatrix(_v_, id_vs.PrevBonesOffset, true).mat;
+			_v_.prev_pos = Transform(prev_pos, prevMatSkin);
+		}
+	#endif
+}
+
+#define SkinVertex(_v_)   SkinVertexN(_v_, ID_VS)
+

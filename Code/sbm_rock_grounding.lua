@@ -27,7 +27,8 @@ local function Eligible(obj, checked_skip, checked_important)
 		or not Clone.ObjectScalesWithTerrain(obj) then return false end
 	if obj:GetParent() then return false end -- attachments follow their parent exactly once
 	local entities = Global("EntityData")
-	local data = entities and entities[obj:GetEntity()]
+	local entity = SBM.AxisScale and SBM.AxisScale.SourceEntity(obj) or obj:GetEntity()
+	local data = entities and entities[entity]
 	-- Entity metadata, not a scenario/class-name allowlist. Buildings, resources, mystery/access
 	-- content and attached children have already been excluded by the shared predicates above.
 	return type(data) == "table" and data.editor_category == "StonesRocksCliffs"
@@ -59,7 +60,8 @@ local function BeginCapture(map, source_map)
 	-- Keep the old capture for in-place/unfinished terrain, underground, incomplete
 	-- services or disabled finalization. No work is deferred beyond loading.
 	local seating,validation=SBM.DecorationSeating,SBM.DecorationValidation
-	local strict_final=direct_stretch and type(Engine.MapDataEnvironment)=="function"
+	-- Without the mesh loader ("bbox" seating route) this pass keeps the whole job.
+	local strict_final=map.SuperBigMapSeatingRoute~="bbox" and direct_stretch and type(Engine.MapDataEnvironment)=="function"
 		and Engine.MapDataEnvironment(map.mapdata)=="Surface"
 		and (SBM.Config or {}).EXPANSION_STEP_11_REBUILD_GAMEPLAY_GRIDS~=false
 		and seating and type(seating.Run)=="function"

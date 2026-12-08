@@ -657,12 +657,14 @@ function PlaceElevatorButton.Show()
 	local reveal_surface_button = ResolveExistingRevealSurfaceButton(desktop)
 	local reveal_underground_button = ResolveExistingRevealUndergroundButton(desktop)
 	local show_elevator = CanUseOnMap(map)
+	local show_inspection = show_elevator and SuperBigMap.Config.MAP_INSPECTION_BUTTONS_ENABLED == true
+	local show_reveals = show_inspection or (show_elevator and SuperBigMap.Config.MAP_REVEAL_BUTTONS_ENABLED == true)
 	if show_elevator and not WindowLive(button) then button = BuildButton() end
-	if show_elevator and not WindowLive(switch_button) then switch_button = BuildSwitchButton() end
-	if show_elevator and not WindowLive(reveal_surface_button) then
+	if show_inspection and not WindowLive(switch_button) then switch_button = BuildSwitchButton() end
+	if show_reveals and not WindowLive(reveal_surface_button) then
 		reveal_surface_button = BuildRevealSurfaceButton()
 	end
-	if show_elevator and not WindowLive(reveal_underground_button) then
+	if show_reveals and not WindowLive(reveal_underground_button) then
 		reveal_underground_button = BuildRevealUndergroundButton()
 	end
 	if WindowLive(button) and type(button.SetVisible) == "function" then
@@ -671,19 +673,19 @@ function PlaceElevatorButton.Show()
 		elevator_ok = false
 	end
 	if WindowLive(switch_button) and type(switch_button.SetVisible) == "function" then
-		SafeCall(switch_button.SetVisible, switch_button, show_elevator)
-	elseif show_elevator then
+		SafeCall(switch_button.SetVisible, switch_button, show_inspection)
+	elseif show_inspection then
 		elevator_ok = false
 	end
 	if WindowLive(reveal_surface_button) and type(reveal_surface_button.SetVisible) == "function" then
-		SafeCall(reveal_surface_button.SetVisible, reveal_surface_button, show_elevator)
-	elseif show_elevator then
+		SafeCall(reveal_surface_button.SetVisible, reveal_surface_button, show_reveals)
+	elseif show_reveals then
 		elevator_ok = false
 	end
 	if WindowLive(reveal_underground_button)
 		and type(reveal_underground_button.SetVisible) == "function" then
-		SafeCall(reveal_underground_button.SetVisible, reveal_underground_button, show_elevator)
-	elseif show_elevator then
+		SafeCall(reveal_underground_button.SetVisible, reveal_underground_button, show_reveals)
+	elseif show_reveals then
 		elevator_ok = false
 	end
 	return elevator_ok

@@ -1,0 +1,304 @@
+#ifndef WIND_FH
+#define WIND_FH
+
+float SoftClamp(float x, float amount)
+{
+	return x * (amount + 1) / (x + amount);
+}
+
+float InvSoftClamp(float x, float amount)
+{
+	return x * amount / (amount+1-x);
+}
+
+float SoftEase(float x, float a)
+{
+	return x <= 1 ? pow(x, a) : ((x - 1) * a + 1); // x^a below 1, linear above 1, C1 continuous
+}
+
+float sqr(float x)
+{
+	return x*x;
+}
+
+float2 ZigZag(float2 x)
+{
+	x = abs(x);
+	float2 zwhole = floor(x);
+	float2 zfrac = x - zwhole;
+	return select(zwhole % 2 != 0, 1 - zfrac, zfrac);
+}
+
+float3x3 RotationMatrix(float3 axis, float angle)
+{
+	float3x3 m;
+	float c = cos(angle), s = sin(angle), n = 1 - c;
+	float nx = n*axis.x, ny = n*axis.y, nz = n*axis.z;
+	float sx = s*axis.x, sy = s*axis.y, sz = s*axis.z;
+	m[0][0] = nx*axis.x + c;
+	m[1][1] = ny*axis.y + c;
+	m[2][2] = nz*axis.z + c;
+	m[1][0] = nx*axis.y - sz;
+	m[2][0] = nx*axis.z + sy;
+	m[0][1] = ny*axis.x + sz;
+	m[2][1] = ny*axis.z - sx;
+	m[0][2] = nz*axis.x - sy;
+	m[1][2] = nz*axis.y + sx;
+	return m;
+}
+
+float3 RotateVector(float3 v, float3 axis, float angle)
+{
+	float3x3 m = RotationMatrix(axis, angle);
+	float3 vr;
+	// we write the multiplication by hand, because mul(v,m) in HLSL and GLSL means different things
+	vr.x = v.x*m[0][0] + v.y*m[1][0] + v.z*m[2][0];
+	vr.y = v.x*m[0][1] + v.y*m[1][1] + v.z*m[2][1];
+	vr.z = v.x*m[0][2] + v.y*m[1][2] + v.z*m[2][2];
+	return vr; 
+}
+
+#if IS_VERTEX_NOISE(Grass) || IS_VERTEX_NOISE(Tree) || defined(WATER)
+
+struct WindModifier {
+	// the center is not float3 because the NVN compiler mismatches on the structure layout between shader stages
+	float  centerX, centerY, centerZ;
+	float  halfHeight;
+	float  radius;
+	float  outRadius;
+	float  strength;
+	float  objHalfHeight;
+	float  objRadius;
+	float  objOutRadius;
+	float  objStrength;
+	float  sizeAttenuation;
+	float  harmonicConstant;
+	float  harmonicDamping;
+	int    startTime;
+	int    dampTime;
+	int    modifierMask;
+	float  _pad1;
+	float  _pad2;
+	float  _pad3;
+};
+
+BEGIN_CBUFFER(WindExtraParams, regWindParams)
+	DECL_UNIFORM(uint, NumWindModifiers)
+	DECL_UNIFORM(uint, NumModifierIndices)
+END_CBUFFER
+
+DefineStructBuffer(VS, WindModifiersData, regWindModifierData, WindModifier);
+DefineStructBuffer(VS, WindModifierIndices, regWindModifierIndices, uint4);
+
+DefineTexture3D(VS, WindFieldMapVS, regWindFieldMap, FLOAT2_FMT);
+DefineTexture2D(VS, WindModifierMapVS, regWindModifierMap, UINT_FMT);
+
+float GetTimeScaleMultiplier(float size, float scale, int index)
+{
+	return WindTimeScale[index];
+}
+
+float GetAnimTime(float period, int index)
+{
+	return (AnimTimeMS[index] % uint(period * 1000)) / 1000.0f;
+}
+
+float GetWindScale(float3 position, float windPhaseScale, float windPhaseShift, float perturbBase, float perturbScale, float timeScale, float scaleModifier, int index)
+{
+	float phaseShift = mod(dot(position, broadcast3(windPhaseScale)) + windPhaseShift, 2 * PI);
+	float scale = perturbBase + sin(GetAnimTime(2 * PI / timeScale, index) * timeScale + phaseShift) * perturbScale;
+	return scale * scaleModifier;
+}
+
+float3 GetWindVector(float3 position, int index)
+{
+	float3 tc = float3(position.xy / TerrainScale * TerrainTexturesScale, WindMapSlice[index]);
+	float2 w = tex3DLod(WindFieldMapVS, tc, 0, LinearClampVS).xy;
+	float3 wind = float3(w, 0);
+	return wind;
+}
+
+float3 GetWindModifierAt(float3 position, float3 modCenter, float halfHeight, float modRadius, float modOutRadius, float modStrength)
+{
+	float3 mod2pos = position - modCenter;
+	float dzSign = sign(mod2pos.z);
+	mod2pos.z -= min(halfHeight, mod2pos.z * dzSign) * dzSign;
+	float dist = sqrt(dot(mod2pos, mod2pos));
+	mod2pos = dist < 1e-5 ? float3(1, 0, 0) : mod2pos / dist;
+	float3 modWind = mod2pos * modStrength * smoothstep(0, 1, 1 - (dist - modRadius) / (modOutRadius - modRadius));
+	return modWind;
+}
+
+float GetWindModifierHarmonicFactor(WindModifier mod, float dampingMass, float oscillationMass, int index)
+{
+	if (mod.harmonicConstant <= 0)
+		return 1;
+	float harmonicTime = (AnimTimeMS[index] - mod.startTime) / 1000.0;
+	float freqDamping = sqrt(mod.harmonicConstant / dampingMass);
+	float dampingTime = (AnimTimeMS[index] - mod.dampTime) / 1000.0;
+	float freqOsc = sqrt(mod.harmonicConstant / oscillationMass);
+	float tOsc = freqOsc * harmonicTime;
+	float factor = exp(-mod.harmonicDamping * freqDamping * dampingTime) * cos(sqrt(1 - sqr(mod.harmonicDamping)) * tOsc) * min(1, tOsc / (PI / 2));
+	return factor;
+}
+
+struct WindMaterialData {
+	float3 modelOrigin;
+	float modelSize;
+	float3 modelAxis;
+	float maxAxisLength;
+	float maxRadialLength;
+	float windScaleModifier;
+	int modifierMask;
+};
+
+float3 GetWindModifiersAt(float3 position, WindMaterialData windData, int index)
+{
+#if !defined(PROJ_WIND_MODIFIERS)
+	return float3(0, 0, 0);
+#else
+	if (windData.modifierMask == 0)
+		return float3(0, 0, 0);
+
+	float modelSize = windData.modelSize;
+	uint2 modMapSize = tex2DSize(WindModifierMapVS, 0).xy;
+	float3 modWind = float3(0, 0, 0);
+
+	uint modIndexIndex = tex2DFetch(WindModifierMapVS, int2(position.xy / TerrainScale * TerrainTexturesScale * modMapSize)).x;
+	while (modIndexIndex < NumModifierIndices) {
+		uint vecIndex = modIndexIndex / 2;
+		uint modIndex = WindModifierIndices[vecIndex / 4][vecIndex % 4];
+		modIndex = (modIndex >> ((modIndexIndex % 2) * 16)) & 0xffff;
+		if (modIndex >= NumWindModifiers)
+			break;
+
+		++modIndexIndex;
+
+		WindModifier mod = WindModifiersData[modIndex];
+		if ((windData.modifierMask & mod.modifierMask) == 0)
+			continue;
+
+		float attenuation = sqr(saturate((mod.sizeAttenuation - modelSize) / mod.sizeAttenuation));
+		float harmonicFactorObj = GetWindModifierHarmonicFactor(mod, modelSize, modelSize, index);
+		float harmonicFactor = GetWindModifierHarmonicFactor(mod, modelSize / 2, modelSize / 5, index);
+		float3 modCenter = float3(mod.centerX, mod.centerY, mod.centerZ);
+		modWind += attenuation * GetWindModifierAt(windData.modelOrigin, modCenter, mod.objHalfHeight, mod.objRadius, mod.objOutRadius, mod.objStrength * harmonicFactorObj);
+		modWind += attenuation * GetWindModifierAt(position            , modCenter, mod.halfHeight   , mod.radius   , mod.outRadius   , mod.strength    * harmonicFactor);
+	}
+
+	return modWind * windData.windScaleModifier;
+#endif
+}
+
+float4 Bend(float3 v, float3 dir, float radius)
+{
+	float vLen = length(v);
+	float angle = min(vLen / radius, PI / 2);
+	float x = (1 - cos(angle)) * radius + max(0, vLen - angle * radius);
+	float y = sin(angle) * radius;
+	float3 normDir = dir / max(0.0001, length(dir));
+	float3 normV = v / max(0.0001, vLen);
+	float3 bentV = normDir * x + normV * y;
+	return float4(bentV, angle);
+}
+
+float GetCurveRadius(float windLen, float maxProjLen)
+{
+	float arcAngle = 2 * atan(windLen / maxProjLen);
+	arcAngle = max(0.5 * PI / 180, arcAngle);
+	float r = maxProjLen / arcAngle;
+	return r;
+}
+
+float3 GetGrassWindOffset(float3 wpos, WindMaterialData windData, int index)
+{
+	float3 wind = GetWindVector(wpos, index) * WindGrassScale[index];
+
+	float3 windSide = cross(windData.modelAxis, wind);
+	windSide /= max(0.0001, length(windSide));
+	float3 normWind = wind / max(0.0001, length(wind));
+	float sideShuffle = WindGrassSideShuffle[index];
+	float sidePhase = mod(dot(normWind.xy * WindGrassSidePhase[index], smoothstep(-sideShuffle, sideShuffle, ZigZag(wpos.xy / (2*sideShuffle)))), 2*PI);
+	wind += windSide * sin(WindGrassSideAnimTime[index] + sidePhase) * length(wind) * WindGrassSideScale[index];
+
+	float3 localPos = wpos - windData.modelOrigin;
+	float projParam = dot(localPos, windData.modelAxis);
+	float projLen = min(abs(projParam), windData.maxAxisLength);
+	float3 projPos = localPos - projParam * windData.modelAxis;
+
+	wind += GetWindModifiersAt(wpos, windData, index);
+	float windLen = length(wind);
+
+	float r = GetCurveRadius(windLen, windData.maxAxisLength);
+	float4 bent = Bend(projParam * windData.modelAxis, wind, r);
+	float3 pos = bent.xyz + projPos;
+
+	float3 offset = pos - localPos;
+
+	float noiseBase = 1 - WindGrassNoiseScale[index];
+	float weight = noiseBase + simplex_noise(wpos.xy * WindGrassNoiseGranularity[index] + WindGrassNoiseAnimTime[index]) * WindGrassNoiseScale[index];
+	offset *= weight;
+
+	return offset;
+}
+
+float3 GetVegetationWindOffset(float3 wpos, float2 wind_weights, WindMaterialData windData, int index)
+{
+	float timeScaleMultiplier = GetTimeScaleMultiplier(windData.maxAxisLength, WindTreeFrequencyScale[index], index);
+	float windScale = GetWindScale(wpos, WindPhaseShift[index], 0.0, 1.0f, WindPerturbScale[index], timeScaleMultiplier, windData.windScaleModifier, index);
+	float3 wind = GetWindVector(wpos, index) * WindScale[index] * windScale;
+	float3 windModifiers = GetWindModifiersAt(wpos, windData, index);
+
+	float3 localPos = wpos - windData.modelOrigin;
+	float projParam = dot(localPos, windData.modelAxis);
+	float projLen = min(abs(projParam), windData.maxAxisLength);
+	float3 projPos = windData.modelOrigin + windData.modelAxis * projLen;
+	float3 radial = wpos - projPos;
+
+	float3 axisWind = wind + windModifiers;
+	float axisWindLen = length(axisWind);
+
+	float r = GetCurveRadius(axisWindLen, windData.maxAxisLength);
+	r = max(0.5, r);
+	float4 bent = Bend(projLen * windData.modelAxis, axisWind, r);
+	float ang = bent.w;
+	float3 rotRadial = axisWindLen > 0.001 ? RotateVector(radial, normalize(cross(axisWind, windData.modelAxis)), -ang) : radial;
+	float3 pos = bent.xyz;
+	
+	float windBranchId = max(0, wind_weights.x);
+	float windBranchDistance = wind_weights.y;
+
+	float windBranchPhase = windBranchId*2*PI;
+	float radialScale = GetWindScale(wpos, WindRadialPhaseShift[index], windBranchPhase, 1.0f, WindRadialPerturbScale[index], WindRadialTimeScale[index] * timeScaleMultiplier, windData.windScaleModifier, index);
+
+	float verticalWindOffs = GetWindScale(wpos, WindVerticalPhaseShift[index], windBranchPhase, 0.0f, WindVerticalPerturbScale[index], WindVerticalTimeScale[index] * timeScaleMultiplier, windData.windScaleModifier, index);
+
+	float3 radialWind = (wind + verticalWindOffs * float3(0, 0, 1)) * radialScale + windModifiers;
+	float radialWindLen = length(radialWind);
+
+	float r1 = GetCurveRadius(radialWindLen, windData.maxRadialLength);
+	r1 = max(0.5, r1);
+	float radialBendCoef = windBranchDistance < 0 
+		? (projLen / windData.maxAxisLength - 0.3) * 8
+		: windBranchDistance;
+	pos += lerp(rotRadial, Bend(rotRadial, radialWind, r1).xyz, saturate(radialBendCoef));
+
+	float3 offset = pos - localPos;
+
+	return offset;
+}
+
+float2 GetWaterWindDirection(float3 wpos)
+{	
+	int index = 0;
+	float timeScaleMultiplier = WindTimeScale[index];
+	float windScale = GetWindScale(wpos, (WindPhaseShift[index] + 50), 0.0, 1.0f, WindPerturbScale[index], timeScaleMultiplier, 1.0, index);
+	float2 w = GetWindVector(wpos, index).xy;
+	w *= windScale;
+	return w;
+}
+
+
+#endif // IS_VERTEX_NOISE(Grass) || IS_VERTEX_NOISE(Tree) || defined(WATER)
+
+#endif // WIND_FH

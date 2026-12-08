@@ -1,0 +1,50 @@
+#ifndef __COUNTER
+	#define __COUNTER 0
+#elif __COUNTER == 0
+	#undef __COUNTER
+	#define __COUNTER 1
+#elif __COUNTER == 1
+	#undef __COUNTER
+	#define __COUNTER 2
+#elif __COUNTER == 2
+	#undef __COUNTER
+	#define __COUNTER 3
+#elif __COUNTER == 3
+	#undef __COUNTER
+	#define __COUNTER 4
+#elif __COUNTER == 4
+	#undef __COUNTER
+	#define __COUNTER 5
+#elif __COUNTER == 5
+	#undef __COUNTER
+	#define __COUNTER 6
+#elif __COUNTER == 6
+	#undef __COUNTER
+	#define __COUNTER 7
+#elif __COUNTER == 7
+	#undef __COUNTER
+	#define __COUNTER 8
+#elif __COUNTER == 8
+	#undef __COUNTER
+	#define __COUNTER 9
+#elif __COUNTER == 9
+	#undef __COUNTER
+	#define __COUNTER 10
+#elif __COUNTER == 10
+	#undef __COUNTER
+	#define __COUNTER 11
+#elif __COUNTER == 11
+	#undef __COUNTER
+	#define __COUNTER 12
+#elif __COUNTER == 12
+	#undef __COUNTER
+	#define __COUNTER 13
+#elif __COUNTER == 13
+	#undef __COUNTER
+	#define __COUNTER 14
+#elif __COUNTER == 14
+	#undef __COUNTER
+	#define __COUNTER 15
+#else
+	#error counter out of range
+#endif

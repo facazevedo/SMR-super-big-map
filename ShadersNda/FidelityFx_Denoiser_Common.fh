@@ -1,0 +1,69 @@
+#include "Common.fh"
+#include "GBufferUtils.fh"
+
+BEGIN_CBUFFER(FFXDenoiserConfig, 3)
+	DECL_UNIFORM(float, GaussianK)
+	DECL_UNIFORM(float, RadianceWeightBias)
+	DECL_UNIFORM(float, RadianceWeightVarianceK)
+	DECL_UNIFORM(float, AvgRadianceLuminanceWeight)
+	DECL_UNIFORM(float, PrefilterVarianceWeight)
+	DECL_UNIFORM(float, ReprojectSurfaceDiscardVarianceWeight)
+	DECL_UNIFORM(float, PrefilterVarianceBias)
+	DECL_UNIFORM(float, PrefilterNormalSigma)
+	DECL_UNIFORM(float, PrefilterDepthSigma)
+	DECL_UNIFORM(float, DisocclusionNormalWeight)
+	DECL_UNIFORM(float, DisocclusionDepthWeight)
+	DECL_UNIFORM(float, DisocclusionThreshold)
+	DECL_UNIFORM(float, ReprojectionNormalSimilarityThreshold)
+	DECL_UNIFORM(float, SamplesForRoughnessScale)
+	DECL_UNIFORM(float, GlossyThreshold)
+	DECL_UNIFORM(float, MirrorThreshold)
+END_CBUFFER
+
+float3 DecodeWorldSpaceNormal(int2 dispatchThreadId)
+{
+	float2 uv = (float2(dispatchThreadId) + 0.5f) / float2(ReflectionSize);
+	MaterialData md = DecodeGBuffers(
+		tex2DLod(GBuffer0Map, uv, 0, LinearClampCS),
+		broadcast4(0.0f),
+		broadcast4(0.0f),
+		tex2DLod(GBuffer3Map, uv, 0, LinearClampCS)
+	);
+	return normalize(md.normal);
+}
+
+#ifdef PSSL
+// min16float* are DXC-specific 16-bit float types; alias to native PSSL half types
+#define min16float  half
+#define min16float2 half2
+#define min16float3 half3
+#define min16float4 half4
+#endif
+
+min16float FFX_DNSR_Reflections_LoadRoughness(int2 dispatchThreadId)
+{
+	float2 uv = (float2(dispatchThreadId) + 0.5f) / float2(ReflectionSize);
+	return (min16float)tex2DLod(GBuffer2Map, uv,0,LinearClampCS).x;
+}
+
+bool FFX_DNSR_Reflections_IsGlossyReflection(min16float roughness)
+{
+	return roughness < (min16float)FFX_DNSR_GLOSSY_ROUGHNESS_THRESHOLD;
+}
+
+// Redefined config properties to the values in the constant buffer
+#define FFX_DNSR_REFLECTIONS_CONFIG
+#define FFX_DNSR_REFLECTIONS_GAUSSIAN_K                                GaussianK
+#define FFX_DNSR_REFLECTIONS_RADIANCE_WEIGHT_BIAS                      RadianceWeightBias
+#define FFX_DNSR_REFLECTIONS_RADIANCE_WEIGHT_VARIANCE_K                RadianceWeightVarianceK
+#define FFX_DNSR_REFLECTIONS_AVG_RADIANCE_LUMINANCE_WEIGHT             AvgRadianceLuminanceWeight
+#define FFX_DNSR_REFLECTIONS_PREFILTER_VARIANCE_WEIGHT                 PrefilterVarianceWeight
+#define FFX_DNSR_REFLECTIONS_REPROJECT_SURFACE_DISCARD_VARIANCE_WEIGHT ReprojectSurfaceDiscardVarianceWeight
+#define FFX_DNSR_REFLECTIONS_PREFILTER_VARIANCE_BIAS                   PrefilterVarianceBias
+#define FFX_DNSR_REFLECTIONS_PREFILTER_NORMAL_SIGMA                    PrefilterNormalSigma
+#define FFX_DNSR_REFLECTIONS_PREFILTER_DEPTH_SIGMA                     PrefilterDepthSigma
+#define FFX_DNSR_REFLECTIONS_DISOCCLUSION_NORMAL_WEIGHT                DisocclusionNormalWeight
+#define FFX_DNSR_REFLECTIONS_DISOCCLUSION_DEPTH_WEIGHT                 DisocclusionDepthWeight
+#define FFX_DNSR_REFLECTIONS_DISOCCLUSION_THRESHOLD                    DisocclusionThreshold
+#define FFX_DNSR_REFLECTIONS_REPROJECTION_NORMAL_SIMILARITY_THRESHOLD  ReprojectionNormalSimilarityThreshold
+#define FFX_DNSR_REFLECTIONS_SAMPLES_FOR_ROUGHNESS(r)                  (1.0 - exp(-(r) * SamplesForRoughnessScale))

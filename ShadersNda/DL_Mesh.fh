@@ -1,0 +1,658 @@
+#ifndef DL_MESH_FH
+#define DL_MESH_FH
+
+#include "DL_Mesh_Flags.h"
+#include "MeshDebugModes.h"
+#include "DL_Mesh_Colorize.h"
+#include "VertexNoise.h"
+
+#if IS_BLENDING(Additive)
+#	define OIT_BLEND_MODE
+#endif
+
+#ifndef RESOURCE_REGISTERS
+#define RESOURCE_REGISTERS
+
+// Dynamic
+// Registers must match the material maps enum
+
+// Static VS
+#define regWindFieldMap         0
+#define regWindModifierMap      1
+#define regWindModifierData     2
+#define regWindModifierIndices  3
+#if defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD) || defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+#	define regExtinctionLUT_VS  4
+#	define regScatteringLUT_VS  5
+#	define regWaterFlow			6
+#	define regPerObjData_VS		7
+#endif
+
+// Static PS
+#if defined(PASS_DEPTH_ONLY)
+// nothing
+#elif defined(PASS_DECAL)
+#	define regDepthMap              0
+#	define regGBuffer3              1
+#	define regTerrainTypes			2
+#elif defined(PASS_DEFER)
+#	define regPerObjData            0
+#elif defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD) || defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+#	define regEnvSpecular          0
+#	define regMarkedEnvSpecular    1
+#	define regLightShadows		   2
+#	define regShadowMap            3
+#	define regDepthMap             4
+#	define regGBuffer3             5
+#	define regSceneCopyMap         6
+#   define regRainRipplesMap       7
+#   define regRainOcclusionMap     8
+#	define regPerObjData           9
+#	define regGBuffer1             10
+#	define regExtinctionLUT_PS     11
+#	define regScatteringLUT_PS     12
+#	define regWaterFlow_PS         13
+#endif
+
+#define regWindParams          3
+#define regBonesMetaBuffer     4
+#define regTerrainParams       5
+#define regShadowParams        6
+#define regLightsCB            7
+#define regLightShadowParams   8
+#define regAtmosphereParams    9
+
+#endif // RESOURCE_REGISTERS
+
+// --- instanced shader parameters
+#define ID_VS InstanceData[INSTANCE_ID]
+#define ID_PS InstanceData[INTERP(instanceId)]
+
+struct NonInstanceDataStruct {
+	float4 UnpackCoef;
+
+	MaterialTexSet MaterialTextures;
+#if defined(BLEND_MATERIALS)
+	float BlendMaterialWeight2;
+	MaterialTexSet BlendMaterial2;
+	float BlendMaterialWeight3;
+	MaterialTexSet BlendMaterial3;
+#endif
+#ifdef DECAL
+	float4 _1_Over_Dimensions;
+	float4 DecalScaleOffset;
+#endif
+	TPackedNonInstancedParams PackedParams;
+
+#if defined(ALPHA_TEST)
+	float AlphaTestValue;
+#endif
+
+#if defined(DEPTH_SOFTNESS)
+	float DepthSoftness;
+#endif
+
+#if IS_BLENDING(Refraction)
+	float IndexOfRefraction;
+#endif
+
+	uint GetTexCoordIndices() METHOD_CONST
+	{
+		return PackedParams.TexCoordIndices;
+	}
+
+	TTemperatureVisualizationParams GetTemperatureVisualizationParams() METHOD_CONST
+	{
+		return TemperatureVisualizationParams[PackedParams.TemperatureVisualizationParams];
+	}
+};
+
+struct InstanceDataStruct
+{
+	float4 World[3];
+#if defined(MOTION_TRANSFORM)
+
+	float4 WorldToMotion[3];
+#endif
+#if defined(SKINNED_DECAL)
+	float4 DecalObjToGeometry[3];
+#endif
+
+	TPackedInstancedParams PackedParams;
+	uint ColorModifier;
+	uint SatGammaModifier;
+	uint Flags;
+
+#if defined(COLORIZATION_MAP)
+	int4 ColorizationPalette;
+#endif
+
+#if defined(UV_MODIFICATION)
+	float4 UVModificationParams;
+#endif
+
+#if defined(DISCARDABLE)
+	float4 ClipPlanes[PROJ_CLIP_PLANES_PER_OBJECT];
+#endif
+
+#if IS_VERTEX_NOISE(Grass) || IS_VERTEX_NOISE(Tree)
+	float3 WindModelOrigin;
+	float WindMaxAxisLength;
+#endif
+
+#if defined(DECAL)
+	float DecalScaleInv;
+#elif defined(PASS_DEPTH_ONLY)
+	float DepthBiasOffset;
+#else
+	TPackedInstancedParams2 PackedParams2;
+#endif
+
+#if defined(DUST)
+	float2 DustParams;
+#endif
+
+#if defined(DEPOSITION)
+	uint DepositionParams0;
+	uint DepositionParams1;
+	uint DepositionParams2;
+#endif
+
+#if IS_VERTEX_NOISE(Tree)
+	float WindMaxRadialLength;
+	float WindScaleModifier;
+#endif
+
+#if IS_VERTEX_NOISE(Grass) || IS_VERTEX_NOISE(Tree)
+	float WindModelSize;
+	int WindModifierMask;
+#endif
+
+#if NUM_BONES > 0
+	int BonesOffset;
+	#if defined(MOTION_DATA)
+		int PrevBonesOffset;
+	#endif
+#endif
+
+#if defined(OBJECT_MARKING)
+	uint ObjectMarkingParams;
+#endif
+
+#if defined(DISPLACEMENT_MAP)
+	float DepthDisplacementHeight;
+#endif
+
+#if defined(WATER)
+	int WaterParamsDataOffset;
+#endif
+
+#if defined(TRANSPARENT_DECAL)
+	int TransparentDecalDataOffset;
+#endif
+
+#if defined(SHADE_GRADIENT)
+	int ShadeDataOffset;
+#endif
+
+#if defined(RIM_LIGHT)
+	int RimLightDataOffset;
+#endif
+
+#if defined(DEBUG_ENABLED)
+	int MeshDebugParam;
+#endif
+
+#if defined(DISCARDABLE)
+	float DissolveAT;
+#endif
+
+	EBlendType GetBlendType() METHOD_CONST {
+		return (EBlendType)((Flags & dlm_BlendTypeMask) >> dlm_BlendTypeShift);
+	}
+
+	EVertexNoise GetVertexNoise() METHOD_CONST {
+		return (EVertexNoise)((Flags & dlm_VNoiseMask) >> dlm_VNoiseShift);
+	}
+
+	uint GetPreciseSelectionID() METHOD_CONST
+	{
+		#if !defined(DECAL) && !defined(PASS_DEPTH_ONLY)
+			return PackedParams2.PreciseSelectionID;
+		#else
+			return 0;
+		#endif
+	}
+
+	uint GetViewDependentOpacity() METHOD_CONST
+	{
+		#if !defined(DECAL) && !defined(PASS_DEPTH_ONLY)
+			return PackedParams2.ViewDependentOpacity;
+		#else
+			return 0;
+		#endif
+	}
+};
+
+// some optimization to pervent loading of unused headers
+
+#if NUM_BONES > 0
+	#include "Skinning.fh"
+#else
+	#define SkinVertex(_v_)
+#endif
+
+struct TTangentSpaceGeometryData
+{
+	// tangent space -> camera space transformation
+	float4 tangent_sign;
+	float3 normal;
+};
+
+struct TNormalOnlyGeometryData
+{
+	float3 normal;
+};
+
+#if defined(TANGENT_SPACE) && defined(NORMAL_MAP)
+#	define TNormalGeometryData TTangentSpaceGeometryData
+#else 
+#	define TNormalGeometryData TNormalOnlyGeometryData
+#endif
+
+float3 normalize_safe(float3 N)
+{
+	float len2 = dot(N, N);
+	if (len2 > 0.001) {
+		N /= sqrt(len2);
+	}
+	return N;
+}
+
+float3 CalcGeometryNormal(const TNormalOnlyGeometryData geometry_data)
+{
+	return normalize_safe(geometry_data.normal);
+}
+
+float3 CalcGeometryNormal(const TTangentSpaceGeometryData geometry_data)
+{
+	return normalize_safe(geometry_data.normal);
+}
+
+void CalcTangentSpace(const TTangentSpaceGeometryData geometry_data, out float3 normal, out float3 tangent, out float3 bitangent)
+{
+	tangent = geometry_data.tangent_sign.xyz;
+	normal = geometry_data.normal;
+	bitangent = cross(normal, tangent) * geometry_data.tangent_sign.w;
+}
+
+float3 CalcTangentSpaceNormal(const float3 input_normal, const TTangentSpaceGeometryData geometry_data)
+{
+	float3 normal, tangent, bitangent;
+	CalcTangentSpace(geometry_data, normal, tangent, bitangent);
+	return normalize(input_normal.x * tangent + input_normal.y * bitangent + input_normal.z * normal);
+}
+
+void FillNormalGeometryData(
+	const float3 vertex_normal,
+	const float3 vertex_tangent,
+	const float vertex_sign,
+	const float4 world_matrix[3],
+	out TTangentSpaceGeometryData geometry_data)
+{
+	geometry_data.tangent_sign.xyz = normalize_safe( Transform( vertex_tangent, world_matrix ));
+	geometry_data.normal = normalize_safe( Transform( vertex_normal, world_matrix ));
+	geometry_data.tangent_sign.w = vertex_sign;
+}
+
+void FillNormalGeometryData(
+	const float3 vertex_normal,
+	const float3 vertex_tangent,
+	const float vertex_sign,
+	const InstanceDataStruct instanceData,
+	out TTangentSpaceGeometryData geometry_data)
+{
+	float world_det_sign = (instanceData.Flags & dlm_WorldDetSign) != 0 ? -1.0f : 1.0f;
+	FillNormalGeometryData(vertex_normal, vertex_tangent, vertex_sign * world_det_sign, instanceData.World, geometry_data);
+}
+
+void FillMaterialNormals(const float3 input_normal, const TTangentSpaceGeometryData geometry_data, inout MaterialData material_data)
+{
+	material_data.normal = CalcTangentSpaceNormal(input_normal, geometry_data);
+	material_data.geometry_normal = CalcGeometryNormal(geometry_data);
+}
+
+void FillMaterialNormals(const TNormalOnlyGeometryData geometry_data, inout MaterialData material_data)
+{
+	material_data.geometry_normal = CalcGeometryNormal(geometry_data);
+	material_data.normal = material_data.geometry_normal;
+}
+
+#if defined(VA_NORMAL) || defined(TANGENT_SPACE)
+
+void FillNormalGeometryData(const StdVertex vertex, const InstanceDataStruct instanceData, out TTangentSpaceGeometryData geometry_data)
+{
+	FillNormalGeometryData(
+		vertex.normal.xyz,
+		vertex.tangent.xyz,
+		-vertex.tangent.w,
+		instanceData,
+		geometry_data
+	);
+}
+
+void FillNormalGeometryData(const StdVertex vertex, const InstanceDataStruct instanceData, out TNormalOnlyGeometryData geometry_data)
+{
+	geometry_data.normal = normalize( Transform( vertex.normal, instanceData.World ));
+}
+
+#endif // defined(VA_NORMAL) || defined(TANGENT_SPACE)
+
+void EncodeMotionData(in const float2 motionVector, in const float alpha, in const EBlendType blendType, out float4 outMotionVector, out float4 outReactivityMask)
+{
+#if defined(MOTION_DATA)
+	// by default, no motion vector, just add reactivity
+	outMotionVector = broadcast4(0.0f);
+	outReactivityMask = float4(alpha, 0.0f, 0.0f, 1.0f);
+
+	if (DYNAMIC_IS_BLENDING(Normal, blendType) || 
+		DYNAMIC_IS_BLENDING(Glass, blendType) || 
+		DYNAMIC_IS_BLENDING(Overlay, blendType) || 
+		DYNAMIC_IS_BLENDING(Exposed, blendType) || 
+		DYNAMIC_IS_BLENDING(Premultiplied, blendType) ||
+		DYNAMIC_IS_BLENDING(AdditiveLight, blendType)) 
+	{
+		if (alpha >= MotionVectorAlphaCutoff)
+		{ // large alpha - output motion vector, set reactivity for the pixel contribution that's NOT from this shader
+			outMotionVector = float4(motionVector, 0.0f, 1.0f);
+			outReactivityMask = float4(1.0f - alpha, 0.0f, 0.0f, 0.0f);
+		}
+	} else {
+		#if !defined(ALPHA_BLENDING) && (defined(PASS_SOLID_FORWARD) || defined(PASS_SOLID_POST_LIGHTING))
+			// no blending, output motion vector and set reactivity to 0
+			outMotionVector = float4(motionVector, 0.0f, 1.0f);
+			outReactivityMask = broadcast4(0.0f);
+		#endif
+	}
+
+	// #if defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+	// 	outReactivityMask.x *= PostProcMotionReactivity;
+	// #endif
+#endif
+}
+
+void EncodeMotionData(in const MaterialData materialData, out float4 outMotionVector, out float4 outReactivityMask)
+{
+#if defined(MOTION_DATA)
+	EncodeMotionData(materialData.motion_vector, materialData.base_color.a, materialData.blend_type, outMotionVector, outReactivityMask);
+#endif
+}
+
+void EncodeMotionData(in const float2 fragPos, in const float alpha, in const EBlendType blendType, in const float3 motionData, out float4 outMotionVector, out float4 outReactivityMask)
+{
+#if defined(MOTION_DATA)
+	const float2 motionVector = GetMotionVector(fragPos, RTSize, motionData);
+	EncodeMotionData(motionVector, alpha, blendType, outMotionVector, outReactivityMask);
+#endif
+}
+
+struct TTexCoordData
+{
+#if MAX_TC == 1
+	float2 tc;
+	#define TC1 tc
+#elif MAX_TC == 2
+	float4 tc;
+	#define TC1 tc.xy
+	#define TC2 tc.zw
+#elif MAX_TC > 2
+	#error "Too many texture mapping channels (>2)!"
+#endif
+};
+
+float2 GetTC(TTexCoordData texCoordData, int index)
+{
+	switch (index)
+	{
+#if MAX_TC >= 1
+		case 0: return texCoordData.TC1;
+#endif
+#if MAX_TC >= 2
+		case 1: return texCoordData.TC2;
+#endif
+		default: return float2(0.0f, 0.0f);
+	}
+}
+
+int GetMaterialTCIndex(uint texCoordIndices, int materialMap)
+{
+	const uint perChanBits = 2;
+	const uint chanMask = (1u << perChanBits) - 1;
+	int ind = (texCoordIndices >> (materialMap * perChanBits)) & chanMask;
+	return ind;
+}
+
+float2 GetMaterialMapTCByIndex(TTexCoordData texCoordData, uint texCoordIndices, int materialMap)
+{
+	int tcInd = GetMaterialTCIndex(texCoordIndices, materialMap);
+	return GetTC(texCoordData, tcInd);
+}
+
+#if defined(DEBUG_ENABLED)
+void MeshDebugOverrideMaterialData(const InstanceDataStruct instanceData, const TTexCoordData texCoordData, inout MaterialData materialData)
+{
+	if (MeshDebugMode == MeshDebugModeVisualizeUV)
+		materialData.base_color = float4(GetTC(texCoordData, MeshDebugParam0), 0.0f, 1.0f);
+}
+#else // defined(DEBUG_ENABLED)
+#define MeshDebugOverrideMaterialData(instanceData, texCoordData, materialData)
+#endif // defined(DEBUG_ENABLED)
+
+float4 MeshDebugOverrideBaseColor(const InstanceDataStruct instanceData, uint texCoordIndices, const TTexCoordData texCoordData, float4 base_color)
+{
+#if defined(DEBUG_ENABLED)
+	if ((MeshDebugMode == MeshDebugModeTextureDensity || MeshDebugMode == MeshDebugModeTextureStreaming) && instanceData.MeshDebugParam != 0)
+	{
+		float2 tc = GetMaterialMapTCByIndex(texCoordData, texCoordIndices, MeshDebugParam0);
+		return GetDensityCheckerboard(tc * instanceData.MeshDebugParam, MeshDebugParam1);
+	}
+	return MeshDebugOverrideBaseColor(GetTC(texCoordData, MeshDebugParam0), base_color);
+#else // defined(DEBUG_ENABLED)
+	return base_color;
+#endif // defined(DEBUG_ENABLED)
+}
+
+float3 MeshDebugOverrideRM(const InstanceDataStruct, uint, const TTexCoordData, float4 rm)
+{
+	return MeshDebugOverrideRM(rm);
+}
+
+float3 MeshDebugOverrideNormal(const InstanceDataStruct, uint, const TTexCoordData, float3 normal)
+{
+	return MeshDebugOverrideNormal(normal);
+}
+
+float3 MeshDebugOverrideNormal(const InstanceDataStruct, uint, const TTexCoordData, float4 normal)
+{
+	return MeshDebugOverrideNormal(normal.xyz);
+}
+
+float MeshDebugOverrideAO(const InstanceDataStruct, uint, const TTexCoordData, float4 ao)
+{
+	return MeshDebugOverrideAO(ao);
+}
+
+float MeshDebugOverrideSI(const InstanceDataStruct, uint, const TTexCoordData, float4 si)
+{
+	return MeshDebugOverrideSI(si);
+}
+
+float4 MeshDebugOverrideColorization(const InstanceDataStruct, uint, const TTexCoordData, float4 colorization)
+{
+	return MeshDebugOverrideColorization(colorization);
+}
+
+float4 MeshDebugOverrideSpecial(const InstanceDataStruct, uint, const TTexCoordData, float4 special)
+{
+	return MeshDebugOverrideSpecial(special);
+}
+
+float4 MeshDebugOverrideDisplacement(const InstanceDataStruct, uint, const TTexCoordData, float4 displacement)
+{
+	return MeshDebugOverrideDisplacement(displacement);
+}
+
+#ifndef PROJ_WARP_SCALE
+#define PROJ_WARP_SCALE .05f
+#endif
+
+#ifndef PROJ_WARP_FREQ
+#define PROJ_WARP_FREQ 0.5f
+#endif
+
+float sawtooth(float x)
+{
+    return abs(2.0f*frac(x * PROJ_WARP_FREQ)-1.0f)-0.5f;
+}
+
+float3 VertexNoise(float3 p, float3 warp_scale)
+{
+    return sawtooth(p.x+p.y+p.z).xxx * warp_scale * PROJ_WARP_SCALE;
+}
+
+float3 ApplyWarp(float3 world_pos, float3 warp_scale)
+{
+	return world_pos + VertexNoise(world_pos, warp_scale);
+}
+
+float ApplyClipPlane(float4 clipPlane, float3 wpos)
+{
+	return dot(clipPlane, float4(wpos, -1.0f));
+}
+
+float DepthSoftness(float sceneDepth, float objectDepth, float softness)
+{
+	float depthFadeout = sceneDepth > objectDepth;
+	if (softness < -0.0001f && sign(sceneDepth - objectDepth) <= 0.0f)
+		depthFadeout = 1.0f - saturate((sceneDepth - objectDepth) / softness);
+	else if (softness > 0.0001f && sign(sceneDepth - objectDepth) >= 0.0f)
+		depthFadeout = saturate((sceneDepth - objectDepth) / softness);
+	return depthFadeout;
+}
+
+float2 RefractedScreenTC(uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT_FMT) depthMap, float2 screenTC, FragmentData fragment_data, MaterialData material_data, float indexOfRefraction)
+{
+	const float3 refracted = refract(fragment_data.view, material_data.normal, rcp(indexOfRefraction));
+	const float refractedDepthRate = TRANSFORM3(refracted, MAT4TO3(View)).z;
+	float travel = GetThickness(material_data);
+	if (refractedDepthRate > 0.0f)
+		travel = min(travel, (SampleSceneLinearDepth(depthMap, screenTC, PointClampPS) - fragment_data.depth) / refractedDepthRate);
+	const float4 clip = TRANSFORM(float4(fragment_data.wpos + refracted * travel, 1.0f), ViewProjection);
+	const float2 refractedTC = ProjectionToTexCoords(clip.xy / clip.w);
+	return SampleSceneLinearDepth(depthMap, refractedTC, PointClampPS) > fragment_data.depth ? refractedTC : screenTC;
+}
+
+float4 UnpackColorModifier(uint colorMod)
+{
+	return float4(
+		((colorMod >> 16) & 0xFF) / 100.0f,
+		((colorMod >> 8) & 0xFF) / 100.0f,
+		((colorMod >> 0) & 0xFF) / 100.0f,
+		((colorMod >> 24) & 0xFF) / 255.0f
+	);
+}
+
+float2 UnpackRoughnessMetallicModifier(InstanceDataStruct id)
+{
+	float2 vec = float2(
+		id.PackedParams.RoughnessModifier,
+		id.PackedParams.MetallicModifier
+	);
+	vec -= broadcast2(128.0f);
+	vec /= 128.0f;
+	return vec;
+}
+
+float UnpackEmissiveModulation(InstanceDataStruct id)
+{
+	return id.PackedParams.EmissiveModulation / 100.0f;
+}
+
+float UnpackHeat(InstanceDataStruct id)
+{
+	return id.PackedParams.Heat / 255.0f;
+}
+
+float4 UnpackSatGammaModifier(uint rm)
+{
+	float4 vec = float4(rm & 0xFF, (rm >> 8) & 0xFF, (rm >> 16) & 0xFF, (rm >> 24) & 0xFF);
+	vec -= broadcast4(128.0f);
+	vec /= 128.0f;
+	return vec;
+}
+
+#ifdef BLEND_MATERIALS
+
+float AdjustBlend(float object_alpha, float texture_alpha, float transition_band) 
+{
+	return saturate((texture_alpha - (1 - object_alpha)) / transition_band);
+    //return saturate(texture_alpha * (1 + transition_band) - transition_band * object_alpha);
+}
+
+float4 AdjustBlendColorization(float4 colorization, float blendWeight, float4 adjustCoef)
+{
+	return lerp(colorization, colorization * adjustCoef, blendWeight);
+}
+
+#if defined(SPECIAL_MAP)
+
+	#define INIT_BLEND_MATERIAL_WEIGHTS(tex_coord_data, id_ps) \
+		float2 blendMaterialWeights = tex2D(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.SpecialMap), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), mapSpecial), MaterialSampler).xy; \
+		blendMaterialWeights = float2(AdjustBlend(NonInstanceData.BlendMaterialWeight2, blendMaterialWeights.x, 0.3), AdjustBlend(NonInstanceData.BlendMaterialWeight3, blendMaterialWeights.y, 0.2));
+
+#else // !SPECIAL_MAP
+
+	#define INIT_BLEND_MATERIAL_WEIGHTS(tex_coord_data, id_ps) \
+		float2 blendMaterialWeights = float2(NonInstanceData.BlendMaterialWeight2, NonInstanceData.BlendMaterialWeight3);
+
+#endif // SPECIAL_MAP
+
+#define SAMPLE_MTL_MAP(instance_data, tex_coord_data, name, sampler) \
+	MeshDebugOverride##name(instance_data, NonInstanceData.GetTexCoordIndices(), tex_coord_data, \
+		lerp( \
+			lerp( \
+				tex2D(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler), \
+				tex2D(GetBindlessUniformTexture(NonInstanceData.BlendMaterial2.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler), \
+				blendMaterialWeights.x), \
+			tex2D(GetBindlessUniformTexture(NonInstanceData.BlendMaterial3.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler), \
+			blendMaterialWeights.y))
+
+#define SAMPLE_MTL_NORMALMAP(instance_data, tex_coord_data, name, sampler) \
+	MeshDebugOverride##name(instance_data, NonInstanceData.GetTexCoordIndices(), tex_coord_data, normalize( \
+		lerp( \
+			lerp( \
+				FetchCompressedNormalmap(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler), \
+				FetchCompressedNormalmap(GetBindlessUniformTexture(NonInstanceData.BlendMaterial2.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler), \
+				blendMaterialWeights.x), \
+			FetchCompressedNormalmap(GetBindlessUniformTexture(NonInstanceData.BlendMaterial3.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler), \
+			blendMaterialWeights.y)))
+
+#define SAMPLE_MTL_COLORIZATION_MAP(instance_data, tex_coord_data, name, sampler) \
+	MeshDebugOverride##name(instance_data, NonInstanceData.GetTexCoordIndices(), tex_coord_data, AdjustBlendColorization(tex2D(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler), blendMaterialWeights.x, float4(1, 0.3, 0.3, 1)))
+
+#else // !BLEND_MATERIALS
+
+#define INIT_BLEND_MATERIAL_WEIGHTS(tex_coord_data, id_ps)
+
+#define SAMPLE_MTL_MAP(instance_data, tex_coord_data, name, sampler) \
+	MeshDebugOverride##name(instance_data, NonInstanceData.GetTexCoordIndices(), tex_coord_data, tex2D(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler))
+#define SAMPLE_MTL_NORMALMAP(instance_data, tex_coord_data, name, sampler) \
+	MeshDebugOverride##name(instance_data, NonInstanceData.GetTexCoordIndices(), tex_coord_data, FetchCompressedNormalmap(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.name##Map), GetMaterialMapTCByIndex(tex_coord_data, NonInstanceData.GetTexCoordIndices(), map##name), sampler))
+
+
+
+#define SAMPLE_MTL_COLORIZATION_MAP(instance_data, tex_coord_data, name, sampler)	SAMPLE_MTL_MAP(instance_data, tex_coord_data, name, sampler)
+
+#endif // BLEND_MATERIALS
+
+#endif // DL_MESH_FH

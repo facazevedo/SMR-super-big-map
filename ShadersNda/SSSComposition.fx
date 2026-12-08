@@ -1,0 +1,41 @@
+#include "Common.fh"
+
+DefineTexture2D(PS, SSSMap, 0, FLOAT3_FMT);
+
+DEFINE_VERT_INP
+ENDDEF_VERT_INP
+
+DEFINE_INTERPS
+ENDDEF_INTERPS
+
+BEGIN_VERT_SHADER
+	FullscreenTriangle(VERTEX_ID, VERT_POS);
+END_VERT_SHADER
+
+DEFINE_FRAG_OUTP
+	DECL_FO_RT(PROJ_MAIN_RT_FMT, output, 0);
+ENDDEF_FRAG_OUTP
+
+BEGIN_FRAG_SHADER
+	float3 sss_diffuse = tex2DFetch(SSSMap, int2(FRAG_POS)).xyz;
+	FRAG_OUT(output) = float4(sss_diffuse, 1.0f);
+END_FRAG_SHADER
+
+#ifdef RENDER_STATE
+	DEPTH = False;
+	BLEND = True;
+	BLEND_SRC = One;
+	BLEND_DST = One;
+	BLEND_FUNC = Add;
+	WRITE_MASK = 7;
+	CULL = None;
+	STENCIL = True;
+	STENCIL_REF = 0x01;
+	STENCIL_READ_MASK = 0x01;
+	STENCIL_WRITE_MASK = 0;
+	STENCIL_FUNC = Equal;
+	STENCIL_PASS = Replace;
+	STENCIL_FAIL = Keep;
+	STENCIL_DFAIL = Keep;
+	SLOTS_LAYOUT = MiscGraphics;
+#endif

@@ -1,5 +1,252 @@
 # 1.1 compatibility regression fixtures
 
+## Finding tests by gameplay feature
+
+| Feature | Representative tests in this directory |
+| --- | --- |
+| Expanded START, controller input and session lifecycle | `pregame_controller_test.lua`, `lifecycle_registry_test.lua` |
+| Playable edges, terrain and heat queries | `map_bounds_restore_test.lua`, `terrain_write_test.lua`, `expanded_heat_queries_test.lua` |
+| Overview, per-save zoom and the zoom new colonies start with | `overview_curtains_test.lua`, `overview_camera_rebind_test.lua`, `zoom_session_option_test.lua`, `zoom_new_colony_test.lua`, `zoomplus_integration_test.lua` |
+| Sector scanning, deposits and anomalies | `mixed_city_scan_test.lua`, `scan_visibility_test.lua`, `commander_deposit_test.lua`, `anomaly_requested_quota_test.lua` |
+| Decoration cloning, scaling, collision and seating | `object_clone_policy_test.lua`, `map_decoration_axis_scale_test.lua`, `decoration_vertex_upload_test.lua`, `cosmetic_support_seating_test.lua` and the live checks below |
+| Elevator placement and reveal buttons | `elevator_template_persist_test.lua`, `elevator_button_completion_test.lua` |
+| Rocket landing heights before and after terrain expansion | `rocket_ground_landing_test.lua` |
+| Underground access, survey and wonders | `passage_failure_recovery_test.lua`, `underground_survey_test.lua`, `wonder_surfaces_test.lua` |
+| Legacy colonies and deferred underground generation | `axis_scale_startup_persistence_test.lua`, `legacy_surface_recovery_test.lua`, `live/published_save_snapshot.lua`, `live/published_save_underground.lua` |
+| Game build detection (Steam `nda_server` and 1.1.1.405907) and per-build shader and mesh routes | `game_build_test.lua`, `underground_darkness_test.lua`, `underground_darkness_payload_test.lua` |
+| Phobos - Mining Colony saves in both mod sandboxes | `phobos_save_buffer_test.lua`, `phobos_save_sandbox_test.lua`, `live/phobos_save_snapshot.lua` |
+| Fresh-restart notice in both mod sandboxes | `restart_notice_sandbox_test.lua` |
+| Options / Mods / Super Big Map page (shared Mods category, alphabetical entry, Info, scaling checkbox) | `mod_options_page_test.lua`, `axis_scale_startup_persistence_test.lua` |
+| Translations (eight language tables, IDs, placeholders, registration, English fallback) | `localization_test.lua`; regenerate with `python tools/localization/build_csv.py` |
+| Platforms without custom shaders or rock meshes (consoles): darkness and seating fallbacks | `underground_darkness_test.lua`, `seating_route_fallback_test.lua`, `surface_seating_readiness_test.lua` |
+| Upload package contents | `package_ignore_test.lua` |
+| In-game checks on both builds (T1 by site, save/reload, upgrades from published 1214 and 1213, darkness, notice, options page from the main menu and in an expanded game, release Mars.exe, console fallbacks, then Phobos) | `live/dual_build/run.py`, host rules in `live/dual_build/test_dual_build.py` |
+
+The host fixtures exercise Lua behavior with simulated engine services. Actual
+rendering, controller interaction in the running game, and loading performance
+also need in-game checks. A passing host suite alone cannot qualify those.
+
+## In-game checks
+
+### Dual-build live suite
+
+`live/dual_build/run.py` runs the in-game checks below on both supported
+builds. By default it uses the release executables players run: the Steam
+`nda_server` `Mars.exe` and the local 405907 `Mars.exe`. They have no debugger,
+so `release_game.py` starts each one with a per-process boot hook. The hook
+removes the DLC, loads exactly the suite's mod folders and starts
+`lua/bridge.lua`. The bridge runs the runner's commands from files
+(`cmd_<n>.lua` scripts in the real globals, `eval_<n>.lua` state queries that
+cannot raise the undefined-global error) and writes `res_<n>.json`. Every job
+therefore runs unchanged there. `--exe debug` uses the harness's
+`MarsDebug.exe` games instead, adding the one-shot `retail` and
+`retail-reload` jobs. The suite uses one owned game per check and fails on
+any problem. Its pass/fail rules, generated Lua and launcher have host tests:
+
+```powershell
+python -m unittest discover -s tests/compatibility/live/dual_build -p "test_*.py"
+python tests/compatibility/live/dual_build/run.py --parallel
+```
+
+Jobs run in the runtime testing order. The slowest mode runs first: the
+independent job STARTs a vanilla twin of 57S168E (no expansion) and records
+every decoration's pose. It then turns on "Independent X, Y, Z scaling of
+decorations" the way the page's APPLY stores it, STARTs 57S168E to T1 and turns
+the option off again (the colony keeps its own choice; the runner turns it off
+even when START fails, because the choice is stored with the account). The
+twin comparison requires every vanilla decoration on the expanded surface with
+its position, height above the ground and scale multiplied by the map's X, Y
+and Z factors. Vanilla's scatter is not deterministic between processes
+(57S168E twins differed by 6 of 12,557 small stones, and on the Steam build one
+twin had a dune 79 above the ground where two more had it 79 below), so counts
+may differ by 0.2% and heights above the ground by 0.05% of the decorations. Per-axis meshes are expected only where the heights were compressed; on
+57S168E X = Y = Z, so the uniform scale is the same transform. It opens the
+dark underground, which scales its own decorations, and saves there. The Mars
+save made at T1 and the underground save each load in a fresh process. Every
+scaled decoration must again show its scaled entity and rebuilt render meshes
+at the same position, and the censuses and poses must match the saved colony.
+Every other fresh colony must start with the option off and nothing scaled per
+axis. The decorations job does the same census with the default uniform
+scaling: every vanilla decoration on the expanded surface, and every original
+the stretch placed (`map.SuperBigMapStretchDecorCensus`) still present on both
+layers and inside the map. Decoration scales are clamped only at the engine's
+object limit (`const.GameObjectMaxScale`, 2047): vanilla authors decorations up
+to 600%. The retained 57S168E START with the default uniform scaling follows, then its
+save/reload qualification (a fresh save, then upgrades from
+the published 1214 and 1213 releases, one 1214 save with a player-set zoom), underground darkness, the restart
+notice, the options page from the main menu and from an expanded colony, the
+release `Mars.exe` jobs and the console fallbacks. The remaining retained
+sites follow, slowest first (`sites.json`: 61N136W, 17S11W, 24S74W, 45S120W,
+15S67E, the release-executable order of 2026-12-06). The Phobos job runs last, and only once every
+other job on that build has passed. Every game starts with no DLC: the
+per-process boot hook `live/dual_build/lua/no_dlc.lua` has the engine drop
+each DLC before it loads, and a game with any DLC available fails its boot
+check. Neither the installation nor the account's DLC is changed. Every game
+also boots in release-equivalent mode. Its log is scanned for `[LUA ERROR]` after it exits;
+a `state` expression cannot count errors. Any error from Super Big Map, or with
+no owning mod, fails the job. Phobos must run cleanly on 405907. On the Steam
+build, where Phobos itself is not supported, a control game without Super Big
+Map runs first. Phobos and Helium-3 errors pass only when the control game has
+the same fault. If Phobos cannot run there at all, the job is skipped. The
+darkness job compares screenshots of one underground view with complete
+darkness and at the game's own strength. Complete darkness must add
+exact-black pixels, and switching back must restore them. The notice job
+closes the dialog through its harmless choice and never writes profile
+storage. The options job opens Options / Mods / Super Big Map as a player
+does, screenshots each step, and shows the page again with the mod's French
+table loaded (then restores English). There Max Zoom Level is the first row
+and shows the account's value for new expanded colonies (900% unless chosen);
+the savegame's own row must be absent.
+The options-expanded job opens the in-game menu of a fresh 57S168E colony.
+First it opens Options / Display, which must not list Max Zoom Level (1213
+and 1214 had it there), and the options object must list the slider once,
+on the mod's page. On that page Max Zoom Level must be the first row at 900%.
+The far zoom of the selection camera must be 9 times vanilla (600, from
+`Lua/Config/camera.lua`). The job drags the slider to 100% and presses APPLY
+(vanilla, ZoomPlus off), then to 500% (3000). It saves, reloads in a fresh
+process, and expects 500% on the page, in the savegame and on the camera. The
+zoom-new-colony job sets Max Zoom Level to 600% from the main menu, STARTs
+57S168E and expects 600% (far zoom 3600) in the new colony, with only the
+savegame's row on the page. It saves, then in a fresh process sets the main
+menu value to 700% and loads that save (600%), the published `1214-zoom500`
+save (500%) and the published 1213 save (900%, never stored): a savegame's
+value always wins. The main menu value is set back to the default before each
+game closes. The
+console-fallback job forces the
+no-mesh route on this PC: rocks are seated from bounding boxes, the decor
+top-up is skipped, and the underground darkness fallback (strength 100,
+screen-space reflections off) must match the shader route's black.
+Runs alongside other games are functional evidence, not timings.
+
+Host tests that load mod modules replace `assert` with the game's version,
+which raises but returns nothing: mod code must not use its result.
+
+### Both supported game builds
+
+One package serves the Steam `nda_server` build (app 3215050, Lua 411442,
+assets 35150) and 1.1.1.405907 (`C:\Games\Surviving Mars Relaunched`, Lua
+405907, assets 33225). After the game reaches the main menu, read
+`SuperBigMap.GameBuild.Status()` from the mod environment. Expect `nda_server`
+with mesh route `console` in Steam's debugging mode. Its shader route is
+`recovered` where `ModEditor.Open`'s environment can be inspected, else
+`ged_unserialize` (through `GedUnserialize`'s engine-environment compile), else
+the `editor` fallback. In the release `Mars.exe`, expect shader route
+`ged_unserialize` and mesh route `recovered`. Expect `legacy_1_1` with shader route `direct` and mesh route `direct`
+on 405907. Both must report `darkness_active = true`. Then run the exact
+retained 57S168E expanded start to T1 on each build. Rocks must be seated,
+and the map must have 400 sectors with no Lua errors.
+
+### Phobos save compatibility on both builds
+
+Use a copy of the reported Sol 101 save with its original playset, including
+Phobos v50, Helium-3 & Hydrogen v43 and Second Colony. Confirm that the
+three-map colony can save at the engine's stock archive capacity. Then
+create Phobos, dismiss its arrival notification, and save to a new slot
+both from Mars and from Phobos. Compare
+`live/phobos_save_snapshot.lua` before saving and after a fresh-process
+reload. Live grid dimensions, height and terrain-type hashes, building
+counts and unit counts should match for all four maps. Confirm that the
+archive capacity returns to its original value once the save completes.
+
+Repeat on both builds (Steam `nda_server` and the local 1.1.1.405907
+`MarsDebug.exe`). When the reported playset is not installed, use a fresh
+exact 57S168E expanded colony with only Super Big Map, Helium-3 & Hydrogen
+and Phobos. Save once before creating the moon, which must write at the stock
+capacity. Then save from Mars and from Phobos, which must write at 128 MiB.
+Reload every save in a fresh process and compare the snapshots.
+
+Without Phobos, the compatibility path must stay inert. With only Super Big
+Map loaded on each build, the `Fobos_Ficha` global must not exist, an expanded
+colony must save at the stock capacity, and a fresh-process reload must match
+the snapshot.
+
+### Retail diagnostics on Steam
+
+The optional [Retail Probe](live/retail_probe) mod writes records when a
+gameplay map opens or a save loads. Each record includes the Lua revision,
+map layer, dimensions and sector count. The probe waits up to five minutes for
+the loading screen and any notification popup to close before requesting a PNG
+through the game's screenshot API. Use the image for visual inspection.
+The records are useful for diagnostics
+even if the game's mod environment does not expose screenshot capture.
+
+Install the probe as a separate local mod and enable it alongside the Super
+Big Map build under test using the normal playset. Start the retail executable
+through the harness process launcher. The existing `daemon start --steam`
+command selects the debugging executable.
+
+```powershell
+python tests/compatibility/live/launch_nda_retail.py ../smr-harness _ralph/tmp/nda-retail.log
+```
+
+Load a test save or change layers, then close the test game normally to flush
+its log. Use the matching process's stdout or engine log to collect evidence.
+The launcher requires a new stdout file. Add `--require-capture` to require at
+least one PNG. Rendered appearance still needs an image review.
+
+```powershell
+python tests/compatibility/live/retail_probe_report.py _ralph/tmp/nda-retail.log `
+  --appdata "$env:APPDATA/Surviving Mars Relaunched" --revision 411442 --require-capture
+```
+
+The probe uses fixed diagnostics and has no interactive debugger. Local
+regression tests exercise event selection, loading-screen handling and
+screenshot failures, plus host-side revision filtering and PNG evidence.
+
+For decoration scaling, generate the retained 57S168E expanded surface with
+independent scaling enabled and unequal terrain ratios. Keeping terrain height
+unchanged gives X/Y = 4/3 and Z = 1. After T1, run
+`live/decoration_scale_census.lua` through the game's mod-creator harness. It
+checks native meshes, top-up classification, placement support, and the largest
+axis factor. On the paused map run `live/decoration_scale_snapshot.lua`, save,
+and rerun the snapshot after loading in a fresh game process. Compare the
+`SBMDecorationScaleSnapshot` tables. Counts, render bounds, native collision
+bounds, poses, and scales must agree. The snapshot checks the packed rock
+vertex layout at each level of detail. Per-axis rocks must exist only in a colony
+started with independent X, Y, Z scaling. The Place Elevator, Reveal Surface
+Sectors and Reveal Underground All testing aids must follow the config, which
+turns them off by default.
+Both scripts leave the player's objects and camera in place.
+
+The upgrade jobs use `live/dual_build/published.json`, written by
+`live/dual_build/make_published_save.py RELEASE COMMIT`. It checks out the
+release commit in a temporary worktree and starts 57S168E with it on 405907,
+with no DLC. Then it pauses after T1, saves, records the snapshot below, and
+removes the worktree. The job copies the save into the other build's profile
+after verifying its checksum, and never changes the original. Fixtures: 1214
+(`2ceb99c`, the published release) and 1213 (`89d1633`). With `--zoom 500` the
+player quits and loads the T1 save in a fresh 1214 game, where 1214 adds Max
+Zoom Level under Display. The player sets it to 500%, presses APPLY and saves:
+fixture `1214-zoom500`. Its upgrade job also opens the in-game page after
+loading and again after the upgraded save is reloaded. Each time it expects
+500% on Options / Mods / Super Big Map only, and a far zoom of 3000.
+
+The earlier manual procedure, kept for reference. For the upgrade from published Super Big Map 1213, start the retained 57S168E
+expanded colony with release commit `89d1633` on game revision 405907. Pause
+after T1, make a separate save and run `live/published_save_snapshot.lua`.
+For a cross-build test, use a release installation whose active DLC is also
+installed on the target. The game records that list in the save and checks it
+before loading the map. Keep the release save as the input. If the executables
+use different save profiles, copy the save and verify its checksum. Load it
+with the candidate in a fresh process on each supported game revision. Set
+`SBMPublishedSaveExpected` to the recorded `SBMPublishedSaveSnapshot` table
+and rerun the script. It checks every field, including scan states, deposits and
+rock poses, scales and collision bounds. Save the upgraded colony under a new
+name and compare again after reload. A published colony has no axis edit
+recipes. Version 1213 and earlier saves default to uniform scaling. Run
+`live/published_save_underground.lua` on a reloaded copy with a deferred
+underground and check `SBMPublishedUndergroundResult.passed`. It checks the
+first underground visit with the current code setting enabled. For new
+colonies, expanded START stores the code setting for both layers.
+
+The 57S168E version 1213 upgrade retained 400 sector scan states, 505 deposit
+markers and 17,238 rock transforms and collision bounds on game revisions
+405907 and 411442. Both first underground visits completed with independent
+scaling off. The cross-build fixture used the `norman` DLC shared by both
+installations. The Steam game presented its standard older-save confirmation.
+An archived version 1210 colony on 405907 also retained its 400 sectors, 505
+deposit markers and 17,194 rocks after saving and reopening in a fresh process.
+
 The temporary elevator-button fixture covers paused two-map completion, native
 message-registry replacement after Lua reload, duplicate-event prevention, and
 ordinary construction remaining unchanged. Native build 1202 evidence includes

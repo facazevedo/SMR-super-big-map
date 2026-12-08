@@ -46,6 +46,15 @@ function Engine.Global(name)
 	return rawget(_G, name)
 end
 
+-- The largest object scale (percent) the engine accepts: const.GameObjectMaxScale, 2047 on both
+-- supported builds (SetScale clamps there). Vanilla authors decorations up to 600%, so the stretch
+-- must not clamp them lower. const.MaxScale (250) is only the editor's default slider range.
+function Engine.MaxObjectScale()
+	local c = rawget(_G, "const")
+	local max = type(c) == "table" and c.GameObjectMaxScale
+	return type(max) == "number" and max > 0 and max or 2047
+end
+
 -- 1.1 stores map environments in GameStates and exposes GetEnvironment on
 -- MapDataPreset. Ask that accessor first; legacy/custom mapdata can still carry
 -- Environment. Do not write the removed property or cache mutable map metadata.

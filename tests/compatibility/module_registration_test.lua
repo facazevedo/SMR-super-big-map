@@ -13,9 +13,13 @@ end
 local metadata = read_manifest("metadata.lua")
 local items = read_manifest("items.lua")
 local required = {
+  "Code/sbm_game_build.lua",
   "Code/sbm_legacy_pathfinder.lua",
   "Code/sbm_decoration_known_poses.lua",
   "Code/sbm_decoration_geometry.lua",
+  "Code/sbm_axis_scale.lua",
+  "Code/sbm_decor_topup.lua",
+  "Code/sbm_place_elevator_button.lua",
   "Code/sbm_decoration_validation.lua",
   "Code/sbm_decoration_seating.lua",
 }
@@ -39,4 +43,11 @@ for i, name in ipairs(metadata.code) do
 end
 assert(metadata.code[1] == "Code/sbm_version.lua", "version must load first")
 assert(metadata.code[#metadata.code] == "Code/SuperBigMap.lua", "bootstrap must load last")
+local order={}
+for i,name in ipairs(metadata.code) do order[name]=i end
+assert(order["Code/sbm_engine.lua"] < order["Code/sbm_game_build.lua"])
+assert(order["Code/sbm_game_build.lua"] < order["Code/sbm_underground_darkness.lua"])
+assert(order["Code/sbm_decoration_geometry.lua"] < order["Code/sbm_axis_scale.lua"])
+assert(order["Code/sbm_axis_scale.lua"] < order["Code/sbm_terrain_copy.lua"])
+assert(order["Code/sbm_place_elevator_button.lua"] < order["Code/sbm_lifecycle.lua"])
 print("PASS: " .. #item_code .. " modules registered in matching editor-save order")

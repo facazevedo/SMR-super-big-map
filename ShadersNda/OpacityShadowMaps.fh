@@ -1,0 +1,162 @@
+#ifndef __OPACITY_SHADOW_MAPS_FH
+#define __OPACITY_SHADOW_MAPS_FH
+
+#include "VolumetricLightingLayout.h"
+
+#define FOM_TWO_PI 6.283185307179586f
+
+float FomSigma(float k)
+{
+	const float x = 3.14159265f * k / (OPACITY_SHADOW_FOM_HARMONICS + 1.0f);
+	return sin(x) / x;
+}
+
+void FomSegment(float d0, float d1, float tau, out float4 q[OPACITY_SHADOW_FOM_QUADS])
+{
+	d0 = saturate(d0);
+	d1 = saturate(d1);
+	const float len = d1 - d0;
+	float ch[4 * OPACITY_SHADOW_FOM_QUADS];
+	ch[0] = 2.0f * tau;
+	UNROLL_LOOP
+	for (int k = 1; k <= OPACITY_SHADOW_FOM_HARMONICS; ++k)
+	{
+		const float w = FOM_TWO_PI * k;
+		const float sigma = 2.0f * tau * FomSigma(float(k));
+		if (len > 1e-4f)
+		{
+			ch[2 * k - 1] = sigma * (sin(w * d1) - sin(w * d0)) / (w * len);
+			ch[2 * k] = sigma * (cos(w * d0) - cos(w * d1)) / (w * len);
+		}
+		else
+		{
+			const float dm = (d0 + d1) * 0.5f;
+			ch[2 * k - 1] = sigma * cos(w * dm);
+			ch[2 * k] = sigma * sin(w * dm);
+		}
+	}
+	UNROLL_LOOP
+	for (int t = 2 * OPACITY_SHADOW_FOM_HARMONICS + 1; t < 4 * OPACITY_SHADOW_FOM_QUADS; ++t)
+		ch[t] = 0.0f;
+	UNROLL_LOOP
+	for (int i = 0; i < OPACITY_SHADOW_FOM_QUADS; ++i)
+		q[i] = float4(ch[4 * i], ch[4 * i + 1], ch[4 * i + 2], ch[4 * i + 3]);
+}
+
+float FomReconstruct(float4 q[OPACITY_SHADOW_FOM_QUADS], float d)
+{
+	d = saturate(d);
+	float ch[4 * OPACITY_SHADOW_FOM_QUADS];
+	UNROLL_LOOP
+	for (int i = 0; i < OPACITY_SHADOW_FOM_QUADS; ++i)
+	{
+		ch[4 * i] = q[i].x;
+		ch[4 * i + 1] = q[i].y;
+		ch[4 * i + 2] = q[i].z;
+		ch[4 * i + 3] = q[i].w;
+	}
+	float tau = 0.5f * ch[0] * d;
+	UNROLL_LOOP
+	for (int k = 1; k <= OPACITY_SHADOW_FOM_HARMONICS; ++k)
+	{
+		const float w = FOM_TWO_PI * k;
+		tau += (ch[2 * k - 1] * sin(w * d) + ch[2 * k] * (1.0f - cos(w * d))) / w;
+	}
+	return max(tau, 0.0f);
+}
+
+void BicubicSetup(float2 uv, float2 size, out float2 uv0, out float2 uv1, out float2 g0)
+{
+	const float2 p = uv * size - broadcast2(0.5f);
+	const float2 i = floor(p);
+	const float2 f = p - i;
+	const float2 f2 = f * f;
+	const float2 f3 = f2 * f;
+	const float2 w0 = (1.0f - 3.0f * f + 3.0f * f2 - f3) / 6.0f;
+	const float2 w1 = (4.0f - 6.0f * f2 + 3.0f * f3) / 6.0f;
+	const float2 w3 = f3 / 6.0f;
+	g0 = w0 + w1;
+	uv0 = (i - 0.5f + w1 / g0) / size;
+	uv1 = (i + 1.5f + w3 / (broadcast2(1.0f) - g0)) / size;
+}
+
+float SampleOpacityShadowFrame(
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) map,
+	uniform DECL_SAMPLER(SAMPLER, mapSampler),
+	float2 uv, int frame, float d)
+{
+	if (uv.x <= 0.0f || uv.x >= 1.0f || uv.y <= 0.0f || uv.y >= 1.0f)
+		return 1.0f;
+	const float2 st = uv / float(OpacityShadowFrameDiv(frame));
+	const float wScale = 1.0f / float(OPACITY_SHADOW_FOM_QUADS * OPACITY_SHADOW_FRAMES);
+	float4 q[OPACITY_SHADOW_FOM_QUADS];
+	UNROLL_LOOP
+	for (int i = 0; i < OPACITY_SHADOW_FOM_QUADS; ++i)
+	{
+		const float w = (float(i) * OPACITY_SHADOW_FRAMES + float(frame) + 0.5f) * wScale;
+		q[i] = tex3DLod(map, float3(st.x, st.y, w), 0, mapSampler);
+	}
+	return exp(-FomReconstruct(q, d));
+}
+
+float OpacityShadowFrameTap(
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) map,
+	uniform DECL_SAMPLER(SAMPLER, mapSampler),
+	float3 wpos, uint frame, float3 axis)
+{
+	const float3 pos = TRANSFORM(float4(wpos, 1.0f), OpacityShadowWorldToFrame[frame]).xyz;
+	const float d = (dot(wpos, axis) - OpacityShadowWindowStartAt(frame)) * OpacityShadowWindowInvLenAt(frame);
+	return SampleOpacityShadowFrame(TEXTURE_ARG(map), SAMPLER_ARG(mapSampler), pos.xy, int(frame), d);
+}
+
+float CloudShadowTap(
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) map,
+	uniform DECL_SAMPLER(SAMPLER, mapSampler),
+	float3 wpos)
+{
+	if (OpacityShadowWindowInvLenAt(OPACITY_SHADOW_FRAME_CLOUD) <= 0.0f || -ShadowDirWorld.z < 0.1f)
+		return 1.0f;
+	const float dz = OpacityShadowCloudDz;
+	const float2 sampleXY = wpos.xy + (ShadowDirWorld.xy / ShadowDirWorld.z) * dz;
+	const float3 pos = TRANSFORM(float4(sampleXY, wpos.z + dz, 1.0f), OpacityShadowWorldToFrame[OPACITY_SHADOW_FRAME_CLOUD]).xyz;
+	const float shadowVert = SampleOpacityShadowFrame(TEXTURE_ARG(map), SAMPLER_ARG(mapSampler), pos.xy, OPACITY_SHADOW_FRAME_CLOUD, 1.0f);
+	const float slant = 1.0f / max(-ShadowDirWorld.z, 0.1f);
+	return pow(max(shadowVert, 1e-6f), slant);
+}
+
+float SampleOpacityShadow(
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) map,
+	uniform DECL_SAMPLER(SAMPLER, mapSampler),
+	float3 wpos, float linearDepth, uint sceneLight)
+{
+	if (OpacityShadowHandle == 0u)
+		return 1.0f;
+	float shadow = 1.0f;
+	if (sceneLight == 0u)
+	{
+		const uint slice = uint(dot(float4(greaterThan(broadcast4(linearDepth), OpacityShadowCascadeZRanges)), broadcast4(1.0f)));
+		if (slice < OpacityShadowNumCascades)
+			shadow = OpacityShadowFrameTap(TEXTURE_ARG(map), SAMPLER_ARG(mapSampler), wpos, slice, OpacityShadowLightAxis);
+		shadow = min(shadow, OpacityShadowFrameTap(TEXTURE_ARG(map), SAMPLER_ARG(mapSampler), wpos, OPACITY_SHADOW_FRAME_FAR0, OpacityShadowLightAxis));
+	}
+	else
+	{
+		shadow = OpacityShadowFrameTap(TEXTURE_ARG(map), SAMPLER_ARG(mapSampler), wpos, OPACITY_SHADOW_FRAME_NEAR1, OpacityShadowLightAxis1);
+		shadow = min(shadow, OpacityShadowFrameTap(TEXTURE_ARG(map), SAMPLER_ARG(mapSampler), wpos, OPACITY_SHADOW_FRAME_FAR1, OpacityShadowLightAxis1));
+	}
+	return shadow;
+}
+
+#if defined(__BINDLESS_FH) && defined(__SHADOW_DEFINITIONS_H)
+float ApplyOpacityShadow(float3 wpos, float linearDepth, float shadow)
+{
+	if (OpacityShadowHandle == 0u)
+		return shadow;
+	RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) map = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) >(OpacityShadowHandle);
+	float fom = SampleOpacityShadow(TEXTURE_ARG(map), SAMPLER_ARG(TrilinearClampPS), wpos, linearDepth, 0u);
+	fom = min(fom, CloudShadowTap(TEXTURE_ARG(map), SAMPLER_ARG(TrilinearClampPS), wpos));
+	return min(shadow, lerp(1.0f, fom, ShadowStrength));
+}
+#endif
+
+#endif // __OPACITY_SHADOW_MAPS_FH

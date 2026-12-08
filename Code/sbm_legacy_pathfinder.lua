@@ -257,8 +257,8 @@ end
 
 local function InstallGlobal(name, factory)
 	local existing = hooks[name]
-	if existing and _G[name] == existing.wrapper then return end
-	local original = _G[name]
+	if existing and rawget(_G, name) == existing.wrapper then return end
+	local original = rawget(_G, name)
 	if type(original) ~= "function" then return end
 	local wrapper = factory(original)
 	hooks[name] = { original = original, wrapper = wrapper }

@@ -1,0 +1,12 @@
+{
+  "order_source": "AGENTS.md runtime testing order: the release-executable START-to-T1 times of 2026-12-06, slowest first",
+  "colony": {"sponsor": "TerraInitiative", "commander": "Agronomist", "mystery": "MetatronMystery"},
+  "sites": [
+    {"site": "57S168E", "lat": 3420, "lon": 10080, "seed_text": "sbm1204_9c6c1beaedb94c6f", "underground_seed": -464233839360934945},
+    {"site": "61N136W", "lat": -3660, "lon": -8160, "seed_text": "v932_sweep_14134_61n136w", "underground_seed": 2799410282571234965},
+    {"site": "17S11W", "lat": 1020, "lon": -660, "seed_text": "v932_sweep_14134_17s11w", "underground_seed": 36801489090708620},
+    {"site": "24S74W", "lat": 1440, "lon": -4440, "seed_text": "v932_sweep_14134_24s74w", "underground_seed": 7513950432042771176},
+    {"site": "45S120W", "lat": 2700, "lon": -7200, "seed_text": "v932_sweep_14134_45s120w", "underground_seed": 3885906582625500738},
+    {"site": "15S67E", "lat": 900, "lon": 4020, "seed_text": "v932_sweep_14134_15s67e", "underground_seed": 4515393887217496977}
+  ]
+}

@@ -1,0 +1,51 @@
+#ifndef __HEAT_GRID_FH
+#define __HEAT_GRID_FH
+
+#if defined(HEAT_GRID)
+
+struct HeatGridCB
+{
+	float Scale;
+	float Border;
+};
+
+#define FIELD_NAME_HEAT_GRID HeatGrid
+#define DEFER_BUFF_HEAT_GRID HeatGridCB FIELD_NAME_HEAT_GRID;
+
+DefineTexture2D( HeatMap, regHeatMap, FLOAT_FMT, LinearSampler );
+
+void PreShadingHeatGrid(in HeatGridCB params, inout MaterialData material_data, in FragmentData fragment_data) 
+{
+	float2 wpos = fragment_data.wpos.xy;
+	int ice_val = int(material_data.special * 255.0f);
+	float ice_special = float((ice_val & 0x7F) / 127.0f);
+#if defined(MIRAGE)
+	if (material_data.is_terrain) {
+		float ice_strength = min(IceStrength * ice_special, 1.0f);
+		float metallic = GetMetallic(material_data);
+		metallic = lerp(metallic, 0.5f, ice_strength);
+		SetMetallic(material_data, metallic);
+		material_data.roughness = lerp(material_data.roughness, 0.0f, ice_strength);
+		material_data.base_color.xyz = lerp(material_data.base_color.xyz, IceColor, ice_strength);
+	}
+#elif !defined(MARKED)
+	float ice_strength = min(IceStrength * ice_special, 1.0f);
+	float heat = tex2D(HeatMap, (wpos.xy - float2(params.Border, params.Border)) * params.Scale).x;
+	ice_strength *= heat;
+	float metallic = GetMetallic(material_data);
+	metallic = lerp(metallic, 0.5f, ice_strength);
+	SetMetallic(material_data, metallic);
+	material_data.roughness = lerp(material_data.roughness, 0.0f, ice_strength);
+	material_data.base_color.xyz = lerp(material_data.base_color.xyz, SnowColor.xyz, ice_strength);
+#endif
+}
+
+#else // HEAT_GRID
+
+#define FIELD_NAME_HEAT_GRID dummy_cb
+#define DEFER_BUFF_HEAT_GRID
+void PreShadingHeatGrid(int dummy, MaterialData material_data, FragmentData fragment_data) {}
+
+#endif // HEAT_GRID
+
+#endif // __HEAT_GRID_FH

@@ -1,0 +1,103 @@
+#ifdef WATER
+	#define BASECOLOR_SAMPLES 4
+	#define RM_MAP_SAMPLES 1
+	#define NORMAL_MAP_SAMPLES 7
+	#define AO_MAP_SAMPLES 1
+	#define SI_MAP_SAMPLES 1
+	#define SPECIAL_MAP_SAMPLES 1
+#endif
+
+#define DONT_CLIP_WATER
+
+#define SHORE_DAMPING_GEOMETRY_WAVES 0.8
+#define SHORE_DAMPING_NORMAL_WAVES 10
+
+#define TURBULENCE_MULTIPLIER_GEOMETRY_WAVES 5
+#define TURBULENCE_MULTIPLIER_NORMAL_WAVES 1
+
+#define FLOWMAP_CYCLE_SPEED 0.1
+#define GEOMETRY_FLOW_SPEED 2
+#define NORMAL_FLOW_SPEED 0.2
+
+#define FOAM_TILING 0.65
+#define DISPLACEMENT_MAX_HEIGHT 50
+
+static const float2 water_direction[12] = {
+	float2(0.08,1.0),
+	float2(-0.8,-1.2),
+	float2(-0.05,0.5),
+	float2(0.05,-0.5),
+	float2(0.8,-0.3),
+	float2(-0.3,0.6), //6
+	float2(-1,1),
+	float2(-0.09,1.1),
+	float2(-0.4,-0.6),
+	float2(0.06,-0.4),
+	float2(0.07,-0.4),
+	float2(-0.04,0.7)
+};
+
+static const float water_wavelength[12] = {
+	220.0,
+	140.0,
+	130.0,
+	240.0,
+	200.0,
+	220.0, //6
+	210.0,
+	130.0,
+	340.0,
+	170.0,
+	140.0,
+	210.0
+};
+
+static const float water_amplitude[12] = {
+	0.1,
+	0.05,
+	0.12,
+	0.1,
+	0.1,
+	0.1, //6
+	0.08,
+	0.012,
+	0.09,
+	0.11,
+	0.1,
+	0.1
+};
+
+static const float water_speed[12] = {
+	0.1,
+	0.3,
+	0.8,
+	0.2,
+	0.4,
+	0.6, //6
+	0.8,
+	0.6,
+	0.8,
+	1.2,
+	0.4,
+	0.6
+};
+
+static const float water_steepness[12] = {
+	2.5,
+	1.2,
+	2.1,
+	1.6,
+	2.1,
+	1.6, //6
+	2.5,
+	1.2,
+	2.5,
+	1.0,
+	2.1,
+	1.6
+};
+
+#include "WaterCommon.fh"
+// #define DBG
+
+#include "WaterImpl.fh"

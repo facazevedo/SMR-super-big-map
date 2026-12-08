@@ -1,0 +1,27 @@
+#ifndef __DYNSHADERS_FH
+#define __DYNSHADERS_FH
+
+#define __DYN_SELECT_BASECOLOR_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_RM_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_NORMAL_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_AO_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_SI_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_SPECIAL_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_DISPLACEMENT_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_DISTORTION_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_FLOW_MAP(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_TWO_SIDED_SHADING(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_TRIPLANAR(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_SPECULAR(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_USE_BILINEAR_SAMPLER(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_SHADOW(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_LIGHT_SHADOW(optEmpty, opt1, opt2) optEmpty
+
+#define __DYN_SELECT_(optEmpty, opt1, opt2) optEmpty
+#define __DYN_SELECT_1(optEmpty, opt1, opt2) opt1
+#define __DYN_SELECT_2(optEmpty, opt1, opt2) opt2
+
+#define SELECT_DYNAMIC3(def, optEmpty, opt1, opt2) JOIN(__DYN_SELECT_, def)(optEmpty, opt1, opt2)
+#define DYNAMIC_CONDITION(def, cond) SELECT_DYNAMIC3(def, false, true, (cond))
+
+#endif // __DYNSHADERS_FH

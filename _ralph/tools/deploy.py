@@ -4,8 +4,8 @@ The deployment target is `external` to the smr-harness (never `smr deploy`), so 
 script IS the mod project's documented deployment procedure and its authoritative
 payload audit.
 
-Payload = Code/**, Images/**, metadata.lua, items.lua (per the task contract's
-"Authorization and protected state" section).
+Payload = PAYLOAD_DIRS plus metadata.lua and items.lua: everything the mod uploader ships.
+tests/compatibility/package_ignore_test.lua checks that the two lists agree.
 
 Usage:
   python _ralph/tools/deploy.py audit       # compare source vs destination, exit 1 on any diff
@@ -25,7 +25,15 @@ RELEASE_PROJECT = PROJECT
 DEST = Path(
     r"C:\Users\fazevedo\AppData\Roaming\Surviving Mars Relaunched\Mods\super-big-map"
 )
-PAYLOAD_DIRS = ("Code", "Images", "Shaders", "ShaderCache")
+PAYLOAD_DIRS = (
+    "Code",
+    "Images",
+    "Localization",
+    "Shaders",
+    "ShaderCache",
+    "ShadersNda",
+    "ShaderCacheNda",
+)
 PAYLOAD_FILES = ("metadata.lua", "items.lua")
 
 

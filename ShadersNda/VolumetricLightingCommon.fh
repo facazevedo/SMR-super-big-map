@@ -1,0 +1,407 @@
+#ifndef __VOLUMETRIC_LIGHTING_COMMON_FH
+#define __VOLUMETRIC_LIGHTING_COMMON_FH
+
+#include "VolumetricLightingLayout.h"
+#include "OpacityShadowMaps.fh"
+
+#if defined(OPACITY_SHADOW_VOLUMES) || defined(OPACITY_SHADOW_GLOBAL)
+	#define TrilinearRepeatSampler TrilinearRepeatPS
+	#define LinearClampSampler LinearClampPS
+#else
+	#define TrilinearRepeatSampler TrilinearRepeatCS
+	#define LinearClampSampler LinearClampCS
+#endif
+
+//Reversed-Z shadow maps: occluders store larger depth, shadowed where receiver < occluder, so the ESM
+//stores exp(-c * depth) and the receiver contributes exp(+c * depth)
+#define ESM_EXPONENT 60.0f
+
+float2 UnpackHalf2(uint v)
+{
+#if defined(GLSL)
+	return unpackHalf2x16(v);
+#else
+	return float2(f16tof32(v & 0xFFFFu), f16tof32(v >> 16));
+#endif
+}
+
+float LinearDepthToVolumetricFogSliceW(float depth, float sliceCount, float rangeStart, float rangeLength) {
+	return sqrt((depth - rangeStart) / rangeLength) * sliceCount;
+}
+float VolumetricFogSliceToLinearDepthW(float slice, float sliceCount, float rangeStart, float rangeLength) {
+	return rangeStart + Square(slice / sliceCount) * rangeLength;
+}
+void VolumetricFogSliceCoords(float linearDepth, float sliceCount, float rangeStart, float rangeLength,
+	out float sliceZ0, out float sliceZ1, out float sliceFraction, out bool firstSlice)
+{
+	const float boundary = clamp(LinearDepthToVolumetricFogSliceW(linearDepth, sliceCount, rangeStart, rangeLength), 0.0f, sliceCount);
+	const float slice = min(floor(boundary), sliceCount - 1.0f);
+	const float sliceNearZ = VolumetricFogSliceToLinearDepthW(slice, sliceCount, rangeStart, rangeLength);
+	const float sliceFarZ = VolumetricFogSliceToLinearDepthW(slice + 1.0f, sliceCount, rangeStart, rangeLength);
+	sliceFraction = saturate((linearDepth - sliceNearZ) / max(sliceFarZ - sliceNearZ, 1e-6f));
+	sliceZ0 = (slice - 0.5f) / sliceCount;
+	sliceZ1 = (slice + 0.5f) / sliceCount;
+	firstSlice = slice < 0.5f;
+}
+
+void ReconstructVolumetricFog(float3 scattering0, float3 scattering1, float3 transmittance0, float3 transmittance1,
+	float sliceFraction, out float3 scattering, out float3 transmittance)
+{
+	const float3 r = clamp(transmittance1 / max(transmittance0, broadcast3(1e-6f)), broadcast3(1e-6f), broadcast3(1.0f));
+	const float3 rf = pow(r, broadcast3(sliceFraction));
+	float3 w;
+	w.x = 1.0f - r.x > 1e-4f ? (1.0f - rf.x) / (1.0f - r.x) : sliceFraction;
+	w.y = 1.0f - r.y > 1e-4f ? (1.0f - rf.y) / (1.0f - r.y) : sliceFraction;
+	w.z = 1.0f - r.z > 1e-4f ? (1.0f - rf.z) / (1.0f - r.z) : sliceFraction;
+	scattering = scattering0 + (scattering1 - scattering0) * w;
+	transmittance = transmittance0 * rf;
+}
+
+float DilatedTileMaxDepth(uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT_FMT) tileMaxDepth, int2 tile)
+{
+	float maxDepth = 0.0f;
+	UNROLL_LOOP
+	for (int ny = -1; ny <= 1; ++ny)
+	{
+		UNROLL_LOOP
+		for (int nx = -1; nx <= 1; ++nx)
+			maxDepth = max(maxDepth, tex2DFetch(tileMaxDepth, tile + int2(nx, ny)));
+	}
+	return maxDepth;
+}
+
+struct TVolumetricFog
+{
+	float3 Scattering;
+	float3 Transmittance;
+};
+
+struct TParticipatingMedia
+{
+	float3 Scattering;
+	float3 Transmittance;
+};
+
+//Fog composited in front of atmosphere: the atmosphere in-scatter (and the surface behind) are attenuated by the fog
+//in front, then the fog in-scatter is added.
+TParticipatingMedia CombineFogAtmosphere(float3 fogScattering, float3 fogTransmittance, float3 atmosphereScattering, float3 atmosphereTransmittance)
+{
+	TParticipatingMedia media;
+	media.Scattering = fogScattering + fogTransmittance * atmosphereScattering;
+	media.Transmittance = fogTransmittance * atmosphereTransmittance;
+	return media;
+}
+
+float3 ApplyFogAtmosphere(float3 color, TVolumetricFog fog, float3 atmosphereScattering, float3 atmosphereTransmittance)
+{
+	const TParticipatingMedia media = CombineFogAtmosphere(fog.Scattering, fog.Transmittance, atmosphereScattering, atmosphereTransmittance);
+	return color * media.Transmittance + media.Scattering;
+}
+
+// https://tavianator.com/2022/ray_box_boundary.html
+bool IntersectRayAABB(float3 origin, float3 direction, float3 boxMin, float3 boxMax, out float tmin, out float tmax)
+{
+	tmin = 0.0;
+	tmax = +FLT_MAX;
+
+	UNROLL_LOOP
+	for (int d = 0; d < 3; ++d)
+	{
+		float t1 = (boxMin[d] - origin[d]) / direction[d];
+		float t2 = (boxMax[d] - origin[d]) / direction[d];
+
+		tmin = max(tmin, min(min(t1, t2), tmax));
+		tmax = min(tmax, max(max(t1, t2), tmin));
+	}
+
+	return tmin < tmax;
+}
+
+
+#if defined(__VOLUMETRIC_LIGHTING_DEFINITIONS_H)
+
+#if defined(INTEGRATE) || defined(INTEGRATE_INJECTION) || defined(EXTINCTION_VOLUMES) || defined(OPACITY_SHADOW_VOLUMES)
+
+#if defined(OPACITY_SHADOW_VOLUMES)
+DefineStructBuffer(PS, Volumes, 0, TVolumeData);
+DefineRawBuffer(PS, VolumeParams, 1);
+#else
+DefineStructBuffer(CS, Volumes, 0, TVolumeData);
+DefineRawBuffer(CS, VolumeParams, 1);
+#endif
+
+void GetMediumParams(const in TVolumeData volume, out TParticipatingMediumParams mediumParams)
+{
+	mediumParams = rawBufferLoad(VolumeParams, volume.VolumeParamsOffset, TParticipatingMediumParams);
+	mediumParams.Extinction /= max(max(mediumParams.Extinction.x, mediumParams.Extinction.y), max(mediumParams.Extinction.z, 0.01f));
+	mediumParams.Scattering = min(mediumParams.Scattering, mediumParams.Extinction);
+}
+
+template <typename T>
+void GetDensityParams(const in TVolumeData volume, out T densityParams)
+{
+	densityParams = rawBufferLoad(VolumeParams, volume.VolumeParamsOffset + uint(sizeof(TParticipatingMediumParams)), T);
+}
+
+#endif
+
+//Nubis-style density shaping (Schneider, "The Real-Time Volumetric Cloudscapes of Horizon: Zero Dawn", SIGGRAPH 2015,
+//https://advances.realtimerendering.com/s2015/): the coverage remap moves the visibility threshold of the baked
+//Perlin-Worley base so raising Coverage inflates shapes around dense cores instead of brightening uniformly, then
+//high-frequency Worley erodes only the thin regions — edges shred into wisps while cores stay solid
+
+float Remap01(float value, float low, float high)
+{
+	return saturate((value - low) / max(high - low, 1e-3f));
+}
+
+float VolumeEdge(const in TVolumeData volumeData, const in TParticipatingMediumParams mediumParams, float3 localPosition)
+{
+	float edgeDist;
+	if (volumeData.ShapeType == ShapeTypeSphere)
+		edgeDist = 0.5f - length(localPosition);
+	else if (volumeData.ShapeType == ShapeTypeCylinder)
+	{
+		const float2 q = float2(length(localPosition.xy), abs(localPosition.z)) - broadcast2(0.5f - volumeData.EdgeRound);
+		edgeDist = volumeData.EdgeRound - length(max(q, broadcast2(0.0f))) - min(max(q.x, q.y), 0.0f);
+	}
+	else
+		edgeDist = 0.5f - max(abs(localPosition.x), max(abs(localPosition.y), abs(localPosition.z)));
+	const float edge = saturate(edgeDist / max(0.5f * mediumParams.EdgeFade, 1e-3f));
+	return edge * edge * (3.0f - 2.0f * edge);
+}
+
+float TerrainWorldZ(float2 worldXY, uniform RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) heightMap)
+{
+	const int2 coord = clamp(int2(round(worldXY / TerrainScale)), int2(0, 0), int2(tex2DSize(heightMap).xy) - 1);
+	return tex2DFetch(heightMap, coord).x * TerrainHeightScale;
+}
+
+bool GlobalFogActive()
+{
+	return GlobalFog.Density + GlobalFog.CloudDensity + GlobalFog.WindGustOpacity > 0.0f;
+}
+
+float NoiseShape(const in TDensityNoiseParams densityParams, float3 worldPosition, float edge, float sampleExtent,
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) noise)
+{
+	//Drift the noise horizontally along the map wind, matching the global fog
+	const float3 windPosition = float3(worldPosition.xy - GlobalFogWindOffset, worldPosition.z);
+	const float fade = saturate(sampleExtent * densityParams.Frequency);
+	const float pivot = 1.0f - densityParams.Coverage + 0.5f * densityParams.Coverage * densityParams.Coverage;
+	float base = pivot;
+	if (fade < 1.0f)
+		base = lerp(tex3DLod(noise, windPosition * densityParams.Frequency, 0, TrilinearRepeatSampler).x, pivot, fade);
+	const float shape = Remap01(base, 1.0f - densityParams.Coverage, 1.0f) * edge;
+	const float detailFade = saturate(sampleExtent * (densityParams.Frequency * 4.0f));
+	float detail = 0.5f;
+	if (detailFade < 1.0f)
+		detail = lerp(tex3DLod(noise, windPosition * (densityParams.Frequency * 4.0f), 0, TrilinearRepeatSampler).y, 0.5f, detailFade);
+	return Remap01(shape, densityParams.DetailStrength * detail * (1.0f - shape), 1.0f);
+}
+
+#if defined(EXTINCTION_VOLUMES) || defined(OPACITY_SHADOW_VOLUMES)
+float VolumePointExtinction(const in TVolumeData volumeData, float3 worldPosition, float sampleExtent,
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) noise)
+{
+	const float3 localPosition = TRANSFORM(float4(worldPosition, 1.0f), volumeData.WorldInverse).xyz;
+	if (any(greaterThanEqual(abs(localPosition), broadcast3(0.5f))))
+		return 0.0f;
+
+	TParticipatingMediumParams mediumParams;
+	GetMediumParams(volumeData, mediumParams);
+
+	const float edge = VolumeEdge(volumeData, mediumParams, localPosition);
+
+	float density = 0.0f;
+	switch (volumeData.DensityFunction)
+	{
+	case DensityFunctionUniform:
+	{
+		TDensityUniformParams densityParams;
+		GetDensityParams(volumeData, densityParams);
+		density = densityParams.Density * edge;
+	} break;
+	case DensityFunctionExponential:
+	{
+		TDensityExponentialParams densityParams;
+		GetDensityParams(volumeData, densityParams);
+		density = densityParams.Density * edge * exp(-densityParams.Falloff * (localPosition.z + 0.5f));
+	} break;
+	case DensityFunctionNoise:
+	{
+		TDensityNoiseParams densityParams;
+		GetDensityParams(volumeData, densityParams);
+		density = densityParams.Density * NoiseShape(densityParams, worldPosition, edge, sampleExtent, TEXTURE_ARG(noise));
+	} break;
+	}
+
+	return dot(mediumParams.Extinction, broadcast3(1.0f / 3.0f)) * density;
+}
+#endif
+
+float SaturateRampBoxAverage(float x, float ramp, float halfWindow)
+{
+	const float t0 = x - halfWindow;
+	const float t1 = x + halfWindow;
+	if (t1 <= t0)
+		return saturate(x / max(ramp, 1e-6f));
+	const float c0 = clamp(t0, 0.0f, ramp);
+	const float c1 = clamp(t1, 0.0f, ramp);
+	return ((c1 * c1 - c0 * c0) / (2.0f * ramp) + max(t1 - ramp, 0.0f) - max(t0 - ramp, 0.0f)) / (t1 - t0);
+}
+
+float FogHeightProfileIntegral(float t, float falloffPlus1)
+{
+	return min(t, 0.0f) + (1.0f - pow(saturate(1.0f - t), falloffPlus1)) / falloffPlus1;
+}
+
+float GlobalFogDensityAt(float3 worldPosition, float3 centerPosition, float sampleExtent, float verticalExtent, bool gusts, bool includeBase, bool includeCloud, uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT4_FMT) noise,
+	uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT2_FMT) terrainNormal, uniform RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) heightMap)
+{
+	const float terrainZ = TerrainWorldZ(centerPosition.xy, TEXTURE_ARG(heightMap));
+	const float aboveTerrain = max(worldPosition.z - terrainZ, 0.0f);
+	const float2 windDir = GlobalFogWindDir;
+	float density = 0.0f;
+
+	float slope = 1.0f;
+	if (GlobalFog.Slope > 0.0f)
+	{
+		const float2 slopeXY = (tex2DLod(terrainNormal, centerPosition.xy / TerrainScale * TerrainTexturesScale, 4, LinearClampSampler).xy - 0.5f) * 2.0f;
+		const float flatness = sqrt(saturate(1.0f - dot(slopeXY, slopeXY)));
+		slope = lerp(1.0f, saturate((flatness - 0.87f) / 0.115f), GlobalFog.Slope);
+	}
+
+	if (includeBase && GlobalFog.Density > 0.0f)
+	{
+		const float h = (centerPosition.z - terrainZ) / GlobalFog.Height;
+		const float halfWindow = max(0.5f * verticalExtent / GlobalFog.Height, 1e-3f);
+		const float falloffPlus1 = max(GlobalFog.Falloff, 0.01f) + 1.0f;
+		const float profile = (FogHeightProfileIntegral(h + halfWindow, falloffPlus1) - FogHeightProfileIntegral(h - halfWindow, falloffPlus1)) / (2.0f * halfWindow);
+		const float altitude = saturate((GlobalFog.HeightClamp - terrainZ) / max(0.25f * GlobalFog.Height, sampleExtent) + 0.5f);
+		float coverage = 1.0f;
+		if (GlobalFog.Coverage < 1.0f)
+		{
+			const float softness = GlobalFog.Softness;
+			const float threshold = 1.0f - GlobalFog.Coverage - softness * 0.5f;
+			const float pivot = 1.0f - GlobalFog.Coverage + softness * (GlobalFog.Coverage - 0.5f);
+			const float fade = saturate(sampleExtent / GlobalFog.ChunkSize);
+			float base = pivot;
+			if (fade < 1.0f)
+				base = lerp(tex3DLod(noise, float3((worldPosition.xy - GlobalFogWindOffset) / GlobalFog.ChunkSize,
+					GlobalFogWindDistance * (0.25f / GlobalFog.ChunkSize)), 0, TrilinearRepeatSampler).x, pivot, fade);
+			coverage = Remap01(base, threshold, threshold + softness);
+		}
+		density += GlobalFog.Density * profile * altitude * slope * coverage;
+	}
+
+	if (includeCloud && GlobalFog.CloudDensity > 0.0f)
+	{
+		const float h = (centerPosition.z - terrainZ - GlobalFog.CloudHeight) / GlobalFog.CloudThickness;
+		const float halfWindow = max(0.5f * verticalExtent / GlobalFog.CloudThickness, 1e-3f);
+		const float profile = saturate(SaturateRampBoxAverage(h, 0.125f, halfWindow) + SaturateRampBoxAverage(1.0f - h, 0.4f, halfWindow) - 1.0f);
+		if (profile > 0.0f)
+		{
+			const float frequency = 1.0f / GlobalFog.CloudSize;
+			const float fade = saturate(sampleExtent * frequency);
+			const float softness = GlobalFog.CloudSoftness;
+			const float threshold = 1.0f - GlobalFog.CloudCoverage - softness * 0.5f;
+			const float pivot = 1.0f - GlobalFog.CloudCoverage + softness * (GlobalFog.CloudCoverage - 0.5f);
+			float3 samplePosition = float3(worldPosition.xy - GlobalFogWindOffset, worldPosition.z * 1.5f + GlobalFogWindDistance * 0.5f);
+			if (GlobalFog.CloudChurn > 0.0f && fade < 1.0f)
+			{
+				const float3 churn = tex3DLod(noise, samplePosition * (frequency * 0.35f) + float3(0.0f, 0.0f, GlobalFogWindDistance * frequency), 0, TrilinearRepeatSampler).xyz - broadcast3(0.5f);
+				samplePosition += churn * (GlobalFog.CloudChurn * GlobalFog.CloudSize * 0.5f * (1.0f - fade));
+			}
+			float base = pivot;
+			if (fade < 1.0f)
+				base = lerp(tex3DLod(noise, samplePosition * frequency, 0, TrilinearRepeatSampler).x, pivot, fade);
+			float shape = Remap01(base, threshold, threshold + softness);
+			const float frequency2 = frequency / 3;
+			const float fade2 = saturate(sampleExtent * frequency2);
+			float base2 = pivot;
+			if (fade2 < 1.0f)
+				base2 = lerp(tex3DLod(noise, samplePosition * frequency2 + broadcast3(0.37f), 0, TrilinearRepeatSampler).x, pivot, fade2);
+			shape += Remap01(base2, threshold, threshold + softness);
+			const float overlap = max(shape, 1.0f);
+			shape = min(shape, 1.0f);
+			if (GlobalFog.CloudShaping > 0.0f)
+				shape = Remap01(shape, GlobalFog.CloudShaping * saturate(h), 1.0f);
+			const float2 sheared = samplePosition.xy - windDir * aboveTerrain * 1.25f;
+			const float3 wispPosition = float3(dot(sheared, windDir) / 3.0f, dot(sheared, float2(-windDir.y, windDir.x)), samplePosition.z);
+			const float textureFade = saturate(sampleExtent * frequency * 2.0f);
+			if (textureFade < 1.0f && shape > 0.0f && GlobalFog.CloudTexture > 0.0f)
+			{
+				const float texture = lerp(tex3DLod(noise, wispPosition * (frequency * 0.25f), 0, TrilinearRepeatSampler).y, 0.5f, textureFade);
+				shape = Remap01(shape, GlobalFog.CloudTexture * texture * (1.0f - shape), 1.0f);
+			}
+			density += GlobalFog.CloudDensity * shape * overlap * profile * slope;
+		}
+	}
+
+	if (gusts && GlobalFog.WindGustOpacity > 0.0f)
+	{
+		const float settle = max(saturate(sampleExtent / GlobalFog.WindGustScale), saturate(length(centerPosition - EyePosWorld) / GlobalFog.WindGustDistance));
+		const float ground = saturate((GlobalFog.WindGustHeight - (centerPosition.z - terrainZ)) / (GlobalFog.WindGustHeight * 0.35f));
+		const float substrate = max(saturate(density * 500.0f), ground * 0.6f * slope);
+		if (settle < 1.0f && substrate > 0.0f)
+		{
+			const float presence = 1.0f - settle;
+			const float2 drifted = worldPosition.xy - GustWind.xy;
+			const float3 swirl = tex3DLod(noise, float3(drifted / (GlobalFog.WindGustScale * 24.0f), GustWind.z * 0.01f), 0, TrilinearRepeatSampler).xyz - broadcast3(0.5f);
+			const float2 leaned = drifted + swirl.xy * (GlobalFog.WindGustScale * 2.5f) - windDir * aboveTerrain;
+			const float3 wispPosition = float3(dot(leaned, windDir) * 0.25f, dot(leaned, float2(-windDir.y, windDir.x)), aboveTerrain + swirl.z * GlobalFog.WindGustScale);
+			const float fine = tex3DLod(noise, wispPosition / (GlobalFog.WindGustScale * 32.0f), 0, TrilinearRepeatSampler).w;
+			density *= lerp(1.0f, Remap01(fine, 0.35f, 0.62f) * 2.0f, GlobalFog.WindGustOpacity * presence);
+			density += Square(GlobalFog.WindGustOpacity) * (1.2f / max(GlobalFog.WindGustScale, 5.0f)) * Remap01(fine, 0.61f, 0.74f) * substrate * presence;
+		}
+	}
+
+	return density;
+}
+
+#endif
+
+#if defined(__BINDLESS_FH)
+TVolumetricFog GetVolumetricFog(float2 frag_pos, float linearDepth)
+{
+	TVolumetricFog result;
+	result.Scattering = broadcast3(0.0f);
+	result.Transmittance = broadcast3(1.0f);
+	if ((EnabledFeatures & VOLUMETRIC_LIGHTING_ENABLED) != 0)
+	{
+		const float2 screen = CalculateAdjustedTexCoord(frag_pos, ViewportSizeInv.xy);
+		RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) scattering = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) >(VolumetricFogScattering);
+		RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) extinction = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) >(VolumetricFogExtinction);
+		const float sliceCount = float(tex3DSize(scattering).z);
+		float sliceZ0, sliceZ1, sliceFraction;
+		bool firstSlice;
+		VolumetricFogSliceCoords(linearDepth, sliceCount, FrustumNearZ, max(VolumetricFogRange - FrustumNearZ, 1.0f), sliceZ0, sliceZ1, sliceFraction, firstSlice);
+		const float3 scattering0 = firstSlice ? broadcast3(0.0f) : tex3DLod(scattering, float3(screen, sliceZ0), 0, TrilinearClampPS);
+		const float3 transmittance0 = firstSlice ? broadcast3(1.0f) : tex3DLod(extinction, float3(screen, sliceZ0), 0, TrilinearClampPS);
+		ReconstructVolumetricFog(
+			scattering0, tex3DLod(scattering, float3(screen, sliceZ1), 0, TrilinearClampPS),
+			transmittance0, tex3DLod(extinction, float3(screen, sliceZ1), 0, TrilinearClampPS),
+			sliceFraction, result.Scattering, result.Transmittance);
+		if (VolumetricFogFarRange > 0.0f && linearDepth > VolumetricFogRange)
+		{
+			RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) farScattering = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) >(VolumetricFogFarScattering);
+			RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) farExtinction = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) >(VolumetricFogFarExtinction);
+			const float farSliceCount = float(tex3DSize(farScattering).z);
+			VolumetricFogSliceCoords(linearDepth, farSliceCount, VolumetricFogRange, VolumetricFogFarRange - VolumetricFogRange, sliceZ0, sliceZ1, sliceFraction, firstSlice);
+			const float3 farScattering0 = firstSlice ? broadcast3(0.0f) : tex3DLod(farScattering, float3(screen, sliceZ0), 0, TrilinearClampPS);
+			const float3 farTransmittance0 = firstSlice ? broadcast3(1.0f) : tex3DLod(farExtinction, float3(screen, sliceZ0), 0, TrilinearClampPS);
+			float3 farInScatter, farTransmittance;
+			ReconstructVolumetricFog(
+				farScattering0, tex3DLod(farScattering, float3(screen, sliceZ1), 0, TrilinearClampPS),
+				farTransmittance0, tex3DLod(farExtinction, float3(screen, sliceZ1), 0, TrilinearClampPS),
+				sliceFraction, farInScatter, farTransmittance);
+			result.Scattering += farInScatter * result.Transmittance;
+			result.Transmittance *= farTransmittance;
+		}
+	}
+	return result;
+}
+#endif
+
+#endif

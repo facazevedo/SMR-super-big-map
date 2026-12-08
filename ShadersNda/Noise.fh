@@ -1,0 +1,49 @@
+#ifndef __NOISE_FH
+#define __NOISE_FH
+
+// -----------------------------------------------------------------------------
+//                        Procedural 3D noise
+// -----------------------------------------------------------------------------
+
+// "Hash without sine" (Dave Hoskins) - 3 inputs, 3 outputs in [-1, 1]
+float3 NoiseHash33(float3 p)
+{
+	p = frac(p * float3(0.1031f, 0.1030f, 0.0973f));
+	p += dot(p, p.yxz + 33.33f);
+	return frac((p.xxy + p.yxx) * p.zyx) * 2.0f - 1.0f;
+}
+
+// Gradient (Perlin-style) noise with hashed gradients, roughly in [-1, 1]
+float GradientNoise3(float3 p)
+{
+	float3 cell = floor(p);
+	float3 f = p - cell;
+	float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);   // quintic, C2-continuous
+
+	#define GRAD(ox, oy, oz) dot(NoiseHash33(cell + float3(ox, oy, oz)), f - float3(ox, oy, oz))
+	float x00 = lerp(GRAD(0, 0, 0), GRAD(1, 0, 0), u.x);
+	float x10 = lerp(GRAD(0, 1, 0), GRAD(1, 1, 0), u.x);
+	float x01 = lerp(GRAD(0, 0, 1), GRAD(1, 0, 1), u.x);
+	float x11 = lerp(GRAD(0, 1, 1), GRAD(1, 1, 1), u.x);
+	#undef GRAD
+	return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z) * 1.4f;   // scale to ~[-1,1]
+}
+
+// -----------------------------------------------------------------------------
+//                        Dissolve
+// -----------------------------------------------------------------------------
+
+// Spreads the bell-shaped fBM distribution so that a linear alpha test sweep removes area at a roughly even rate
+#define DISSOLVE_NOISE_CONTRAST 1.6f
+
+// Object-space fBM remapped to ~[0, 1]
+float SampleDissolveNoise(float3 p)
+{
+	float n = 0.5f   * GradientNoise3(p)
+	        + 0.25f  * GradientNoise3(p * 2.03f + float3(17.1f,  3.7f, 29.3f))
+	        + 0.125f * GradientNoise3(p * 4.01f + float3(31.7f, 11.3f,  5.9f));
+	n *= 1.0f / 0.875f;
+	return saturate(n * DISSOLVE_NOISE_CONTRAST * 0.5f + 0.5f);
+}
+
+#endif // __NOISE_FH

@@ -1,0 +1,72 @@
+#ifndef __BUILD_GRID_FH
+#define __BUILD_GRID_FH
+
+#if defined(BUILD_GRID)
+
+struct BuildGridCB
+{
+	float4 GlowColor;
+	float4 SolidColor;
+	float3 TerrainCursorPos;
+	float Radius;
+};
+
+#define FIELD_NAME_BUILD_GRID BuildGrid
+#define DEFER_BUFF_BUILD_GRID BuildGridCB FIELD_NAME_BUILD_GRID;
+
+#define BUILD_GRID_HEIGHT 3.0f
+#define BUILD_GRID_TAPS 3
+
+float pattern(float2 pos, float2 width)
+{
+	pos = pos / GRID_SPACING + float2(0.435, 0.5);
+	width /= (GRID_SPACING * (BUILD_GRID_TAPS - 1));
+	pos.x   *= 0.57735 * 2.0;
+	width.x *= 0.57735 * 2.0;
+	
+	float alpha = 0.0;
+	UNROLL_LOOP
+	for (int step_x = 0; step_x < BUILD_GRID_TAPS; ++step_x, pos.x += width.x)
+	{
+		float2 tap = float2(pos.x, pos.y + mod(floor(pos.x), 2.0) * 0.5);
+		UNROLL_LOOP
+		for (int step_y = 0; step_y < BUILD_GRID_TAPS; ++step_y, tap.y += width.y)
+		{
+			float2 xy = tap;
+			xy = abs(frac(xy) - 0.5);
+			alpha += abs(max(xy.x * 1.5 + xy.y, xy.y * 2.0) - 1.0);
+		}
+	}
+	return alpha / Square(BUILD_GRID_TAPS);
+}
+
+void PostShadingBuildGrid(in BuildGridCB params, in MaterialData material_data, inout FragmentData fragment_data)
+{
+	float3 wpos = fragment_data.wpos;
+	float2 width = min(fwidth(wpos.xy), float2(GRID_SPACING, GRID_SPACING));
+	float3 vector_from_cursor = wpos - params.TerrainCursorPos;
+	float distance_from_cursor = length(vector_from_cursor.xy);
+	vector_from_cursor.z = abs(vector_from_cursor.z);
+
+	BRANCH
+	if (material_data.is_terrain && distance_from_cursor < params.Radius && vector_from_cursor.z <= BUILD_GRID_HEIGHT)
+	{
+		float alpha = pattern(wpos.yx, width.yx);
+		float glow = max(0.45 - alpha, 0.0) / 0.8 + 0.4;
+		glow = smoothstep(1, 0, distance_from_cursor / params.Radius) * Square(glow);
+		float3 grid = lerp(fragment_data.color, params.GlowColor.xyz, glow * params.GlowColor.w);
+
+		grid = lerp(grid, params.SolidColor.xyz, max(step(alpha, clamp(fragment_data.depth / 7000, 0.03f, 0.2f)) * params.SolidColor.w * (1.0 - fragment_data.depth / 1200), 0.0f));
+		fragment_data.color = lerp(fragment_data.color, grid, max(1.0f - (2 * distance_from_cursor) / params.Radius - vector_from_cursor.z / BUILD_GRID_HEIGHT, 0.0f));
+	}
+}
+
+#else // BUILD_GRID
+
+#define FIELD_NAME_BUILD_GRID dummy_cb
+#define DEFER_BUFF_BUILD_GRID
+void PostShadingBuildGrid(int dummy, MaterialData material_data, FragmentData fragment_data) {}
+
+#endif // BUILD_GRID
+
+#endif // __BUILD_GRID_FH

@@ -2,8 +2,10 @@
 local file=assert(io.open('Code/sbm_map_generation.lua','rb'))
 local source=file:read('*a');file:close()
 local block=assert(source:match('(\t\tif thread_ok and map.SuperBigMapSurfaceStretchDone == true.-)\n\t\tif not thread_ok then'))
-for _,case in ipairs({'success','error','missing','rejected','verification_error','source_cleanup','commit_error','entrance_error','late_support_error','reward_error'}) do
+for _,case in ipairs({'success','bbox','error','missing','rejected','verification_error','source_cleanup','commit_error','entrance_error','late_support_error','reward_error'}) do
  local map={SuperBigMapSurfaceStretchDone=true,SuperBigMapSurfaceFinalGridRebuildPending=true}
+ -- A map seated by bounding boxes (no mesh loader) has no mesh census to run.
+ if case=='bbox' then map.SuperBigMapSeatingRoute='bbox' end
  if case=='source_cleanup' then map.SuperBigMapRetainedNativeSourceUnloadFailed='injected cleanup failure' end
  local events,queue={},{}
  local pending={objects={}};local clearance=function()return true end
@@ -64,6 +66,9 @@ for _,case in ipairs({'success','error','missing','rejected','verification_error
  assert(#queue==1,'seating escaped into a separate deferred thread')
  if case=='success' then
   assert(table.concat(events,',')=='rewards,seat,commit,entrance,badge,validate,support,close,ready')
+  assert(map.SuperBigMapSurfacePostPipelineRevalidationComplete and not map.failure)
+ elseif case=='bbox' then
+  assert(table.concat(events,',')=='rewards,seat,commit,entrance,badge,validate,close,ready',table.concat(events,','))
   assert(map.SuperBigMapSurfacePostPipelineRevalidationComplete and not map.failure)
  else
   assert(map.failure and not map.SuperBigMapSurfacePostPipelineRevalidationComplete,

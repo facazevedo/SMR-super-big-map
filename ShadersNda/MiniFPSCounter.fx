@@ -1,0 +1,34 @@
+#include "Common.fh"
+
+BEGIN_CBUFFER(MainParams, 0)
+	DECL_UNIFORM(matrix, WorldViewProjection)
+	DECL_UNIFORM(float4, ColorParam)
+END_CBUFFER
+
+DEFINE_VERT_INP
+	DECL_VATTR(sint16_c2, pos);
+ENDDEF_VERT_INP
+
+DEFINE_INTERPS
+ENDDEF_INTERPS
+
+BEGIN_VERT_SHADER
+	VERT_POS = TRANSFORM(float4(VATTR(pos), 0.0f, 1.0f), WorldViewProjection); 
+END_VERT_SHADER
+
+DEFINE_FRAG_OUTP
+	DECL_FO_RT(PROJ_BACK_BUFFER_FMT, display, 0);
+ENDDEF_FRAG_OUTP
+
+BEGIN_FRAG_SHADER
+	FRAG_OUT(display) = gvec4(ColorParam);
+END_FRAG_SHADER
+
+#ifdef RENDER_STATE
+	DEPTH = False;
+	STENCIL = False;
+	BLEND = False;
+	WRITE_MASK = 7;
+	CULL = None;
+	SLOTS_LAYOUT = MiscGraphics;
+#endif

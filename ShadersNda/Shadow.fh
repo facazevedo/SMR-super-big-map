@@ -1,0 +1,655 @@
+#ifndef __SHADOW_FH
+#define __SHADOW_FH
+
+#if defined(COMPUTE_SHADER_SHADOW)
+	#ifndef regShadowSampler
+		#define regShadowSampler 6
+	#endif
+	DefineSamplerCmp(CS, ShadowSampler, regShadowSampler);
+	#define ShadowSampler ShadowSamplerCS
+#else
+	#ifndef regShadowSampler
+		#define regShadowSampler 8
+	#endif
+	DefineSamplerCmp(PS, ShadowSampler, regShadowSampler);
+	#define ShadowSampler ShadowSamplerPS
+#endif
+
+#if defined(SHADOW) || defined(LIGHT_SHADOW)
+	#if !defined(PCF_SIZE) 
+	#	define PCF_SIZE PROJ_DEFAULT_SHADOW_PCF_SIZE
+	#endif
+#endif
+
+#if defined(SHADOW)
+
+#include "ShadowDefinitions.h"
+
+#if defined(ENABLE_NORMAL_BIAS)
+
+// --------------------------------------------------------------------------------------
+// Normal offset http://c0de517e.blogspot.com/2011/05/shadowmap-bias-notes.html
+// Courtesy of: https://github.com/DigitalRune
+// --------------------------------------------------------------------------------------
+
+float3 CalcCascadeNormalOffset(const float3 surfaceNormal, const uint slice)
+{
+	float3 lightDirection = ShadowDirWorld;
+	float cosLight = abs(dot(surfaceNormal, lightDirection));
+	float slopeScale = saturate(1 - cosLight);
+	return (ENABLE_NORMAL_BIAS * slopeScale + 1.0f) * surfaceNormal * CascadeTexelSizeInMeters[slice];
+}
+
+#endif
+
+#if defined(ENABLE_PCF_BIAS)
+
+#if defined(regShadowMap)
+DefineTextureArray(PS, ShadowMap, regShadowMap, FLOAT_FMT);
+#endif
+
+// --------------------------------------------------------------------------------------
+// Bias exploiting orthographic projection space expoitin and based on:
+// https://w3-o.cs.hm.edu/users/nischwit/public_html/AdaptiveDepthBias_WSCG.pdf (Adaptive Depth Bias for Soft Shadows)
+// --------------------------------------------------------------------------------------
+
+void IntersectPlane(const float3 n, const float3 p0, const float3 l0, const float3 l, inout float t) 
+{ // Assuming vectors are all normalized
+	const float denom = dot(n, l);
+	if (abs(denom) > 0.05)
+		t = dot(p0 - l0, n) / denom;
+}
+
+float2 CalcReceiverPlaneDepthBias(const float3 wpos, const float3 geometry_normal, const float shadow_map_size, const uint slice)
+{ // Note all computations are done in light space.
+	const float3 normal = TRANSFORM3(geometry_normal, MAT4TO3(WorldToCascadeView[slice]));
+	const float3 position = TRANSFORM(float4(wpos, 1.0f), WorldToCascadeView[slice]).xyz;
+
+	const float texelSizeInMeters = CascadeTexelSizeInMeters[slice];
+	const float3 offsetX = float3(texelSizeInMeters, 0.0f, 0.0f);
+	const float3 offsetY = float3(0.0f, -texelSizeInMeters, 0.0f);
+
+	float zdx = position.z;
+	IntersectPlane(normal, position, float3(position.xy, 0.0f) + offsetX, float3(0.0f, 0.0f, 1.0f), zdx);
+
+	float zdy = position.z;
+	IntersectPlane(normal, position, float3(position.xy, 0.0f) + offsetY, float3(0.0f, 0.0f, 1.0f), zdy);
+
+	return float2(position.z - zdx, position.z - zdy) / (texelSizeInMeters * shadow_map_size); //* pow(1.0f - acos(abs(dot(geom_normal, ShadowDirWorld))) / (PI * 0.5f), 0.7f);
+}
+
+float GetSmoothShadow(const float3 shadow_pos, const float2 receiver_plane_bias, const float shadow_map_size, const float slice)
+{
+	const float light_depth = shadow_pos.z;
+
+	if (light_depth < 0)
+		return 1.0;
+
+	const float2 uv = shadow_pos.xy * shadow_map_size;
+	float2 base_uv = floor(uv + 0.5f) - broadcast2(0.5f);
+
+	const float lc = (uv.x - base_uv.x); // distance to left texel column
+	const float ur = (uv.y - base_uv.y); // distance to up texel row
+	const float rc = 1.0f - lc; // distance to right texel column
+	const float dr = 1.0f - ur; // distance to right texel row
+	base_uv /= shadow_map_size;
+
+#if PCF_SIZE == 2
+
+	float4 biased_depth = light_depth + float4(
+		dot(receiver_plane_bias, float2(-lc,  dr)),
+		dot(receiver_plane_bias, float2( rc,  dr)),
+		dot(receiver_plane_bias, float2( rc, -ur)),
+		dot(receiver_plane_bias, float2(-lc, -ur))
+	);
+
+	float4 taps = tex2DGatherRed(ShadowMap, float3(base_uv, slice), PointClampPS);
+	taps = taps < biased_depth;
+
+	return lerp(lerp(taps[3], taps[2], lc), lerp(taps[0], taps[1], lc), ur);
+
+#else
+
+#if PCF_SIZE == 3
+	const float W[PCF_SIZE + 2] = { 0.0f, 1.0f, 3.0f, 1.0f, 0.0f };
+#elif PCF_SIZE == 5
+	const float W[PCF_SIZE + 2] = { 0.0f, 1.0f, 3.0f, 4.0f, 3.0f, 1.0f, 0.0f };
+#elif PCF_SIZE == 7
+	const float W[PCF_SIZE + 2] = { 0.0f, 1.0f, 6.0f, 11.0f, 16.0f, 11.0f, 6.0f, 1.0f, 0.0f };
+#endif
+
+	float4 weightedTaps = broadcast4(0.0f);
+	int row, col;
+
+	UNROLL_LOOP
+	for (row = -PCF_SIZE / 2; row <= PCF_SIZE / 2; row += 2)
+	{
+		UNROLL_LOOP
+		for (col = -PCF_SIZE / 2; col <= PCF_SIZE / 2; col += 2)
+		{
+			float4 biased_depth = light_depth + float4(
+				dot(receiver_plane_bias, float2(col, row) + float2(-lc,  dr)),
+				dot(receiver_plane_bias, float2(col, row) + float2( rc,  dr)),
+				dot(receiver_plane_bias, float2(col, row) + float2( rc, -ur)),
+				dot(receiver_plane_bias, float2(col, row) + float2(-lc, -ur))
+			);
+
+			float4 taps = tex2DGatherRedOffset(ShadowMap, float3(base_uv, slice), int2(col, row), PointClampPS);
+			taps = taps < biased_depth;
+
+			#define CALC_WEIGHT(n, m) (W[n - 1] + rc * (W[n] - W[n - 1])) * (W[m - 1] + dr * (W[m] - W[m - 1]))
+
+			int n = col + 1 + PCF_SIZE / 2;
+			int m = row + 1 + PCF_SIZE / 2;
+
+			float4 weights = float4(
+				CALC_WEIGHT(n    , m + 1),
+				CALC_WEIGHT(n + 1, m + 1),
+				CALC_WEIGHT(n + 1, m    ),
+				CALC_WEIGHT(n    , m    )
+			);
+
+			weightedTaps += weights * taps;
+		}
+	}
+
+	float accumulatedWeight = 0.0f;
+	for (row = 1; row <= PCF_SIZE; ++row)
+		for (col = 1; col <= PCF_SIZE; ++col)
+			accumulatedWeight += W[row] * W[col];
+
+	return dot(weightedTaps, broadcast4(1.0f)) / accumulatedWeight;
+
+#endif
+}
+
+#else
+
+#if defined(regShadowMap)
+DefineTextureArray(PS, ShadowMap, regShadowMap, FLOAT_FMT);
+#endif
+
+float GetSmoothShadow(const float3 shadow_pos, const float shadow_map_size, const float slice)
+{
+#if PCF_SIZE == 2
+    return tex2DSliceCmp(ShadowMap, shadow_pos, slice, ShadowSampler);
+#else
+    float light_depth = shadow_pos.z;
+
+    float2 uv = shadow_pos.xy * shadow_map_size; // 1 unit - 1 texel
+
+    float2 base_uv;
+    base_uv.x = floor(uv.x + 0.5);
+    base_uv.y = floor(uv.y + 0.5);
+    base_uv -= float2(0.5, 0.5);
+
+    float s = (uv.x - base_uv.x);
+    float t = (uv.y - base_uv.y);
+
+    const float texel_size = rcp(shadow_map_size);
+    base_uv *= texel_size;
+
+    float sum = 0;
+#endif
+
+#if PCF_SIZE == 3
+
+    float uw0 = (3 - 2 * s);
+    float uw1 = (1 + 2 * s);
+
+    float u0 = (2 - s) / uw0 - 1;
+    float u1 = s / uw1 + 1;
+
+    float vw0 = (3 - 2 * t);
+    float vw1 = (1 + 2 * t);
+
+    float v0 = (2 - t) / vw0 - 1;
+    float v1 = t / vw1 + 1;
+
+    v0 *= texel_size;
+    v1 *= texel_size;
+
+    u0 *= texel_size;
+    u1 *= texel_size;
+
+    sum += uw0 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v0), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v0), light_depth), slice, ShadowSampler);
+    sum += uw0 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v1), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v1), light_depth), slice, ShadowSampler);
+
+    return sum * rcp(16.0f);
+
+#elif PCF_SIZE == 5
+
+    float uw0 = (4 - 3 * s);
+    float uw1 = 7;
+    float uw2 = (1 + 3 * s);
+
+    float u0 = (3 - 2 * s) / uw0 - 2;
+    float u1 = (3 + s) / uw1;
+    float u2 = s / uw2 + 2;
+
+    float vw0 = (4 - 3 * t);
+    float vw1 = 7;
+    float vw2 = (1 + 3 * t);
+
+    float v0 = (3 - 2 * t) / vw0 - 2;
+    float v1 = (3 + t) / vw1;
+    float v2 = t / vw2 + 2;
+
+    v0 *= texel_size;
+    v1 *= texel_size;
+    v2 *= texel_size;
+
+    u0 *= texel_size;
+    u1 *= texel_size;
+    u2 *= texel_size;
+
+    sum += uw0 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v0), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v0), light_depth), slice, ShadowSampler);
+    sum += uw2 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u2, v0), light_depth), slice, ShadowSampler);
+
+    sum += uw0 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v1), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v1), light_depth), slice, ShadowSampler);
+    sum += uw2 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u2, v1), light_depth), slice, ShadowSampler);
+
+    sum += uw0 * vw2 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v2), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw2 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v2), light_depth), slice, ShadowSampler);
+    sum += uw2 * vw2 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u2, v2), light_depth), slice, ShadowSampler);
+
+    return sum * rcp(144.0f);
+
+#elif PCF_SIZE == 7
+
+    float uw0 = (5 * s - 6);
+    float uw1 = (11 * s - 28);
+    float uw2 = -(11 * s + 17);
+    float uw3 = -(5 * s + 1);
+
+    float u0 = (4 * s - 5) / uw0 - 3;
+    float u1 = (4 * s - 16) / uw1 - 1;
+    float u2 = -(7 * s + 5) / uw2 + 1;
+    float u3 = -s / uw3 + 3;
+
+    float vw0 = (5 * t - 6);
+    float vw1 = (11 * t - 28);
+    float vw2 = -(11 * t + 17);
+    float vw3 = -(5 * t + 1);
+
+    float v0 = (4 * t - 5) / vw0 - 3;
+    float v1 = (4 * t - 16) / vw1 - 1;
+    float v2 = -(7 * t + 5) / vw2 + 1;
+    float v3 = -t / vw3 + 3;
+
+    v0 *= texel_size;
+    v1 *= texel_size;
+    v2 *= texel_size;
+    v3 *= texel_size;
+
+    u0 *= texel_size;
+    u1 *= texel_size;
+    u2 *= texel_size;
+    u3 *= texel_size;
+
+    sum += uw0 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v0), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v0), light_depth), slice, ShadowSampler);
+    sum += uw2 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u2, v0), light_depth), slice, ShadowSampler);
+    sum += uw3 * vw0 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u3, v0), light_depth), slice, ShadowSampler);
+
+    sum += uw0 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v1), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v1), light_depth), slice, ShadowSampler);
+    sum += uw2 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u2, v1), light_depth), slice, ShadowSampler);
+    sum += uw3 * vw1 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u3, v1), light_depth), slice, ShadowSampler);
+
+    sum += uw0 * vw2 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v2), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw2 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v2), light_depth), slice, ShadowSampler);
+    sum += uw2 * vw2 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u2, v2), light_depth), slice, ShadowSampler);
+    sum += uw3 * vw2 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u3, v2), light_depth), slice, ShadowSampler);
+
+    sum += uw0 * vw3 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u0, v3), light_depth), slice, ShadowSampler);
+    sum += uw1 * vw3 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u1, v3), light_depth), slice, ShadowSampler);
+    sum += uw2 * vw3 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u2, v3), light_depth), slice, ShadowSampler);
+    sum += uw3 * vw3 * tex2DSliceCmp(ShadowMap, float3(base_uv + float2(u3, v3), light_depth), slice, ShadowSampler);
+
+    return sum * rcp(2704.0f);
+
+#endif
+}
+
+#endif
+
+// PCSS (Percentage-Closer Soft Shadows), adapted from NVIDIA's sample to sample the cascade
+// https://developer.download.nvidia.com/assets/gamedev/docs/PCSS_Integration.pdf
+#define PCSS_POISSON_SAMPLES 8
+#define PCSS_SEARCH_SAMPLES 8
+#define PCSS_SAMPLE_SPACING_TEXELS 0.75f
+#define PCSS_KERNEL_ROTATION
+
+// Progressively nested Poisson-disk set: the first 4, 8, 16 and 32 entries are each a valid
+// sampling of the whole unit disk, so the tap count can be lowered at runtime
+//   first  4: minDist=0.7305  maxR=0.9203  meanR=0.6649  radialRMS=0.0508  centroid=0.0269  maxAngGap=129 deg
+//   first  8: minDist=0.4425  maxR=0.9478  meanR=0.6481  radialRMS=0.0453  centroid=0.0068  maxAngGap= 92 deg
+//   first 16: minDist=0.3519  maxR=0.9550  meanR=0.6750  radialRMS=0.0267  centroid=0.0156  maxAngGap= 42 deg
+//   first 32: minDist=0.2479  maxR=0.9998  meanR=0.6825  radialRMS=0.0279  centroid=0.0088  maxAngGap= 23 deg
+static const float2 poissonDisk[32] = {
+	float2( 0.607500, -0.691241), float2(-0.734828, -0.033993),
+	float2( 0.409802,  0.126574), float2(-0.190796,  0.542386),
+	// 4 taps
+	float2(-0.086486, -0.509550), float2( 0.947220,  0.031851),
+	float2(-0.290711,  0.051576), float2(-0.622396,  0.444651),
+	// 8 taps
+	float2(-0.445939, -0.844480), float2( 0.708055,  0.479581),
+	float2( 0.164313,  0.683895), float2(-0.296172,  0.906627),
+	float2( 0.401073, -0.244403), float2( 0.102980, -0.816073),
+	float2(-0.432682, -0.424475), float2( 0.003629,  0.249038),
+	// 16 taps
+	float2(-0.949258, -0.313973), float2( 0.134129, -0.057136),
+	float2( 0.880276, -0.276253), float2( 0.112585,  0.988910),
+	float2( 0.207579, -0.502713), float2( 0.452447,  0.669230),
+	float2( 0.714805,  0.199582), float2(-0.195363, -0.252835),
+	float2( 0.618274, -0.083228), float2(-0.393820,  0.301758),
+	float2( 0.235300,  0.383710), float2(-0.762325,  0.222806),
+	float2( 0.442715, -0.884489), float2(-0.549289,  0.684543),
+	float2(-0.440218, -0.174192), float2(-0.579905, -0.635842),
+	// 32 taps
+};
+
+// world-space radius (meters) -> shadow-map UV radius for this cascade
+float PCSS_MetersToUV(float meters, uint slice)
+{
+	return meters / CascadeSizeInMeters[slice];
+}
+
+#if defined(DEBUG_ENABLED)
+// Blocker-search radius in shadow-map texels -> color. The radius spans several orders of magnitude
+// across a frame, so the ramp is log2 with one stop every two octaves, from 1/4 texel to 256 texels.
+float3 PCSS_DebugRadiusColor(float radiusTexels)
+{
+	const int NumStops = 6;
+	const float3 Stops[NumStops] =
+	{
+		float3(0.04f, 0.04f, 0.35f), // <= 1/4 texel
+		float3(0.00f, 0.45f, 1.00f), // 1 texel
+		float3(0.00f, 1.00f, 0.55f), // 4 texels
+		float3(1.00f, 0.90f, 0.00f), // 16 texels
+		float3(1.00f, 0.25f, 0.00f), // 64 texels
+		float3(1.00f, 1.00f, 1.00f)  // >= 256 texels
+	};
+
+	// log2(256 / 0.25) == 10 octaves spread over the 5 ramp segments
+	float t = saturate(log2(max(radiusTexels, 1e-4f) / 0.25f) / 10.0f) * float(NumStops - 1);
+	int stop = int(min(t, float(NumStops - 2)));
+	return lerp(Stops[stop], Stops[stop + 1], t - float(stop));
+}
+#endif
+
+// (cos, sin) of a random rotation for the sample disk, new every pixel and every frame, for TAA
+// to average out.
+float2 PCSS_KernelRotation(float3 shadow_pos)
+{
+#ifdef PCSS_KERNEL_ROTATION
+	uint3 p = asuint(shadow_pos);
+	uint h = p.x * 73856093u ^ p.y * 19349663u ^ p.z * 83492791u ^ uint(AnimTimeMS.x) * 2654435761u;
+	h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 12; h *= 0x297a2d39u; h ^= h >> 15;
+
+	float2 cs;
+	sincos(float(h), cs.y, cs.x);
+	return cs;
+#else
+	return float2(1.0f, 0.0f);
+#endif
+}
+
+void PCSS_FindBlocker(out float avgBlockerDepth, out float numBlockers, float2 uv, float zReceiver, uint slice, float2 rot)
+{
+	float receiverDistMeters = (1.0f - zReceiver) * CascadeDepthInMeters[slice];
+	float texelSizeMeters = CascadeTexelSizeInMeters[slice];
+	// clamped like the filter radius below, so the blocker average only covers what gets filtered
+	float searchRadiusTexels = clamp(SunTanAngularRadius * receiverDistMeters / texelSizeMeters,
+		PCSSMinRadiusTexels, PCSSMaxRadiusTexels);
+	float searchRadiusMeters = searchRadiusTexels * texelSizeMeters;
+	DEBUG(pcss_search_radius, PCSS_DebugRadiusColor(searchRadiusTexels));
+
+	float searchRadiusUV = PCSS_MetersToUV(searchRadiusMeters, slice);
+	int searchSamples = PCSS_SEARCH_SAMPLES;
+	if(searchRadiusTexels < 1.0f * PCSS_SAMPLE_SPACING_TEXELS)
+	{
+		searchSamples = 4;
+	}else if(searchRadiusTexels < 2.0f * PCSS_SAMPLE_SPACING_TEXELS) {
+		searchSamples = 8;
+	}else if(searchRadiusTexels < 4.0f * PCSS_SAMPLE_SPACING_TEXELS) {
+		searchSamples = 16;
+	}
+	searchSamples = min(searchSamples, PCSS_SEARCH_SAMPLES);
+
+	float2 kernelU = rot * searchRadiusUV;
+	float2 kernelV = float2(-rot.y, rot.x) * searchRadiusUV;
+
+	float blockerSum = 0;
+	numBlockers = 0;
+
+	// the receiver's own texel is not in the disk, and it is the one most likely to occlude
+	float centerDepth = tex3DLod(ShadowMap, float3(uv, slice), 0, LinearClampPS);
+	if (centerDepth > zReceiver) // reversed-Z: nearer the light == larger depth
+	{
+		blockerSum += centerDepth;
+		numBlockers++;
+	}
+
+	for (int i = 0; i < searchSamples; ++i)
+	{
+		float2 offset = poissonDisk[i].x * kernelU + poissonDisk[i].y * kernelV;
+		float shadowMapDepth = tex3DLod(ShadowMap, float3(uv + offset, slice), 0, LinearClampPS);
+		if (shadowMapDepth > zReceiver)
+		{
+			blockerSum += shadowMapDepth;
+			numBlockers++;
+		}
+	}
+	avgBlockerDepth = blockerSum / max(numBlockers, 1.0f);
+}
+
+float PCSS_PCF_Filter(float2 uv, float zReceiver, float filterRadiusUV, uint slice, float2 rot)
+{
+	int filterSamples = PCSS_POISSON_SAMPLES;
+	float searchRadiusTexels = filterRadiusUV * CascadeSizeInMeters[slice] / CascadeTexelSizeInMeters[slice];
+	if(searchRadiusTexels < 0.5f * PCSS_SAMPLE_SPACING_TEXELS)
+	{
+		filterSamples = 0;
+	}else if(searchRadiusTexels < 1.0f * PCSS_SAMPLE_SPACING_TEXELS)
+	{
+		filterSamples = 4;
+	}else if(searchRadiusTexels < 2.0f * PCSS_SAMPLE_SPACING_TEXELS) {
+		filterSamples = 8;
+	}else if(searchRadiusTexels < 4.0f * PCSS_SAMPLE_SPACING_TEXELS) {
+		filterSamples = 16;
+	}
+	filterSamples = min(filterSamples, PCSS_POISSON_SAMPLES);
+
+	float2 kernelU = rot * filterRadiusUV;
+	float2 kernelV = float2(-rot.y, rot.x) * filterRadiusUV;
+
+	// the receiver's own texel is not in the disk, and it carries the most weight for this pixel
+	float sum = tex2DSliceCmp(ShadowMap, float3(uv, zReceiver), slice, ShadowSampler);
+
+	for (int i = 0; i < filterSamples; ++i)
+	{
+		float2 offset = poissonDisk[i].x * kernelU + poissonDisk[i].y * kernelV;
+		sum += tex2DSliceCmp(ShadowMap, float3(uv + offset, zReceiver), slice, ShadowSampler);
+	}
+	return sum / (filterSamples + 1);
+}
+
+float PCSS(float3 shadow_pos, uint slice)
+{
+	float2 uv = shadow_pos.xy;
+	float zReceiver = shadow_pos.z;
+	// search and filter share one orientation, so the penumbra estimate matches what gets filtered
+	float2 rot = PCSS_KernelRotation(shadow_pos);
+
+	// STEP 1: blocker search
+	float avgBlockerDepth = 0;
+	float numBlockers = 0;
+	PCSS_FindBlocker(avgBlockerDepth, numBlockers, uv, zReceiver, slice, rot);
+	if (numBlockers < 1)
+		return 1.0f; // no occluders: fully lit, skip filtering
+
+	// STEP 2: penumbra size (reversed-Z: blocker depth > receiver depth)
+	float gapMeters = (avgBlockerDepth - zReceiver) * CascadeDepthInMeters[slice];
+	float texelSizeMeters = CascadeTexelSizeInMeters[slice];
+	float filterRadiusTexels = clamp(gapMeters * SunTanAngularRadius / texelSizeMeters,
+		PCSSMinRadiusTexels, PCSSMaxRadiusTexels);
+	float filterRadiusUV = PCSS_MetersToUV(filterRadiusTexels * texelSizeMeters, slice);
+
+	// STEP 3: filtering
+	return PCSS_PCF_Filter(uv, zReceiver, filterRadiusUV, slice, rot);
+}
+
+void GetSliceAndWeight(in float linear_depth, out uint slice, out float weight)
+{
+	slice = uint(dot(float4(greaterThan(broadcast4(linear_depth), CascadeZRanges)), broadcast4(1.0f)));
+	weight = saturate((CascadeZRanges[slice] - linear_depth) / CascadeFadeRanges[slice]);
+}
+
+#if defined(DEBUG_ENABLED)
+float3 GetSliceColor(const uint cascade, const float2 shadow_uv, const float shadow_map_size)
+{
+	const int NumColors = 6;
+	const float3 Colors[NumColors] =
+	{
+		float3(1.0f, 0.0f, 0.0f),
+		float3(0.0f, 1.0f, 0.0f),
+		float3(0.0f, 0.0f, 1.0f),
+		float3(1.0f, 1.0f, 0.0f),
+		float3(0.0f, 1.0f, 1.0f),
+		float3(1.0f, 0.0f, 1.0f)
+	};
+
+	return Colors[cascade % NumColors];
+}
+#endif
+
+#if defined(PROJ_USE_CLOUDS) && defined(__BINDLESS_FH)
+float GetShadowClouds(float3 wpos)
+{
+	if (Clouds.Strength == 0)
+		return 1.0f;
+	const float2 tc_clouds = wpos.xy * Clouds.Scale - Clouds.Offset;
+	RESOURCE_TYPE(TEXTURE_2D, FLOAT_FMT) cloudsTexture = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, FLOAT_FMT) >(Clouds.CloudsTexture);
+	const float tex_clouds = lerp(tex2DLod(cloudsTexture, tc_clouds, 0, LinearRepeatPS).x, 1.0, Clouds.Oscillation);
+	return 1 - Clouds.Strength + smoothstep(Clouds.CoverageMin, Clouds.CoverageMax, tex_clouds) * Clouds.Strength;
+}
+#else
+float GetShadowClouds(float3 dummy0)
+{
+	return 1.0f;
+}
+#endif
+
+#if defined(ENABLE_PCF_BIAS) || defined(ENABLE_NORMAL_BIAS)
+float GetShadow(in float3 wpos, const float linear_depth, const float depth_displacement, const float3 geometry_normal)
+#else
+float GetShadow(in float3 wpos, const float linear_depth, const float depth_displacement)
+#endif
+{
+	if (ShadowmapRange <= 0.0f)
+		return 1.0f;
+
+	if (DepthDisplacementScale > 0)
+	{
+		wpos += normalize(EyePosWorld - wpos) * depth_displacement;
+	}
+
+	uint slice = 0;
+	float weight = 1.0f;
+	GetSliceAndWeight(linear_depth, slice, weight);
+
+	float shadow0 = 1.0f;
+	float shadow1 = 1.0f;
+
+#if defined(DEBUG_ENABLED)
+	float3 cascade_color = float3(0.0f, 0.0f, 0.0f);
+#endif
+	uint3 shadowmaps_size = uint3(tex2DSize(ShadowMap, 0).xy, NumCascades);
+
+	BRANCH
+	if (slice < shadowmaps_size.z)
+	{
+		float3 shadow_wpos = wpos;
+		float3 shadow_pos;
+		float2 receiver_plane_bias;
+
+#if defined(ENABLE_NORMAL_BIAS)
+		shadow_wpos = wpos + CalcCascadeNormalOffset(geometry_normal, slice);
+#endif
+		shadow_pos = TRANSFORM(float4(shadow_wpos, 1.0f), WorldToCascades[slice]).xyz;
+
+#if defined(DEBUG_ENABLED)
+		cascade_color = GetSliceColor(slice, shadow_pos.xy, shadowmaps_size.x);
+#endif
+
+#if defined(ENABLE_PCSS)
+		if (SunTanAngularRadius > 0.0f)
+			shadow0 = PCSS(shadow_pos, slice);
+		else
+#endif
+		{
+			DEBUG(pcss_search_radius, float3(0.30f, 0.00f, 0.30f)); // PCF path - no PCSS search happened here
+#if defined(ENABLE_PCF_BIAS)
+			receiver_plane_bias = CalcReceiverPlaneDepthBias(shadow_wpos, geometry_normal, shadowmaps_size.x, slice);
+			shadow0 = GetSmoothShadow(shadow_pos, receiver_plane_bias, shadowmaps_size.x, slice);
+#else
+			shadow0 = GetSmoothShadow(shadow_pos, shadowmaps_size.x, slice);
+#endif
+		}
+
+		BRANCH
+		if (weight != 1.0 && ++slice < shadowmaps_size.z)
+		{
+#if defined(ENABLE_NORMAL_BIAS)
+			shadow_wpos = wpos + CalcCascadeNormalOffset(geometry_normal, slice);
+#endif
+			shadow_pos = TRANSFORM(float4(shadow_wpos, 1.0f), WorldToCascades[slice]).xyz;
+
+#if defined(DEBUG_ENABLED)
+			cascade_color = lerp(GetSliceColor(slice, shadow_pos.xy, shadowmaps_size.x), cascade_color, weight);
+#endif
+
+#if defined(ENABLE_PCSS)
+			if (SunTanAngularRadius > 0.0f)
+				shadow1 = PCSS(shadow_pos, slice);
+			else
+#endif
+			{
+				DEBUG(pcss_search_radius, float3(0.30f, 0.00f, 0.30f)); // PCF path - no PCSS search happened here
+#if defined(ENABLE_PCF_BIAS)
+				receiver_plane_bias = CalcReceiverPlaneDepthBias(shadow_wpos, geometry_normal, shadowmaps_size.x, slice);
+				shadow1 = GetSmoothShadow(shadow_pos, receiver_plane_bias, shadowmaps_size.x, slice);
+#else
+				shadow1 = GetSmoothShadow(shadow_pos, shadowmaps_size.x, slice);
+#endif
+			}
+		}
+	}
+
+	float shadow = lerp(shadow1, shadow0, weight);
+	shadow *= GetShadowClouds(wpos);
+	shadow = lerp(1, shadow, ShadowStrength);
+	DEBUG(sun_shadow, (slice < shadowmaps_size.z ? shadow : weight * shadow) * cascade_color);
+	return shadow;
+}
+
+#else // !defined(SHADOW)
+
+#if defined(ENABLE_PCF_BIAS) || defined(ENABLE_NORMAL_BIAS)
+float GetShadow(const float3 dummy0, const float dummy1, const float dummy2, const float3 dummy3)
+#else
+float GetShadow(const float3 dummy0, const float dummy1, const float dummy2)
+#endif
+{
+	return 1.0f;
+}
+
+#endif // !defined(SHADOW)
+
+#endif // __SHADOW_FH

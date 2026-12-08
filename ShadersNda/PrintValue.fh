@@ -1,0 +1,208 @@
+#ifndef __PRINT_VALUE_FH
+#define __PRINT_VALUE_FH
+
+enum EPrintValueAlign
+{
+	pvaCenter,
+	pvaBegin,
+	pvaEnd
+};
+
+struct TPrintValueParams
+{
+	float4 Background;
+	float4 FontColor;
+	float2 FontSize;
+	float2 Position;
+	float2 Size;
+	float2 FragPos;
+	float2 ScreenSize;
+	EPrintValueAlign AlignV;
+	EPrintValueAlign AlignH;
+};
+
+void InitPrintValueParams(inout TPrintValueParams params)
+{
+	params.Background = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	params.FontColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+	params.FontSize = float2(8.0, 15.0);
+	params.Position = float2(0.0f, 0.0f);
+	params.Size = float2(params.FontSize.x, params.FontSize.y * 32.0f);
+	params.AlignV = pvaCenter;
+	params.AlignH = pvaEnd;
+}
+
+uint PrintValueDigitBitmap(const int x)
+{
+	/* e.g. zero is encoded as:
+		(0b0111 << 16) |
+		(0b0101 << 12) |
+		(0b0101 <<  8) |
+		(0b0101 <<  4) |
+		(0b0111 <<  0)
+	*/
+	const uint DigitBitmaps[16] = {
+		0x75557u, 0x22222u, 0x74717u, 0x74747u, 0x55744u,
+		0x71747u, 0x71757u, 0x74444u, 0x75757u, 0x75747u,
+		0x25755u, 0x35353u, 0x71117u, 0x35553u, 0x71717u, 0x71711u
+	};
+	return DigitBitmaps[x];
+}
+
+bool PrintValueRasterizeBitmap(const uint bitmap, float2 coord)
+{
+	return (bitmap & (1u << uint(floor(frac(coord.x) * 4.0f) + floor(coord.y * 5.0f) * 4.0f))) != 0;
+}
+
+bool PrintValueIsInside(const TPrintValueParams params)
+{
+	return
+		params.FragPos.x > params.Position.x && params.FragPos.x < params.Position.x + params.Size.x &&
+		params.FragPos.y > params.Position.y && params.FragPos.y < params.Position.y + params.Size.y;
+}
+
+float2 PrintValueSymbolCoords(const uint symbols, const TPrintValueParams params)
+{
+	float2 invFragPos = float2(params.FragPos.x, params.ScreenSize.y - params.FragPos.y);
+	float2 invScreenCoords = float2(params.Position.x, params.ScreenSize.y - params.Position.y);
+
+	switch (params.AlignV)
+	{
+	case pvaCenter:
+		invScreenCoords.y -= params.FontSize.y + (params.Size.y - params.FontSize.y) / 2.0f;
+		break;
+	case pvaBegin:
+		invScreenCoords.y -= params.FontSize.y;
+		break;
+	case pvaEnd:
+		invScreenCoords.y -= params.Size.y;
+		break;
+	}
+
+	float2 digitCoord = (invFragPos - invScreenCoords) / params.FontSize;
+	float maxSymbols = floor(params.Size.x / params.FontSize.x);
+	switch (params.AlignH)
+	{
+	case pvaCenter:
+		digitCoord.x -= (maxSymbols - symbols + 1) / 2.0f;
+		break;
+	case pvaBegin:
+		break;
+	case pvaEnd:
+		digitCoord.x -= (maxSymbols - symbols + 1);
+		break;
+	}
+
+	return digitCoord;
+}
+
+
+GLOBAL_CONST uint PrintValueCharBitmap_space = 0x00000u;
+GLOBAL_CONST uint PrintValuecharBinmap_minus = 0x00700u;
+GLOBAL_CONST uint PrintValuecharBinmap_dot = 0x00002u;
+GLOBAL_CONST uint PrintValueCharBitmap_x = 0x00525u;
+GLOBAL_CONST uint PrintValuecharBinmap_b = 0x11757u;
+
+float4 PrintValueBinary(const uint value, const uint digits, const TPrintValueParams params)
+{
+	if (!PrintValueIsInside(params))
+		return broadcast4(0.0f);
+
+	float2 symbolCoord = PrintValueSymbolCoords(digits + 2, params);
+	float maxSymbols = floor(params.Size.x / params.FontSize.x);
+	if (symbolCoord.y < 0.0 || symbolCoord.y >= 1.0 ||
+		symbolCoord.x < 0.0 || symbolCoord.x >= maxSymbols + 2)
+		return params.Background;
+
+	int digitOffset = int(symbolCoord.x);
+	int digitIndex = (digits + 1) - digitOffset;
+	uint symbolBitmap = PrintValueCharBitmap_space;
+
+	if (digitOffset == 0)
+		symbolBitmap = PrintValueDigitBitmap(0);
+	else if (digitOffset == 1)
+		symbolBitmap = PrintValuecharBinmap_b;
+	else if (digitIndex >= 0)
+		symbolBitmap = PrintValueDigitBitmap((value >> digitIndex) & 0x1u);
+
+	return PrintValueRasterizeBitmap(symbolBitmap, symbolCoord) ? params.FontColor : params.Background;
+}
+
+float4 PrintValueHex(const uint value, const uint digits, const TPrintValueParams params)
+{
+	if (!PrintValueIsInside(params))
+		return broadcast4(0.0f);
+
+	float2 symbolCoord = PrintValueSymbolCoords(digits + 2, params);
+	float maxSymbols = floor(params.Size.x / params.FontSize.x);
+	if (symbolCoord.y < 0.0 || symbolCoord.y >= 1.0 ||
+		symbolCoord.x < 0.0 || symbolCoord.x >= maxSymbols + 2)
+		return params.Background;
+
+	int digitOffset = floor(symbolCoord.x);
+	int digitIndex = (digits + 1) - digitOffset;
+	uint symbolBitmap = PrintValueCharBitmap_space;
+
+	if (digitOffset == 0)
+		symbolBitmap = PrintValueDigitBitmap(0);
+	else if (digitOffset == 1)
+		symbolBitmap = PrintValueCharBitmap_x;
+	else if (digitIndex >= 0)
+		symbolBitmap = PrintValueDigitBitmap((value >> (digitIndex * 4)) & 0xFu);
+
+	return PrintValueRasterizeBitmap(symbolBitmap, symbolCoord) ? params.FontColor : params.Background;
+}
+
+// Smaller Number Printing - @P_Malin
+// Creative Commons CC0 1.0 Universal(CC - 0)
+// Based on https://www.shadertoy.com/view/4sBSWW
+// Disclaimer : The values printed may not be accurate!
+float4 PrintValueFloat(const float value, const uint decimal, const uint fractional, const TPrintValueParams params)
+{
+	if (!PrintValueIsInside(params))
+		return broadcast4(0.0f);
+
+	const bool showFractional = fractional > 0;
+	const float symbols = min(
+		floor(params.Size.x / params.FontSize.x),
+		decimal + fractional + showFractional + 1 /*minus*/
+	);
+
+	const float2 symbolCoord = PrintValueSymbolCoords(uint(symbols), params);
+	if (symbolCoord.y < 0.0 || symbolCoord.y >= 1.0 ||
+		symbolCoord.x < 0.0 || symbolCoord.x >= symbols)
+		return params.Background;
+
+	float log10Value = log2(abs(value)) / log2(10.0f);
+	float biggestIndex = max(floor(log10Value), 0.0f);
+	float digitIndex = decimal - floor(symbolCoord.x);
+	uint symbolBitmap = PrintValueCharBitmap_space;
+
+	if (digitIndex > biggestIndex)
+	{
+		if ((value < 0.0) && (digitIndex < (biggestIndex + 1.5f)))
+			symbolBitmap = PrintValuecharBinmap_minus;
+	}
+	else
+	{
+		if (digitIndex == -1.0)
+		{
+			symbolBitmap = PrintValuecharBinmap_dot;
+		}
+		else
+		{
+			float reducedRangeValue = value;
+			if (digitIndex < 0.0)
+			{
+				reducedRangeValue = frac(value);
+				digitIndex += 1.0;
+			}
+			float digitValue = abs(reducedRangeValue / (pow(10.0f, digitIndex)));
+			symbolBitmap = PrintValueDigitBitmap(int(floor(mod(digitValue, 10.0f))));
+		}
+	}
+
+	return PrintValueRasterizeBitmap(symbolBitmap, symbolCoord) ? params.FontColor : params.Background;
+}
+
+#endif // __PRINT_VALUE_FH

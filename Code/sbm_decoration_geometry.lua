@@ -4,6 +4,7 @@ local SBM = rawget(_G, "SuperBigMap")
 local Global = SBM.Engine.Global
 local Geometry = {}
 local mesh_cache, material_cache, entity_cache, override_cache = {}, {}, {}, {}
+local generated_meshes = {}
 local verified_poses, decoded_poses = {}, {}
 local preparing_poses = false
 -- Retain ownership after failed native removal, including across cache clears.
@@ -195,11 +196,83 @@ function Geometry.Decode(data, bounds, formats)
 		vertex_count=count,index_count=#geom.indices}
 end
 
+-- On the NDA debugging build the mod's ResourceManager view hides LoadToolResource,
+-- while the console environment still resolves the original resource table. Read
+-- the current build's meshes there; never substitute packaged or older geometry.
+function Geometry.ToolResources()
+	local resources=Global("ResourceManager")
+	if type(resources)=="table" and type(resources.LoadToolResource)=="function" then
+		return resources
+	end
+	local console=Global("g_ConsoleFENV")
+	local original=type(console)=="table" and console.ResourceManager
+	if type(original)=="table" and type(original.GetResourceID)=="function"
+		and type(original.LoadToolResource)=="function" then
+		return original
+	end
+	local darkness=SBM.UndergroundDarkness
+	local recovered=darkness and type(darkness.EngineResources)=="function"
+		and darkness.EngineResources()
+	if type(recovered)=="table" then return recovered end
+end
+
+-- Report which view supplies the mesh loader on this process.
+function Geometry.ToolResourcesRoute()
+	local resources=Geometry.ToolResources()
+	if not resources then return nil end
+	if resources==Global("ResourceManager") then return "direct" end
+	local console=Global("g_ConsoleFENV")
+	if type(console)=="table" and resources==console.ResourceManager then return "console" end
+	return "recovered"
+end
+
+function Geometry.CanReadSupportMeshes()
+	return Geometry.ToolResources()~=nil
+		and type(Global("GetRenderMeshProperties"))=="function"
+end
+
+-- How expanded-map rocks are seated in this process:
+--   "mesh"  every rock is seated and verified against its CPU mesh (PC builds that expose the
+--           mesh loader);
+--   "bbox"  no mesh loader (a console build may lack it, or the config forces it for testing):
+--           rocks are seated by RockGrounding from their bounding boxes and engine collision rays,
+--           the mesh-only steps are skipped (composition capture, the decor density top-up, the
+--           exact seating and its support census) and decorations scale uniformly;
+--   nil     neither: the expansion records a failure and the game stays vanilla.
+function Geometry.SeatingRoute()
+	local config=SBM.Config or {}
+	if config.ROCK_SEATING_MESHES~=false and Geometry.CanReadSupportMeshes() then return "mesh" end
+	if config.ROCK_SEATING_BOUNDING_BOX_FALLBACK==false then return nil end
+	return "bbox"
+end
+
+function Geometry.MeshSeating()
+	return Geometry.SeatingRoute()=="mesh"
+end
+
+-- The route a map is generated with, decided once when its expansion starts and kept on the map so
+-- every later step (and a later process finishing the underground) agrees.
+function Geometry.ChooseSeatingRoute(map)
+	if map.SuperBigMapSeatingRoute==nil then map.SuperBigMapSeatingRoute=Geometry.SeatingRoute() or false end
+	return map.SuperBigMapSeatingRoute or nil
+end
+
+function Geometry.BoundingBoxSeating(map)
+	return type(map)=="table" and map.SuperBigMapSeatingRoute=="bbox"
+end
+
+function Geometry.RegisterGeneratedMesh(mesh)
+	-- Temporary resources acquire an engine-assigned suffix before the extension.
+	local path = tostring(mesh):match("^TResRef%('([^']+)'%)$")
+	if not path then error("generated decoration mesh has no resource name") end
+	generated_meshes[path] = mesh
+end
+
 local function ReadMesh(path)
 	if mesh_cache[path] then return mesh_cache[path] end
 	local result={path=path,status="inconclusive"};mesh_cache[path]=result
-	local resources,properties=Global("ResourceManager"),Global("GetRenderMeshProperties")
-	if not resources or type(resources.LoadToolResource)~="function" or type(properties)~="function" then
+	local resources,properties=Geometry.ToolResources(),Global("GetRenderMeshProperties")
+	if not resources or type(properties)~="function" then
 		result.reason="read-only CPU mesh API unavailable";return result
 	end
 	local ok,err=pcall(function()
@@ -207,7 +280,7 @@ local function ReadMesh(path)
 		if not props or not props.Box then result.reason="native mesh bounds unavailable";return end
 		local lo,hi=props.Box:min(),props.Box:max()
 		local bounds={lo:x(),lo:y(),lo:z(),hi:x(),hi:y(),hi:z()}
-		local resource=resources.LoadToolResource(id)
+		local resource=generated_meshes[path] or resources.LoadToolResource(id)
 		if not resource then result.reason="CPU mesh resource unavailable";return end
 		local data=resource:AsAnyRef():get()
 		local decoded,why=Geometry.Decode(data,bounds,Global("const"))
@@ -492,17 +565,18 @@ function Geometry.Material(path)
 	if material_cache[path] then return material_cache[path] end
 	local result={complete=false,path=path};material_cache[path]=result
 	local ok,err=pcall(function()
-		local resources=Global("ResourceManager")
-		if not resources or type(resources.LoadToolResource)~="function" then result.reason="material API unavailable";return end
+		local resources=Geometry.ToolResources()
+		if not resources then result.reason="material API unavailable";return end
 		local resource=resources.LoadToolResource(resources.GetResourceID(path))
 		if not resource then result.reason="material resource unavailable";return end
 		local data=resource:AsAnyRef():get()
 		-- TerrainBakedDecal renders into terrain splat textures, not a freestanding
 		-- surface. Alpha/blending affect those textures, not physical support. Keep
 		-- this evidence distinct from opaque solid geometry.
+		local distortion_off=data and (data.Distortion==false or data.Distortion==nil)
 		if type(data)=="table" and data.SpecialType=="specialBakedDecal"
 			and data.VertexNoise=="noiseNone" and data.TerrainDistortedMode=="TerrainDistortedModeDisabled"
-			and tostring(data.Displacement)=="TResRef('')" and data.Distortion==false then
+			and tostring(data.Displacement)=="TResRef('')" and distortion_off then
 			result.render_kind="terrain texture projection"
 		end
 		-- Alpha cutouts, projection and vertex deformation change the rendered
@@ -511,7 +585,7 @@ function Geometry.Material(path)
 		if type(data)~="table" or data.BlendType~="blendNone" or data.AlphaTestValue~=0
 			or data.VertexNoise~="noiseNone" or data.SpecialType~="specialNone"
 			or data.TerrainDistortedMode~="TerrainDistortedModeDisabled"
-			or tostring(data.Displacement)~="TResRef('')" or data.Distortion~=false
+			or tostring(data.Displacement)~="TResRef('')" or not distortion_off
 			or data.ViewDependentOpacity~=0 or data.Terrain~=false then
 			result.reason="material rendering coverage requires a separate decoder";return
 		end

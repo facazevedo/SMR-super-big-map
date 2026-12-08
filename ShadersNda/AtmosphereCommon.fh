@@ -1,0 +1,296 @@
+#ifndef __ATMOSPHERE_MESH_COMMON_FH
+#define __ATMOSPHERE_MESH_COMMON_FH
+
+#include "AtmosphereDefinitions.h"
+#include "Bindless.fh"
+
+// - ro: ray origin
+// - rd: normalized ray direction
+// - so: sphere center
+// - sr: sphere radius
+// - Returns distance from ro to first intersecion with sphere,
+//   or -1.0 if no intersection.
+float RaySphereIntersectNearest(float3 r0, float3 rd, float3 s0, float sR)
+{
+	float a = dot(rd, rd);
+	float3 s0_r0 = r0 - s0;
+	float b = 2.0f * dot(rd, s0_r0);
+	float c = dot(s0_r0, s0_r0) - (sR * sR);
+
+	float delta = b * b - 4.0f * a * c;
+	if (delta < 0.0f || a == 0.0f)
+		return -1.0f;
+	
+	float sol0 = (-b - sqrt(delta)) / (2.0f * a);
+	float sol1 = (-b + sqrt(delta)) / (2.0f * a);
+
+	if (sol0 < 0.0f && sol1 < 0.0f)
+		return -1.0f;
+	if (sol0 < 0.0f)
+		return max(0.0f, sol1);
+	else if (sol1 < 0.0f)
+		return max(0.0f, sol0);
+	return max(0.0f, min(sol0, sol1));
+}
+
+// We should precompute those terms from resolutions (Or set resolution as #defined constants)
+float fromUnitToSubUvs(float u, float resolution) {
+	return (u + 0.5f / resolution) * (resolution / (resolution + 1.0f));
+}
+float fromSubUvsToUnit(float u, float resolution) {
+	return (u - 0.5f / resolution) * (resolution / (resolution - 1.0f));
+}
+
+float2 fromUnitToSubUvs(float2 uv, float2 resolution) {
+	return float2(fromUnitToSubUvs(uv.x, resolution.x), fromUnitToSubUvs(uv.y, resolution.y));
+}
+float2 fromSubUvsToUnit(float2 uv, float2 resolution) {
+	return float2(fromSubUvsToUnit(uv.x, resolution.x), fromSubUvsToUnit(uv.y, resolution.y));
+}
+
+// Transmittance LUT function parameterisation from Bruneton 2017 https://github.com/ebruneton/precomputed_atmospheric_scattering
+// uv in [0,1]
+// viewZenithCosAngle in [-1,1]
+// viewHeight in [PlanetRadius, AtmosphereRadius]
+
+void UVsToTransmittanceLUTRMu(out float viewHeight, out float viewZenithCosAngle, in float2 uv)
+{
+	float x_mu = uv.x;
+	float x_r = uv.y;
+
+	// For two concentric circles H is the distance between the intersection point of
+	// the inner circle's tangent line and the outer circle.
+	// Those two points and the center of the circles form a right angle triangle.
+	// Using the pythagorean theorem we get the following formula:
+	float H = sqrt(AtmosphereRadius * AtmosphereRadius - PlanetRadius * PlanetRadius);
+	float rho = H * x_r;
+
+	// sqrt(t^2 * (Rt^2 - Rb^2) + Rb^2) which maps [0,1] -> [Rb,Rt] with more values closer to Rb
+	// It is derived by rearranging sqrt((x^2 - Rb^2) / (Rt^2 - Rb^2)) = t which maps [Rb,Rt] -> [0,1]
+	viewHeight = sqrt(rho * rho + PlanetRadius * PlanetRadius);
+
+	// Note rho is the distance from a point 'p' at a distance viewHeight from a circle's center
+	// to the intersection point with a circle tangent line which goes through 'p'.
+	// This again is because of pythagorean theorem on the right angle triangle formed by
+	// circle's center, tangent intersection and 'p'.
+
+	float d_min = AtmosphereRadius - viewHeight;
+	float d_max = rho + H;
+	float d = d_min + x_mu * (d_max - d_min);
+
+	// Note (H * H - rho * rho - d * d) / (2.0 * viewHeight * d) is expanded from:
+	// (Rt^2 - viewHeight^2 - d^2) / (2.0 * viewHeight * d) which is a formula for viewZenithCosAngle
+	// derived from the formula for distance to top of atmosphere from point defined using r and mu.
+	viewZenithCosAngle = d == 0.0 ? 1.0f : (H * H - rho * rho - d * d) / (2.0 * viewHeight * d);
+	viewZenithCosAngle = clamp(viewZenithCosAngle, -1.0, 1.0);
+}
+
+float2 LutTransmittanceParamsToUv(in float viewHeight, in float viewZenithCosAngle)
+{
+	float H = sqrt(max(0.0f, AtmosphereRadius * AtmosphereRadius - PlanetRadius * PlanetRadius));
+	float rho = sqrt(max(0.0f, viewHeight * viewHeight - PlanetRadius * PlanetRadius));
+
+	float discriminant = viewHeight * viewHeight * (viewZenithCosAngle * viewZenithCosAngle - 1.0) + AtmosphereRadius * AtmosphereRadius;
+	float d = max(0.0, (-viewHeight * viewZenithCosAngle + sqrt(discriminant))); // Distance to atmosphere boundary
+
+	float d_min = AtmosphereRadius - viewHeight;
+	float d_max = rho + H;
+	float x_mu = (d - d_min) / (d_max - d_min);
+	float x_r = rho / H;
+
+	return float2(x_mu, x_r);
+	// return float2(fromUnitToSubUvs(uv.x, TRANSMITTANCE_TEXTURE_WIDTH), fromUnitToSubUvs(uv.y, TRANSMITTANCE_TEXTURE_HEIGHT)); // No real impact so off
+}
+
+float2 SkyViewLutParamsToUv(in bool intersectGround, in float viewZenithCosAngle, in float lightViewAzimuth, in float viewHeight)
+{
+	const float Vhorizon = sqrt(viewHeight * viewHeight - PlanetRadius * PlanetRadius);
+	const float cosBeta = Vhorizon / viewHeight;				// GroundToHorizonCos
+	const float beta = acos(cosBeta);
+	const float zenithHorizonAngle = PI - beta;
+
+	float2 uv;
+	if (!intersectGround)
+	{
+		float coord = acos(viewZenithCosAngle) / zenithHorizonAngle;
+#if defined(NONLINEARSKYVIEWLUT)
+		coord = 1.0 - coord;
+		coord = sqrt(coord);
+		coord = 1.0 - coord;
+#endif
+		uv.y = coord * 0.5f;
+	}
+	else
+	{
+		float coord = (acos(viewZenithCosAngle) - zenithHorizonAngle) / beta;
+#if defined(NONLINEARSKYVIEWLUT)
+		coord = sqrt(coord);
+#endif
+		uv.y = coord * 0.5f + 0.5f;
+	}
+
+	{
+		float coord = sign(lightViewAzimuth) * sqrt(abs(lightViewAzimuth) / PI);
+		uv.x = coord * 0.5f + 0.5f;
+	}
+
+	// Constrain uvs to valid sub texel range (avoid zenith derivative issue making LUT usage visible)
+	return fromUnitToSubUvs(uv, float2(192.0f, 108.0f));
+}
+
+#define AP_SLICE_COUNT 32.0f
+#define AP_KM_PER_SLICE 10.0f
+
+float AerialPerspectiveDepthToSlice(float depth) {
+	return depth * rcp(AP_KM_PER_SLICE);
+}
+float AerialPerspectiveSliceToDepth(float slice) {
+	return slice * AP_KM_PER_SLICE;
+}
+
+struct TAerialPerspective
+{
+	float3 Extinction;
+	float3 Scattering;
+};
+
+float3 GetAerialPerspectiveExtinction(
+	uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) ExtinctionLUT,
+	uniform DECL_SAMPLER(SAMPLER, LinearClampSampler),
+	float linearDepth, float3 worldDir)
+{
+	linearDepth = linearDepth * PlanetScaleRcp;
+	const float3 worldPos = EyePosPlanet;
+	const float viewHeight = length(worldPos);
+	const float3 zenithVector = worldPos / viewHeight;
+	float viewZenithCosAngle = dot(worldDir, zenithVector);
+	return tex2DLod(ExtinctionLUT, float2(linearDepth / (FrustumFarZ * PlanetScaleRcp), (viewZenithCosAngle + 1.0f) * 0.5f), 0, LinearClampSampler);
+}
+
+float3 GetAerialPerspectiveScattering(
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) ScatteringLUT,
+	uniform DECL_SAMPLER(SAMPLER, LinearClampSampler),
+	float2 screen, float linearDepth)
+{
+	linearDepth = linearDepth * PlanetScaleRcp;
+
+	float w = sqrt(AerialPerspectiveDepthToSlice(linearDepth) / AP_SLICE_COUNT);	// squared distribution
+
+	const float firstSliceW = 0.5f / AP_SLICE_COUNT;
+	const float Weight = saturate(w / firstSliceW);
+	w = max(w, firstSliceW);
+
+	return Weight * tex3DLod(ScatteringLUT, float3(screen, w), 0, LinearClampSampler);
+}
+
+float3 AerialPerspectiveShadowRatio(float3 shadowedInScatter, float3 unshadowedInScatter)
+{
+	return shadowedInScatter / max(unshadowedInScatter, broadcast3(1e-6f));
+}
+
+TAerialPerspective GetAerialPerspective(
+	uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) ExtinctionLUT,
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) ScatteringLUT,
+	uniform DECL_SAMPLER(SAMPLER, LinearClampSampler),
+	float2 screen, float linearDepth, float3 worldDir)
+{
+	TAerialPerspective result;
+	result.Extinction = GetAerialPerspectiveExtinction(
+		TEXTURE_ARG(ExtinctionLUT), LinearClampSampler,
+		linearDepth, worldDir
+	);
+	result.Scattering = GetAerialPerspectiveScattering(
+		TEXTURE_ARG(ScatteringLUT), LinearClampSampler,
+		screen, linearDepth
+	);
+	return result;
+}
+
+TAerialPerspective GetAerialPerspective(
+	uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) ExtinctionLUT,
+	uniform RESOURCE_TYPE(TEXTURE_3D, FLOAT3_FMT) ScatteringLUT,
+	uniform DECL_SAMPLER(SAMPLER, LinearClampSampler),
+	float4 projectedPosition, float3 worldDir)
+{
+	const float linearDepth = LinearizeDepth(projectedPosition.z / projectedPosition.w);
+	const float2 screen = ProjectionToTexCoords(projectedPosition.xy / projectedPosition.w);
+
+	return GetAerialPerspective(
+		TEXTURE_ARG(ExtinctionLUT), TEXTURE_ARG(ScatteringLUT), LinearClampSampler,
+		screen, linearDepth, worldDir
+	);
+}
+
+float3 GetPlanetPos(float3 wpos)
+{
+	return EyePosPlanet + (wpos - EyePosWorld) * PlanetScaleRcp;
+}
+
+RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) GetTransmittanceLUT() 
+{
+	return GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) >(TransmittanceLUTHandle);
+}
+
+float3 GetTransmittance(
+	uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) TransmittanceLUT,
+	uniform DECL_SAMPLER(SAMPLER, LinearClampSampler),
+	float3 posOnPlanet, float3 direction, bool intersectPlanet = false)
+{
+	BRANCH
+	if (intersectPlanet && RaySphereIntersectNearest(posOnPlanet, direction, broadcast3(0.0f), PlanetRadius) >= 0.0f)
+		return broadcast3(0.0f);
+
+	const float altitude = length(posOnPlanet);
+	const float3 zenithVector = posOnPlanet / altitude;
+	const float zenithCosAngle = dot(direction, zenithVector);
+	const float2 uv = LutTransmittanceParamsToUv(altitude, zenithCosAngle);
+	return tex2DLod(TransmittanceLUT, uv, 0, LinearClampSampler);
+}
+
+float3 GetTransmittance(
+	uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) TransmittanceLUT,
+	uniform DECL_SAMPLER(SAMPLER, LinearClampSampler),
+	float3 posOnPlanet, bool intersectPlanet = false)
+{
+	return GetTransmittance(
+		TEXTURE_ARG(TransmittanceLUT), LinearClampSampler,
+		posOnPlanet, -AtmosphereLightDirWorld, intersectPlanet
+	);
+}
+
+float3 GetTransmittance(
+	float3 posOnPlanet, float3 direction = -AtmosphereLightDirWorld, bool intersectPlanet = false)
+{
+	return GetTransmittance(
+		TEXTURE_ARG(GetTransmittanceLUT()), LinearClampPS,
+		posOnPlanet, direction, intersectPlanet
+	);
+}
+
+RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) GetSkyViewLUT()
+{
+	return GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) >(SkyViewLUTHandle);
+}
+
+float3 GetSkyView(
+	uniform RESOURCE_TYPE(TEXTURE_2D, FLOAT3_FMT) SkyViewLUT,
+	uniform DECL_SAMPLER(SAMPLER, LinearClampSampler),
+	float3 posOnPlanet, float3 worldDir)
+{
+	const float altitude = length(posOnPlanet);
+	const float3 zenithVector = posOnPlanet / altitude;
+	const float viewZenithCosAngle = dot(worldDir, zenithVector);
+
+	const float3 sideVector = normalize(cross(zenithVector, worldDir));		// assumes non parallel vectors
+	const float3 forwardVector = normalize(cross(sideVector, zenithVector));	// aligns toward the sun light but perpendicular to up vector
+	const float lightViewAzimuth = atan2(
+		-dot(-AtmosphereLightDirWorld, sideVector),
+		dot(-AtmosphereLightDirWorld, forwardVector)
+	);
+
+	const bool isIntersectingGround = RaySphereIntersectNearest(posOnPlanet, worldDir, broadcast3(0.0f), PlanetRadius) >= 0.0f;
+	const float2 uv = SkyViewLutParamsToUv(isIntersectingGround, viewZenithCosAngle, lightViewAzimuth, altitude);
+	return tex2DLod(SkyViewLUT, uv, 0, LinearClampPS);
+}
+
+#endif // __ATMOSPHERE_MESH_COMMON_FH

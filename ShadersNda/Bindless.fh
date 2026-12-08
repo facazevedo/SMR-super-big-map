@@ -1,0 +1,162 @@
+#ifndef __BINDLESS_FH
+#define __BINDLESS_FH
+
+#ifndef regBindlessMaterialMaps
+	#define regBindlessMaterialMaps 254
+#endif
+
+#ifndef regBindlessMaterialMeta
+	#define regBindlessMaterialMeta 253
+#endif
+
+DefineResourceDescriptorHeap(MaterialMaps, regBindlessMaterialMaps);
+
+BEGIN_CBUFFER(BindlessMetadata, regBindlessMaterialMeta)
+	DECL_UNIFORM(uint, MaxHandleIndex)
+	DECL_UNIFORM(uint, CheckHandles)
+	DECL_UNIFORM(uint, BM_Pad02)
+	DECL_UNIFORM(uint, BM_Pad03)
+	DECL_UNIFORM_ARR(uint4, Generations, 1024)
+END_CBUFFER
+
+struct BindlessDescriptor
+{
+	uint handle;
+};
+
+bool IsEmptyBindlessHandle(uint handle)
+{
+	return handle == 0u;
+}
+
+template <typename Resource> 
+Resource GetBindlessResourceRaw(uint handle)
+{
+	//WARN! Do not rewrite with early exit, as the compiler gets confused and stops respecting NonUniformity of 'index'
+
+	uint index = handle & 0xFFFFFFu;
+	#if defined(BINDLESS_VALIDATE)
+		// Guards entire row fetch (and some bitwise logic) which with divergent handles could be more bandwidth that you expect.
+		BRANCH
+		if (CheckHandles)
+		{
+			if (index > MaxHandleIndex)
+			{
+				index = 0u;
+			}
+
+			uint handle_generation = handle >> 24u;
+
+			uint rowIndex = index / 16u;
+			uint colIndex = index % 16u;
+			uint4 row = Generations[rowIndex];
+			uint generation = (row[colIndex / 4u] >> (8u * (colIndex % 4u))) & 0xFFu;
+			if (handle_generation != generation)
+			{
+				index = 0u;
+			}
+		}
+	#endif
+	return Resource(IndexResourceDescriptorHeapNonUniform(MaterialMaps, index));
+}
+
+template <typename Resource> 
+Resource GetBindlessUniformResourceRaw(uniform uint handle)
+{
+	//WARN! Do not rewrite with early exit, as the compiler gets confused and stops respecting NonUniformity of 'index'
+
+	uint index = handle & 0xFFFFFFu;
+	#if defined(BINDLESS_VALIDATE)
+		// Guards entire row fetch (and some bitwise logic) which with divergent handles could be more bandwidth that you expect.
+		BRANCH
+		if (CheckHandles)
+		{
+			if (index > MaxHandleIndex)
+			{
+				index = 0u;
+			}
+
+			uint handle_generation = handle >> 24u;
+
+			uint rowIndex = index / 16u;
+			uint colIndex = index % 16u;
+			uint4 row = Generations[rowIndex];
+			uint generation = (row[colIndex / 4u] >> (8u * (colIndex % 4u))) & 0xFFu;
+			if (handle_generation != generation)
+			{
+				index = 0u;
+			}
+		}
+	#endif
+
+	return Resource(IndexResourceDescriptorHeapUniform(MaterialMaps, index));
+}
+
+template <typename Resource>
+Resource GetBindlessResource(BindlessDescriptor handle)
+{
+	return GetBindlessResourceRaw<Resource>(handle.handle);
+}
+
+template <typename Resource>
+Resource GetBindlessUniformResource(uniform BindlessDescriptor handle)
+{
+	return GetBindlessUniformResourceRaw<Resource>(handle.handle);
+}
+
+bool IsEmptyBindlessHandle(uniform BindlessDescriptor handle)
+{
+	return IsEmptyBindlessHandle(handle.handle);
+}
+
+Texture2D<float4> GetBindlessTexture(uint handle)
+{
+	return GetBindlessResourceRaw< Texture2D<float4> >(handle);
+}
+
+Texture2D<float4> GetBindlessUniformTexture(uniform uint handle)
+{
+	return GetBindlessUniformResourceRaw< Texture2D<float4> >(handle);
+}
+
+Texture2D<float4> GetBindlessTexture(BindlessDescriptor handle)
+{
+	return GetBindlessResource< Texture2D<float4> >(handle);
+}
+
+Texture2D<float4> GetBindlessUniformTexture(uniform BindlessDescriptor handle)
+{
+	return GetBindlessUniformResource< Texture2D<float4> >(handle);
+}
+
+TextureCube<float3> GetBindlessUniformCubemap(uniform BindlessDescriptor handle)
+{
+	return GetBindlessUniformResourceRaw< TextureCube<float3> >(handle.handle);
+}
+
+struct BindlessResourceArrayData {
+	uint ResourceSize, NumHandles;
+	uint4 Handles[256 / 4];
+
+	template <typename Resource>
+	Resource GetResource(uint offset) {
+		uint handleIndex = min(offset / ResourceSize, NumHandles - 1);
+		BindlessDescriptor handle;
+		handle.handle = Handles[handleIndex / 4][handleIndex % 4];
+		return GetBindlessResource<Resource>(handle);
+	}
+
+	template <typename Resource>
+	Resource GetUniformResource(uniform uint offset) {
+		uint handleIndex = min(offset / ResourceSize, NumHandles - 1);
+		BindlessDescriptor handle;
+		handle.handle = Handles[handleIndex / 4][handleIndex % 4];
+		return GetBindlessUniformResource<Resource>(handle);
+	}
+
+	uint GetOffsetInResource(uint offset) {
+		return offset % ResourceSize;
+	}
+};
+
+#endif // __BINDLESS_FH

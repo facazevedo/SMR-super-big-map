@@ -57,6 +57,13 @@ end
 local function SetStartArmed(value, source)
 	State.pregame_expand_start_armed = value == true
 	SetCurrentParamsArmed(State.pregame_expand_start_armed)
+	if State.pregame_expand_start_armed and SuperBigMap.AxisScale then
+		SuperBigMap.AxisScale.StartExpandedColony()
+	end
+	-- A new expanded colony starts at the Max Zoom Level chosen outside a map.
+	if State.pregame_expand_start_armed and SuperBigMap.ZoomOption then
+		SuperBigMap.ZoomOption.StartExpandedColony()
+	end
 	return State.pregame_expand_start_armed
 end
 
@@ -109,8 +116,15 @@ local function ResetForVanillaSession(source, dialog)
 	end
 end
 
+-- The action shows plain strings (ActionTranslate = false), in the player's language.
+local function LocalText(key, english)
+	local L = SuperBigMap.Localization
+	if type(L) == "table" and type(L.Text) == "function" then return L.Text(key) end
+	return english
+end
+
 local function ExpandActionName()
-	return "EXPAND MAP"
+	return LocalText("expand_map", "EXPAND MAP")
 end
 
 local function UpdateExpandActionLabel(action)
@@ -658,7 +672,7 @@ local function InstallLandingDialogAction(dialog)
 			UpdateExpandActionLabel(action)
 			ApplyExpandUnderline(host or dialog)
 		end,
-		RolloverText = "Generate this new game as a stretch-expanded 20 x 20 Super Big Map.",
+		RolloverText = LocalText("expand_rollover", "Generate this new game as a stretch-expanded 20 x 20 Super Big Map."),
 	}, dialog, dialog.context)
 
 	dialog.SuperBigMapExpandActionInstalled = true

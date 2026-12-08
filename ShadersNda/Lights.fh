@@ -1,0 +1,456 @@
+#ifndef __LIGHTS_FH
+#define __LIGHTS_FH
+
+#include "Shadow.fh"
+#include "LightShadow.fh"
+
+#if defined(regLightsCB)
+	#define HAS_LIGHTS_DATA
+#endif
+
+#include "LightsData.h"
+
+#define MIN_LIGHT_DISTANCE_SQUARED 0.1
+#define INTENSITY_EQUIVALENCE_DISTANCE 5 // at this much meters, quadratic & linear shapes have the same intensity.
+#define INTENSITY_MULTIPLIER (1.0 / pow(10.0 / 255.0, 2.2)) // At INTENSITY_EQUIVALENCE_DISTANCE, 100 intensitiy selected from the editor, we have 100% of the light.
+
+GLOBAL_CONST uint ClusterIndexTextureWidth = 4096;
+
+uint ClusterIndexFetch(uniform RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) indexTexture, uint index)
+{
+	return tex2DFetch(indexTexture, int2(index % ClusterIndexTextureWidth, index / ClusterIndexTextureWidth)).x;
+}
+
+float3 TemperaturePaletteColor(float value)
+{
+	const float3 Palette[6] =
+	{
+		float3(0.0f, 0.0f, 0.0f),
+		float3(0.0f, 0.0f, 1.0f),
+		float3(0.0f, 1.0f, 0.0f),
+		float3(1.0f, 1.0f, 0.0f),
+		float3(1.0f, 0.0f, 0.0f),
+		float3(1.0f, 1.0f, 1.0f) // overflow
+	};
+	float v5 = value * 5.0f;
+	int c0 = min(int(floor(v5)), 4);
+	int c1 = min(c0 + 1, 4);
+	float f = frac(v5);
+	return value > 1.0f ? Palette[5] : lerp(Palette[c0], Palette[c1], f);
+}
+
+float3 ClusterPosDebug(uint cluster_z, float2 screen, float2 rt_params, float3 cluster_slices)
+{
+	float  outside = float(cluster_z >= uint(cluster_slices.z));
+	float  middle = float(cluster_z == uint(cluster_slices.z / 2.0f));
+	float3 cluster_slice = float3(outside + float(cluster_z) / 255.0, (cluster_z % 2) *  int(outside < 1.0), middle);
+	float  grid_width = 2.0;
+	float  is_grid_x = float(mod(screen.x, (1.0 / cluster_slices.x)) <= (grid_width * rt_params.x));
+	float  is_grid_y = float(mod(screen.y, (1.0 / cluster_slices.y)) <= (grid_width  *rt_params.y));
+	float is_grid = is_grid_x + is_grid_y;
+	float3 cluster_tile = float3(is_grid, is_grid, is_grid);
+	return cluster_slice + cluster_tile;
+}
+
+void RadialLightIlluminance(inout float NoL, inout float attenuation, float light_radius, float light_dist_sqr)
+{
+	// alpha is the angle between L and the tangent to the sphere	
+	float sin_alpha_sqr = saturate(Square(light_radius) / light_dist_sqr);
+	float sin_alpha = sqrt(sin_alpha_sqr);
+
+	// if below horizon
+	if (NoL < sin_alpha)
+	{
+#if 0
+		// Accurate sphere illuminance
+		float cos_beta = NoL;
+		float sin_beta = sqrt(1 - cos_beta * cos_beta);
+		float tan_beta = sin_beta / cos_beta;
+
+		float x = sqrt(1 / sin_alpha_sqr - 1);
+		float y = -x / tan_beta;
+		float z = sin_beta * sqrt(1 - y*y);
+
+		attenuation = sin_alpha_sqr * (NoL * acos(y) - x * z) + atan2(z, x);
+		attenuation /= PI * Square(light_radius);
+		NoL = 1;
+#else
+		// Hermite spline approximation
+		NoL = max(NoL, -sin_alpha);
+		NoL = Square(sin_alpha + NoL) / (4 * sin_alpha);
+#endif
+	}
+}
+
+// With increasing roughness (a = r^2) the specular lobe gets shifted from R
+// in the "off-specular peak" direction towards the N
+void AdjustSpecularLobeDir(inout float3 R, float3 N, float a)
+{
+	R = lerp(N, R, (1 - a) * (sqrt(1 - a) + a));
+	R = normalize(R);
+}
+
+// UE4 like energy conservation factor for the specular due to the substitution of L with
+// the vector to the MRP (closest) point on the light's sphere
+void ComputeMRPDirAndEnergyFactor(inout float2 factor, inout float3 L, float3 nnL, float3 R, float light_radius, float light_inv_dist, float a)
+{
+	float sphere_angle = saturate(light_radius * light_inv_dist);
+	factor[1] *= Square(a / saturate(a + 0.5 * sphere_angle));
+	// diffuse factor[0] is always 1.0 because
+	// Diffuse BRDF does not consider roughness and does not use MRP-modified L
+
+	// closest point on the light sphere to the R ray
+	float3 closest_R = dot(nnL, R) * R;   // closest point on R to the light sphere
+	float3 center_to_R = closest_R - nnL; // vector from light center to the closest pt on R
+	light_radius = min(light_radius, length(center_to_R) * 0.99f);
+	float3 center_to_MRP = center_to_R * saturate(light_radius * rsqrt(dot(center_to_R, center_to_R)));
+	float3 new_L = nnL + center_to_MRP;
+
+	L = normalize(new_L);
+}
+
+int3 GetClusterPos(float linear_depth, float2 screen_pos, float2 cluster_params, float3 cluster_slices)
+{
+	int3   cluster;
+	float  log_depth = log2(linear_depth);
+	cluster.xy = int2(screen_pos * int2(cluster_slices.x, cluster_slices.y)); // screen tile
+	cluster.z = max(int(log_depth * cluster_params.x + cluster_params.y), 0); // cluster depth slice
+	return cluster;
+}
+
+float SpotAttenuation(float3 L, float3 Dir, float angleScale, float angleOffset)
+{
+	float attenuation = 1.0;
+	if (angleScale > 0)
+	{
+		float LoDir = dot(L, Dir);
+		attenuation = Square(saturate(LoDir*angleScale + angleOffset));
+	}
+	return attenuation;
+}
+
+float3 AdjustNormalsToTranslucency(MaterialData data, float3 V, float3 L, inout float3 R)
+{
+	if (data.is_translucent)
+	{
+		if (dot(data.normal, L) < 0.0f)
+			data.normal = -data.normal;
+		data.normal = normalize(data.normal + L / 5.0f);
+		R = reflect(V, data.normal);
+	}
+	return data.normal;
+}
+#if defined(HAS_LIGHTS_DATA)
+
+bool HandleSingleClusterVolumeBox(uint index, float3 wpos)
+{
+	float3 min_bounding_box = LightVolumes[index].boxMin;
+	float3 max_bounding_box = LightVolumes[index].boxMax;
+	float3 is_inside = step(min_bounding_box, wpos) * step(wpos, max_bounding_box);
+	return is_inside.x * is_inside.y * is_inside.z > 0.0f;
+}
+
+bool HandleClusterVolume(uint index, float3 wpos)
+{
+	uint start_volume_idx = LightVolumes[index].special_params;
+	while(true)
+	{
+		bool is_inside = HandleSingleClusterVolumeBox(index, wpos);
+		if (is_inside)
+			return true;
+	
+		++index;
+		if (index >= LightVolumeCount)
+			return false;
+
+		uint volume_idx = LightVolumes[index].special_params;
+		if (((volume_idx ^ start_volume_idx) & 0xFFFF0000) != 0)
+		{
+			return false;
+		}
+	}
+	return false;
+}
+
+
+float ComputeIsExterior(float3 wpos, int3 cluster,
+	uniform RESOURCE_TYPE(TEXTURE_3D, UINT2_FMT) lightsCluster,
+	uniform RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) lightsIndex)
+{
+	uint2 cluster_data = tex3DFetch(lightsCluster, cluster).xy;
+	uint  light_index = cluster_data.x;
+	uint  volume_lights = cluster_data.y >> 20;
+
+	float is_exterior = 1.0f;
+	for (uint i = 0; i < volume_lights; ++i)
+	{
+		uint light_params_index = ClusterIndexFetch(lightsIndex, light_index);
+		light_index++;
+		is_exterior *= 1.0f - float(HandleSingleClusterVolumeBox(light_params_index, wpos));
+	}
+
+	return is_exterior;
+}
+
+#if defined(__BINDLESS_FH)
+float ComputeIsExterior(float3 wpos, int3 cluster)
+{
+	RESOURCE_TYPE(TEXTURE_3D, UINT2_FMT) lightsCluster = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, UINT2_FMT) >(LightsCluster);
+	RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) lightsIndex = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) >(LightsIndex);
+	return ComputeIsExterior(wpos, cluster, lightsCluster, lightsIndex);
+}
+#endif
+
+#endif
+
+#if defined(__SHADING_FH)
+float3 ComputeDirectionalLight(float3 wpos, float3 color, float intensity, float3 D, float3 V, float3 R, MaterialData data)
+{
+	float3 lighting = float3(0.0, 0.0, 0.0);
+	
+	float3 N = AdjustNormalsToTranslucency(data, V, D, R);
+	float  NoL = saturate(dot(N, D));
+	lighting = color * NoL * StandardShading(N, V, D, data, float2(1.0, 1.0));
+
+	return lighting * intensity;
+}
+
+void ApplyThreePointLighting(in MaterialData material_data, inout FragmentData fragment_data)
+{
+	if ((EnabledFeatures & THREE_POINT_LIGHTING_ENABLED) != 0 && material_data.is_three_point_lighted)
+	{
+		#define MAX_INTENSITY 5.0f
+
+		float3 R = -fragment_data.view;
+		float3 RV = reflect(fragment_data.view, material_data.normal);
+		float3 wpos = fragment_data.wpos;
+
+		float3 three_point_lighting = float3(0.0f, 0.0f, 0.0f);
+		three_point_lighting += ComputeDirectionalLight(
+			wpos, UnpackBGRA(KeyLightColor).xyz, UnpackBGRA_A(KeyLightColor) * MAX_INTENSITY, KeyLightDirection, R, RV, material_data
+		);
+		three_point_lighting += ComputeDirectionalLight(
+			wpos, UnpackBGRA(FillLightColor).xyz, UnpackBGRA_A(FillLightColor) * MAX_INTENSITY, FillLightDirection, R, RV, material_data
+		);
+		three_point_lighting += ComputeDirectionalLight(
+			wpos, UnpackBGRA(BackLightColor).xyz, UnpackBGRA_A(BackLightColor) * MAX_INTENSITY, BackLightDirection, R, RV, material_data
+		);
+
+		fragment_data.lights += three_point_lighting;
+	}
+}
+#endif
+
+#if defined(HAS_LIGHTS_DATA)
+float ComputePointLightAttenuation(const in TLightParams lightParams, float3 wpos, float3 nnL, float light_dist_sqr, float light_inv_dist, float3 L)
+{
+	// Inverse square law, artificial fade out at attenuation radius distance and spot attenuation	
+	float  inv_sqr_law = rcp(light_dist_sqr + MIN_LIGHT_DISTANCE_SQUARED);
+	
+#if defined(PROJ_QUADRANTIC_LIGHT_FORMULA)
+	float  distance_attenuation = inv_sqr_law;
+#else
+	float light_attenuation_square_shape = lightParams.GetAttenuationSquareShape();
+	float  distance_attenuation = lightParams.GetAttenuationConstant() + 
+		(1 - light_attenuation_square_shape) * light_inv_dist * INTENSITY_EQUIVALENCE_DISTANCE +
+		(    light_attenuation_square_shape) * inv_sqr_law    * INTENSITY_EQUIVALENCE_DISTANCE * INTENSITY_EQUIVALENCE_DISTANCE;
+#endif
+	
+	float  fade_radius_mask = Square(saturate(1 - Square(light_dist_sqr * Square(lightParams.AttenuationRadiusInv))));
+	float  spot_attenuation = SpotAttenuation(L, lightParams.Direction, lightParams.SpotAttenuation.x, lightParams.SpotAttenuation.y);
+	float  attenuation = distance_attenuation * fade_radius_mask * spot_attenuation;
+
+#if !defined(PROJ_QUADRANTIC_LIGHT_FORMULA)
+	attenuation *= INTENSITY_MULTIPLIER;
+#endif
+
+	// clip plane cut off
+	attenuation *= float(dot(nnL, lightParams.Direction) < lightParams.ClipDistance);
+	uint volumeIndex = lightParams.GetVolumeIndex();
+	if (volumeIndex != 0xFFFF)
+		attenuation *= float(HandleClusterVolume(volumeIndex, wpos));
+
+	return attenuation;
+}
+
+#if defined(__SHADING_FH)
+float SampleVolumetricLightShadow(const in TLightParams lightParams, float3 wpos)
+{
+	if (!lightParams.GetHasShadowMap() || lightParams.GetLightShadowIndex() >= LightsVolumetricShadowCount)
+		return 1.0f;
+
+	RESOURCE_TYPE(TEXTURE_3D, UNORM_FMT) volumetricShadowmap = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, UNORM_FMT) >(LightsVolumetricShadowmap);
+	const float3 uvw = lightParams.GetVolumetricShadowUVW(wpos, float3(tex3DSize(volumetricShadowmap).xyz));
+	return tex3DLod(volumetricShadowmap, uvw, 0, TrilinearClampPS);
+}
+
+float3 ComputeRadialAreaLight(const in TLightParams lightParams, float3 wpos,
+	float3 R, float3 V, MaterialData data, bool sample_shadow, inout int dbg_lit)
+{
+	float3 nnL = (lightParams.Position - wpos);
+	float  light_dist_sqr = dot(nnL, nnL);
+	float  light_inv_dist = rsqrt(light_dist_sqr + MIN_LIGHT_DISTANCE_SQUARED);
+	float3 L = nnL * light_inv_dist;
+	
+	float attenuation = ComputePointLightAttenuation(
+		lightParams, wpos, nnL, light_dist_sqr, light_inv_dist, L
+	);
+
+	float3 lighting = float3(0.0, 0.0, 0.0);
+	BRANCH
+	if (attenuation > 0.0)
+	{
+		float3 N = AdjustNormalsToTranslucency(data, V, L, R);
+		float  NoL = saturate(dot(N, L));
+
+		float2 energy_factors = float2(1.0, 1.0);
+#ifdef FORCE_DS_LIGHTS_SPECULAR
+		energy_factors.x = 0.0;
+#endif
+#ifdef FORCE_DS_LIGHTS_DIFFUSE
+		energy_factors.y = 0.0;
+#endif		
+		//----- area lights ------		
+		{
+			NoL = dot(N, L); // unclamped
+			RadialLightIlluminance(NoL, attenuation, lightParams.SourceRadius, light_dist_sqr);
+
+			float a = Square(data.roughness);
+			AdjustSpecularLobeDir(R, N, a);
+
+			ComputeMRPDirAndEnergyFactor(energy_factors, L, nnL, R, lightParams.SourceRadius, light_inv_dist, a);
+		}
+#if 0   // debug: clip light contribution at clip_dist (m)
+		float clip_dist = 10.0;
+		if (light_inv_dist < 1.0 / clip_dist)
+			NoL = 0.0;
+#endif
+		dbg_lit += 1;
+		lighting = lightParams.Color * (NoL * attenuation) * StandardShading(N, V, L, data, energy_factors);
+
+#if defined(LIGHT_SHADOW)
+		if(sample_shadow && lightParams.GetHasShadowMap() && LightShadowsStrength > 0.05f)
+		{
+			float shadow = GetLightShadow(
+				lightParams.Position,
+				wpos,
+				data.geometry_normal,
+				lightParams.GetLightShadowIndex(),
+				lightParams.GetIsPointLight(),
+				lightParams.GetInLargeAtlas()
+			);
+			lighting *= shadow;
+			DEBUG(lights_shadow, _Dbg.lights_shadow + shadow);
+		}
+
+		if (sample_shadow)
+			lighting *= SampleVolumetricLightShadow(lightParams, wpos);
+#endif
+	}
+
+	return lighting;
+}
+
+float3 ComputeRadialPointLight(const in TLightParams lightParams, float3 wpos,
+	float3 R, float3 V, MaterialData data, bool sample_shadow, inout int dbg_lit)
+{
+	// Inverse square law, artificial fade out at attenuation radius distance and spot attenuation
+	float3 nnL = (lightParams.Position - wpos);
+	float  light_dist_sqr = dot(nnL, nnL);
+	float  light_inv_dist = rsqrt(light_dist_sqr + MIN_LIGHT_DISTANCE_SQUARED);
+	float3 L = nnL * light_inv_dist;
+
+	const float attenuation = ComputePointLightAttenuation(
+		lightParams, wpos, nnL, light_dist_sqr, light_inv_dist, L
+	);
+
+	float3 lighting = float3(0.0, 0.0, 0.0);
+	BRANCH
+	if (attenuation > 0.0)
+	{
+		float3 N = AdjustNormalsToTranslucency(data, V, L, R);
+		float  NoL = saturate(dot(N, L));
+
+		float2 energy_factors = float2(1.0, 1.0);
+#ifdef FORCE_DS_LIGHTS_SPECULAR
+		energy_factors.x = 0.0;
+#endif
+#ifdef FORCE_DS_LIGHTS_DIFFUSE
+		energy_factors.y = 0.0;
+#endif
+		dbg_lit += 1;
+		lighting = lightParams.Color * (NoL * attenuation) * StandardShading(N, V, L, data, energy_factors);
+
+#if defined(LIGHT_SHADOW)
+		if(sample_shadow && lightParams.GetHasShadowMap() && LightShadowsStrength > 0.05f)
+		{
+			float shadow = GetLightShadow(
+				lightParams.Position,
+				wpos,
+				data.geometry_normal,
+				lightParams.GetLightShadowIndex(),
+				lightParams.GetIsPointLight(),
+				lightParams.GetInLargeAtlas()
+			);
+			lighting *= shadow;
+			DEBUG(lights_shadow, _Dbg.lights_shadow + shadow);
+		}
+
+		if (sample_shadow)
+			lighting *= SampleVolumetricLightShadow(lightParams, wpos);
+#endif
+	}
+	return lighting;
+}
+
+float3 ComputeLights(float3 wpos, float3 V, float3 R, int3 cluster, MaterialData data, bool sample_shadow)
+{
+	float3 lighting = float3(0.0, 0.0, 0.0);
+
+	RESOURCE_TYPE(TEXTURE_3D, UINT2_FMT) lightsCluster = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_3D, UINT2_FMT) >(LightsCluster);
+	RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) lightsIndex = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) >(LightsIndex);
+	STRUCTURED_BUFFER(TLightParams) lightsParams = GetBindlessUniformResourceRaw< STRUCTURED_BUFFER(TLightParams) >(LightsParams);
+
+#if 1
+	uint2 cluster_data = tex3DFetch(lightsCluster, cluster).xy;
+	uint  light_index = cluster_data.x;
+	uint  radial_lights = cluster_data.y & 0xFFFFFu;
+	uint  volume_lights = cluster_data.y >> 20;
+
+	int dbg_lit = 0;
+	light_index += volume_lights;
+	uint end_index = light_index + radial_lights;
+
+	const bool is_exterior_pixel = data.is_exterior != 0.0f;
+
+	for (; light_index < end_index; ++light_index)
+	{
+		uint light_params_index = ClusterIndexFetch(lightsIndex, light_index);
+		TLightParams lightParams = lightsParams[light_params_index];
+		if (lightParams.SourceRadius <= 0)
+			break;
+		BRANCH
+		if (is_exterior_pixel ? lightParams.GetDynIsExterior() : lightParams.GetDynIsInterior())
+			lighting += ComputeRadialAreaLight(lightParams, wpos, R, V, data, sample_shadow, dbg_lit);
+	}
+
+	for (; light_index < end_index; ++light_index)
+	{
+		uint light_params_index = ClusterIndexFetch(lightsIndex, light_index);
+		TLightParams lightParams = lightsParams[light_params_index];
+		BRANCH
+		if (is_exterior_pixel ? lightParams.GetDynIsExterior() : lightParams.GetDynIsInterior())
+			lighting += ComputeRadialPointLight(lightParams, wpos, R, V, data, sample_shadow, dbg_lit);
+	}
+
+	DEBUG(lights, lighting);
+	DEBUG(lights_count, TemperaturePaletteColor(radial_lights / 100.0));
+	DEBUG(lights_attenuation, float3(radial_lights > 0, dbg_lit > 0, dbg_lit / (radial_lights + 0.0001)));
+#endif
+
+	return lighting;
+}
+#endif // defined(__SHADING_FH)
+#endif // defined(HAS_LIGHTS_DATA)
+
+#endif // __LIGHTS_FH

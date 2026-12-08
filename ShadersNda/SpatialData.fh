@@ -1,0 +1,653 @@
+#ifdef PSSL
+#pragma warning (disable:7203) // Allows for register spills. Delete me ASAP
+#endif
+
+#undef mul
+
+template <typename T>
+void Swap(inout T a, inout T b)
+{
+	T t = a;
+	a = b;
+	b = t;
+}
+
+template <typename T>
+T Sqr(T x)
+{
+	return x*x;
+}
+
+template <typename T>
+float Length2(T x)
+{
+	return dot(x, x);
+}
+
+float4x3 GetInverseOfOrthogonal(float4x3 m)
+{
+	float3x3 invRot = transpose((float3x3)m);
+	float3 trans = m[3];
+	float3 invTrans = -mul(trans, invRot);
+	return float4x3(invRot[0], invRot[1], invRot[2], invTrans);
+}
+
+// returns solutions in order .x <= .y, if they are reversed it means there is no solution
+float2 SolveQuadratic(float a, float b, float c)
+{
+	float const eps = 1e-6;
+	if (abs(a) <= eps) {
+		if (abs(b) <= eps) {
+			if (abs(c) <= eps)
+				return float2(-1.#INF, 1.#INF); // Any T is a solution
+			return float2(1.#INF, -1.#INF);
+		}
+		float t = -c / b;
+		return float2(t, t);
+	}
+	float D = b * b - 4 * a * c;
+	if (D < 0)
+		return float2(1.#INF, -1.#INF);
+	D = sqrt(D);
+	return float2(-b - D, -b + D) / (2 * a);
+}
+
+struct Interval {
+	float min, max;
+};
+
+Interval GetInterval(float min, float max)
+{
+	Interval i;
+	i.min = min;
+	i.max = max;
+	return i;
+}
+
+Interval GetInfiniteInterval()
+{
+	return GetInterval(-1.#INF, 1.#INF);
+}
+
+Interval GetEmptyInterval()
+{
+	return GetInterval(1.#INF, -1.#INF);
+}
+
+bool IsEmpty(Interval i)
+{
+	return i.min > i.max;
+}
+
+float GetSize(Interval i)
+{
+	return max(0, i.max - i.min);
+}
+
+Interval GetUnion(Interval i, Interval j)
+{
+	Interval res;
+	res.min = min(i.min, j.min);
+	res.max = max(i.max, j.max);
+	return res;
+}
+
+Interval GetIntersection(Interval i, Interval j)
+{
+	Interval res;
+	res.min = max(i.min, j.min);
+	res.max = min(i.max, j.max);
+	return res;
+}
+
+bool Intersects(Interval i, Interval j)
+{
+	return !IsEmpty(GetIntersection(i, j));
+}
+
+struct Box {
+	float3 min, max;
+	float3 GetCenter() {
+		return (min + max) * 0.5;
+	}
+};
+
+Box GetBox(float3 min_, float3 max_)
+{
+	Box b;
+	b.min = min_;
+	b.max = max_;
+	return b;
+}
+
+bool IsEmpty(Box b)
+{
+	return any(greaterThan(b.min, b.max));
+}
+
+float3 GetClosestPoint(Box b, float3 p)
+{
+	return clamp(p, b.min, b.max);
+}
+
+Box GetIntersection(Box a, Box b)
+{
+	Box res;
+	res.min = max(a.min, b.min);
+	res.max = min(a.max, b.max);
+	return res;
+}
+
+Box GetUnion(Box a, Box b)
+{
+	Box res;
+	res.min = min(a.min, b.min);
+	res.max = max(a.max, b.max);
+	return res;
+}
+
+bool Intersects(Box a, Box b)
+{
+	return !IsEmpty(GetIntersection(a, b));
+}
+
+struct LineSegment {
+	float3 origin, direction;
+};
+
+LineSegment GetLine(float3 origin, float3 direction)
+{
+	LineSegment l;
+	l.origin = origin;
+	l.direction = direction;
+	return l;
+}
+
+LineSegment GetLineFromPoints(float3 a, float3 b)
+{
+	return GetLine(a, b - a);
+}
+
+LineSegment GetTransformed(LineSegment l, float4x3 mat)
+{
+	return GetLine(mul(float4(l.origin, 1), mat), mul(float4(l.direction, 0), mat));
+}
+
+Interval GetIntersection(Box b, LineSegment l)
+{
+	const float eps = 1e-6;
+	float3 tMin = (b.min - l.origin) / l.direction;
+	float3 tMax = (b.max - l.origin) / l.direction;
+
+	float3 tEnter = min(tMin, tMax);
+	float3 tExit = max(tMin,tMax);
+
+	Interval res;
+	res.min = max(tEnter.x, tEnter.y, tEnter.z);
+	res.max = min(tExit.x, tExit.y, tExit.z);
+	
+	return res;
+}
+
+bool Intersects(Box b, LineSegment l, Interval clampTo) 
+{
+	return Intersects(GetIntersection(b, l), clampTo);
+}
+
+bool Intersects(Box b, LineSegment l)
+{
+	return Intersects(b, l, GetInterval(0, 1));
+}
+
+struct Sphere {
+	float3 center;
+	float radius;
+};
+
+Sphere GetSphere(float3 center, float radius) 
+{
+	Sphere s;
+	s.center = center;
+	s.radius = radius;
+	return s;
+}
+
+Sphere GetTransformed(Sphere s, float4x3 mat)
+{
+	return GetSphere(mul(float4(s.center, 1), mat), s.radius);
+}
+
+bool IsEmpty(Sphere s) 
+{
+	return s.radius < 0;
+}
+
+Interval GetIntersection(Sphere s, LineSegment l) 
+{
+	float3 co = l.origin - s.center;
+	float2 roots = SolveQuadratic(dot(l.direction, l.direction), 2 * dot(co, l.direction), dot(co, co) - s.radius * s.radius);
+	return GetInterval(roots.x, roots.y);
+}
+
+bool Intersects(Sphere s, LineSegment l, Interval clampTo)
+{
+	return Intersects(GetIntersection(s, l), clampTo);
+}
+
+bool Intersects(Sphere s, LineSegment l)
+{
+	return Intersects(s, l, GetInterval(0, 1));
+}
+
+bool Intersects(Sphere s, Sphere t)
+{
+	return Length2(s.center - t.center) <= Sqr(s.radius + t.radius);
+}
+
+bool Intersects(Box b, Sphere s)
+{
+	// assuming non-empty primitives
+	float3 closest = GetClosestPoint(b, s.center);
+	return Length2(closest - s.center) <= Sqr(s.radius);
+}
+
+bool Intersects(Sphere s, Box b)
+{
+	return Intersects(b, s);
+}
+
+Box GetBoundingBox(Sphere s)
+{
+	return GetBox(s.center - s.radius, s.center + s.radius);
+}
+
+struct Obb {
+	float3 center;
+	float3 halfAxes[3];
+};
+
+float3 GetObbHalfSize(Obb o)
+{
+	float3 halfSize;
+	UNROLL_LOOP
+	for (int d = 0; d < 3; ++d)
+		halfSize[d] = length(o.halfAxes[d]);
+	return halfSize;
+}
+
+bool IsEmpty(Obb o)
+{
+	return any(lessThanEqual(GetObbHalfSize(o), 1e-6));
+}
+
+float4x3 GetObbToBoxTransform(Obb o)
+{
+	float3 h = GetObbHalfSize(o);
+	float3x3 rot = float3x3(o.halfAxes[0] / h.x, o.halfAxes[1] / h.y, o.halfAxes[2] / h.z);
+	float3 trans = -mul(o.center, rot);
+	return float4x3(rot[0], rot[1], rot[2], trans);
+}
+
+float4x3 GetObbFromBoxTransform(Obb o)
+{
+	float3 h = GetObbHalfSize(o);
+	float4x3 mat = {
+		o.halfAxes[0].x / h.x, o.halfAxes[1].x / h.y, o.halfAxes[2].x / h.z, 
+		o.halfAxes[0].y / h.x, o.halfAxes[1].y / h.y, o.halfAxes[2].y / h.z, 
+		o.halfAxes[0].z / h.x, o.halfAxes[1].z / h.y, o.halfAxes[2].z / h.z, 
+		o.center.x           , o.center.y           , o.center.z
+	};
+	return mat;
+}
+
+Box GetObbUntransformedBox(Obb o)
+{
+	float3 h = GetObbHalfSize(o);
+	return GetBox(-h, h);
+}
+
+float3 GetObbCorner(Obb o, int cornerInd, bool aroundCenter)
+{
+	float3 c = aroundCenter ? o.center : float3(0, 0, 0);
+	UNROLL_LOOP
+	for (int d = 0; d < 3; ++d) {
+		float t = (cornerInd & (1u << d)) ? 1 : -1;
+		c += t * o.halfAxes[d];
+	}
+	return c;
+}
+
+float3 GetBoxPoint(Obb o, int cornerInd)
+{
+	return GetObbCorner(o, cornerInd, true);
+}
+
+float3 GetBoxPoint(Box b, int cornerInd)
+{
+	float3 c;
+	UNROLL_LOOP
+	for (int d = 0; d < 3; ++d) {
+		c[d] = (cornerInd & (1u << d)) ? b.max[d] : b.min[d];
+	}
+	return c;
+}
+
+template <typename Prim>
+LineSegment GetEdge(Prim box, int edgeInd)
+{
+	int d = edgeInd / 4;
+	int dx = (d + 1) % 3;
+	int dy = (d + 2) % 3;
+	int cornerInd = bool(edgeInd & 1) * (1u << dx) | bool(edgeInd & 2) * (1u << dy);
+	return GetLineFromPoints(
+		GetBoxPoint(box, cornerInd),
+		GetBoxPoint(box, cornerInd | (1u << d))
+	);
+}
+
+Interval GetIntersection(Obb o, LineSegment l)
+{
+	float4x3 toBox = GetObbToBoxTransform(o);
+	LineSegment lBox = GetTransformed(l, toBox);
+	Box b = GetObbUntransformedBox(o);
+	return GetIntersection(b, lBox);
+}
+
+bool Intersects(Obb o, LineSegment l, Interval clampTo)
+{
+	return Intersects(GetIntersection(o, l), clampTo);
+}
+
+bool Intersects(Obb b, LineSegment l)
+{
+	return Intersects(b, l, GetInterval(0, 1));
+}
+
+Box GetBoundingBox(Obb o)
+{
+	float3 size = float3(0, 0, 0);
+	// only measure half the corners, others are symmetrical
+	for (int c = 0; c < 4; ++c) {
+		float3 corner = GetObbCorner(o, c, false);
+		size = max(size, abs(corner));
+	}
+	return GetBox(o.center - size, o.center + size);
+}
+
+template <typename Prim>
+bool IntersectsBox(Obb o, Prim b)
+{
+	for (int e = 0; e < 12; ++e) {
+		LineSegment edgeO = GetEdge(o, e);
+		if (Intersects(b, edgeO))
+			return true;
+		LineSegment edgeB = GetEdge(b, e);
+		if (Intersects(o, edgeB))
+			return true;
+	}
+
+	return false;
+}
+
+bool Intersects(Obb o, Box b)
+{
+	return IntersectsBox(o, b);
+}
+
+bool Intersects(Obb o, Obb b)
+{
+	return IntersectsBox(o, b);
+}
+
+bool Intersects(Obb o, Sphere s)
+{
+	float4x3 toBox = GetObbToBoxTransform(o);
+	Sphere sBox = GetTransformed(s, toBox);
+	Box b = GetObbUntransformedBox(o);
+	return Intersects(b, sBox);
+}
+
+template <typename A, typename B>
+Interval GetIntersectionInterval(A a, B b)
+{
+	if (Intersects(a, b)) 
+		return GetInterval(0, 1);
+	return GetInterval(1, 0);
+}
+
+template<> Interval GetIntersectionInterval<Box, LineSegment>(Box a, LineSegment l)
+{
+	return GetIntersection(a, l);
+}
+
+template<> Interval GetIntersectionInterval<Sphere, LineSegment>(Sphere a, LineSegment l)
+{
+	return GetIntersection(a, l);
+}
+
+template<> Interval GetIntersectionInterval<Obb, LineSegment>(Obb a, LineSegment l)
+{
+	return GetIntersection(a, l);
+}
+
+Box GetChildBox(Box box, uint childInd) {
+	float3 center = box.GetCenter();
+	Box childBox;
+	for (int d = 0; d < 3; ++d) {
+		if (childInd & (1u << d)) {
+			childBox.min[d] = center[d];
+			childBox.max[d] = box.max[d];
+		} else {
+			childBox.min[d] = box.min[d];
+			childBox.max[d] = center[d];
+		}
+	}
+	return childBox;
+}
+
+// sync with the implementation of SpatialDataBase in reSpatialData.h
+#define VOL_INVALID 0
+#define VOL_BOX     1
+#define VOL_SPHERE  2
+#define VOL_OBB     3
+#define VOL_SHIFT   24
+
+uint GetVolumeKind(uint volHeader)
+{
+	return volHeader >> VOL_SHIFT;
+}
+
+uint GetVolumeSize(uint volHeader)
+{
+	return volHeader & ((1 << VOL_SHIFT) - 1);
+}
+
+// sync with reSpatialData.cpp
+struct SpatialHeader {
+	uint numLevels;
+	uint rootNodeOffs;
+	uint leafVolumesOffset;
+	uint endOffs;
+};
+
+// sync with reSpatialData.cpp
+struct SpatialNode {
+	float3 boundsMin, boundsMax;
+};
+
+/*
+struct SpatialData {
+	bool Enum(Box box, Interval intr, uint payloadOffset, uint payloadSize);
+	bool Enum(Sphere sphere, Interval intr, uint payloadOffset, uint payloadSize);
+	bool Enum(Obb obb, Interval intr, uint payloadOffset, uint payloadSize);
+};
+*/
+
+// the type passed as Spatial needs to conform to the above signature
+template <typename Spatial>
+struct SpatialEnum {
+	RAW_BUFFER buffer;
+	uint maxDepth, numNodes, numVolumes;
+	Spatial spatial;
+
+	template <typename T>
+	T Load(uint offs) {
+		return rawBufferLoad(buffer, offs, T);
+	}
+
+	template <typename T>
+	T LoadAndInc(inout uint volOffs)
+	{
+		T res = Load<T>(volOffs);
+		volOffs += uint(sizeof(T));
+		return res;
+	}
+
+	Box LoadBox(inout uint volOffs)
+	{
+		Box box;
+		box.min = LoadAndInc<float3>(volOffs);
+		box.max = LoadAndInc<float3>(volOffs);
+		return box;
+	}
+
+	Sphere LoadSphere(inout uint volOffs)
+	{
+		Sphere s;
+		s.center = LoadAndInc<float3>(volOffs);
+		s.radius = LoadAndInc<float>(volOffs);
+		return s;
+	}
+
+	Obb LoadObb(inout uint volOffs)
+	{
+		Obb o;
+		o.center = LoadAndInc<float3>(volOffs);
+		UNROLL_LOOP
+		for (int d = 0; d < 3; ++d) {
+			o.halfAxes[d] = LoadAndInc<float3>(volOffs);
+		}
+		return o;
+	}
+
+	template<typename Primitive>
+	bool Enum(Primitive prim) {
+		maxDepth = 0;
+		numNodes = 0;
+		numVolumes = 0;
+		const SpatialHeader header = Load<SpatialHeader>(0);
+		if (header.numLevels == 0)
+			return true;
+
+		const uint numNodesInTree = (1u << header.numLevels) - 1;
+		uint nodeId = 1;
+		uint maxNodeId = nodeId;
+
+		while (true) {
+			maxNodeId = max(maxNodeId, nodeId);
+			++numNodes;
+
+			const uint childId = nodeId * 2;
+
+			// check the bounding box
+			const uint nodeOffs = header.rootNodeOffs + (nodeId - 1) * sizeof(SpatialNode);
+			const SpatialNode node = Load<SpatialNode>(nodeOffs);
+			const Box nodeBox = GetBox(node.boundsMin, node.boundsMax);
+			bool continueProcessing = Intersects(nodeBox, prim);
+
+			if (continueProcessing && childId > numNodesInTree) {
+				// leaf node, check its primitive
+				continueProcessing = false;
+
+				uint leafIndex = (nodeId - 1) - numNodesInTree / 2;
+				uint volOffs = Load<uint>(header.leafVolumesOffset + leafIndex * sizeof(uint));
+				const uint numVols = volOffs >> 24;
+				volOffs &= (1 << 24) - 1;
+
+				numVolumes += numVols;
+
+				for (uint v = 0; v < numVols; ++v) {
+					uint volHeader = Load<uint>(volOffs);
+					uint volSize = GetVolumeSize(volHeader);
+					uint volNext = volOffs + volSize;
+					volOffs += uint(sizeof(volHeader));
+					uint volKind = GetVolumeKind(volHeader);
+					switch(volKind) {
+						case VOL_BOX: {
+							Box box = LoadBox(volOffs);
+							Interval intr = GetIntersectionInterval(box, prim);
+							intr = GetIntersection(intr, GetInterval(0, 1));
+							if (!IsEmpty(intr)) {
+								if (!spatial.Enum(box, intr, volOffs, volNext - volOffs)) {
+									maxDepth = log2(maxNodeId);
+									return false;
+								}
+							}
+							break;
+						}
+						case VOL_SPHERE: {
+							Sphere sphere = LoadSphere(volOffs);
+							Interval intr = GetIntersectionInterval(sphere, prim);
+							intr = GetIntersection(intr, GetInterval(0, 1));
+							if (!IsEmpty(intr)) {
+								if (!spatial.Enum(sphere, intr, volOffs, volNext - volOffs)) {
+									maxDepth = log2(maxNodeId);
+									return false;
+								}
+							}
+							break;
+						}
+						case VOL_OBB: {
+							Obb obb = LoadObb(volOffs);
+							Interval intr = GetIntersectionInterval(obb, prim);
+							intr = GetIntersection(intr, GetInterval(0, 1));
+							if (!IsEmpty(intr)) {
+								if (!spatial.Enum(obb, intr, volOffs, volNext - volOffs)) {
+									maxDepth = log2(maxNodeId);
+									return false;
+								}
+							}
+							break;
+						}
+					}
+					volOffs = volNext;
+				}
+			}
+
+			// TODO: handle traversal order via invert dir mask
+			// in order to do that we'll need to keep a bitmask of directions to move for processed nodes up the "stack"
+
+			// calculate the id of the next unprocessed node
+			if (continueProcessing) {
+				// go down to the first child
+				nodeId = childId;
+			} else {
+				// move up nodes with no further siblings
+				while (nodeId & 1)
+					nodeId /= 2;
+				// move to the next sibling, if there's one
+				if (nodeId) {
+					++nodeId;
+				} else {
+					// we're above the root, stop
+					break;
+				}
+			}
+		}
+		maxDepth = log2(maxNodeId);
+
+		return true;
+	}
+};
+
+template<typename Spatial>
+SpatialEnum<Spatial> GetSpatialEnum(RAW_BUFFER buffer, Spatial spatial)
+{
+	SpatialEnum<Spatial> spatialEnum;
+	spatialEnum.buffer = buffer;
+	spatialEnum.maxDepth = 0;
+	spatialEnum.numNodes = 0;
+	spatialEnum.numVolumes = 0;
+	spatialEnum.spatial = spatial;
+	return spatialEnum;
+}

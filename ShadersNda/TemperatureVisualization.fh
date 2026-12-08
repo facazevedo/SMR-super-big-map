@@ -1,0 +1,89 @@
+#ifndef __TEMPERATURE_VISUALIZATION_FH
+#define __TEMPERATURE_VISUALIZATION_FH
+
+#if defined(__BINDLESS_FH)
+float CalcFrostNoise(in const float3 pos, uniform in TTemperatureVisualizationParams noiseParams)
+{
+	float frequency = noiseParams.BaseFrequency;
+	float amplitude = noiseParams.BaseAmplitude;
+	float noiseAcc = 1.0f;
+	float amplitudeAcc = 0.0f;
+
+	RESOURCE_TYPE(TEXTURE_3D, UNORM_FMT) noiseTexture =
+		GetBindlessUniformResourceRaw<RESOURCE_TYPE(TEXTURE_3D, UNORM_FMT)>(FrostNoiseTexture);
+	
+	for (int i = 0; i < noiseParams.GetIterations(); ++i)
+	{
+		float noiseSample = tex3D(noiseTexture, pos * frequency, TrilinearRepeatPS);
+		noiseSample = noiseSample * 2.0f - 1.0f;
+
+		noiseAcc += noiseSample * amplitude;
+		amplitudeAcc += amplitude;
+		amplitude *= noiseParams.Persistance;
+		frequency *= 2.0f;
+	}
+
+	return noiseAcc / amplitudeAcc;
+}
+#endif
+
+float Freeze(float frost_noise, float heat)
+{
+	frost_noise = saturate((1.0f - heat) * frost_noise);
+	const int steps = int(sizeof(FrostCurveX) / sizeof(float));
+
+	int i;
+	UNROLL_LOOP
+	for (i = 1; i < steps - 1; ++i)
+	{
+		FLATTEN
+		if (FrostCurveX[i] > frost_noise)
+			break;
+	}
+
+	float above_noise = frost_noise - FrostCurveX[i - 1];
+	float range = FrostCurveX[i] - FrostCurveX[i - 1];
+	return lerp(FrostCurveY[i - 1], FrostCurveY[i], above_noise / range);
+}
+
+float SampleHeatGrid(in const float3 wpos, uniform RESOURCE_TYPE(TEXTURE_2D, UNORM_FMT) heatGrid)
+{
+	const float2 gridCoords = mad(wpos.xy, FrostHeatGridScale, FrostHeatGridOffset);
+	return tex2D(heatGrid, gridCoords, LinearClampPS);
+}
+
+#if defined(__BINDLESS_FH)
+float SampleHeatGrid(in const float3 wpos)
+{
+	RESOURCE_TYPE(TEXTURE_2D, UNORM_FMT) heatGrid =
+		GetBindlessUniformResourceRaw<RESOURCE_TYPE(TEXTURE_2D, UNORM_FMT)>(FrostHeatGrid);
+	return SampleHeatGrid(wpos, heatGrid);
+}
+#endif
+
+bool IsFrostEnabled() {
+	return FrostPackedParams.Strength != 0u;
+}
+float GetFrostStrength() {
+	return FrostPackedParams.Strength / 255.0f;
+}
+float4 GetFrostMaterialBaseColor() {
+	return float4(UnpackBGRA(FrostColor).xyz, 1.0f);
+}
+float GetFrostMaterialRoughness() {
+	return FrostPackedParams.Roughness / 255.0f;
+}
+float GetFrostMaterialMetallic() {
+	return FrostPackedParams.Metallic / 255.0f;
+}
+
+void ApplyTemperatureVisualization(const float frostStrength, inout MaterialData materialData)
+{
+	materialData.base_color = lerp(materialData.base_color, GetFrostMaterialBaseColor(), frostStrength);
+	materialData.roughness = lerp(materialData.roughness, GetFrostMaterialRoughness(), frostStrength);
+	float metallic = GetMetallic(materialData);
+	metallic = lerp(metallic, GetFrostMaterialMetallic(), frostStrength);
+	SetMetallic(materialData, metallic);
+}
+
+#endif // __TEMPERATURE_VISUALIZATION_FH

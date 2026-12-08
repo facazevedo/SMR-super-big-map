@@ -16,6 +16,13 @@ end
 
 local Engine = SuperBigMap.Engine
 local Global = Engine.Global
+-- The player's language (sbm_localization); the English constants where it is not loaded.
+local function tr(key, english, args)
+	local L = SuperBigMap.Localization
+	if type(L) == "table" and type(L.Text) == "function" then return L.Text(key, args) end
+	return english
+end
+
 
 local function WelcomeDialog()
 	local get_dialog = Global("GetDialog")
@@ -171,9 +178,17 @@ end
 -- under Installed Mods (a runtime toggle), NOT on a normal launch. Fired from the
 -- ModsReloaded handler (which runs both at boot and on a manager toggle); the GameUiIsUp()
 -- gate is what distinguishes them -- at boot no menu exists yet, on a toggle the main menu
--- does. A persistent _G marker shows it once per session, and a LocalStorage flag suppresses
+-- does. A persistent _G marker shows it once per session, and a persistent flag suppresses
 -- it across launches when the player chooses "Don't show again". Gated on
--- Config.SHOW_RESTART_NOTICE. AccountStorage is mirrored only for backward compatibility.
+-- Config.SHOW_RESTART_NOTICE. The flag is kept in this mod's persistent storage table, which
+-- both supported builds provide. The NDA sandbox hides LocalStorage and AccountStorage from
+-- mods; on 1.1.1.405907 those copies are still written and read for backward compatibility.
+local function ModNoticeStorage()
+	local storage = Global("CurrentModStorageTable")
+	if type(storage) ~= "table" then return nil, "mod_storage_unavailable" end
+	return storage
+end
+
 local function RestartNoticeStorage(storage_name, create)
 	local root = Global(storage_name)
 	local prefix = storage_name == "LocalStorage" and "local_storage" or "account_storage"
@@ -194,6 +209,10 @@ local function RestartNoticeStorage(storage_name, create)
 end
 
 local function RestartNoticeSuppressed()
+	local mod_storage = ModNoticeStorage()
+	if mod_storage and mod_storage.HideFreshRestartNotice == true then
+		return true, nil, "ModStorage"
+	end
 	local local_storage, local_reason = RestartNoticeStorage("LocalStorage", false)
 	if local_storage and local_storage.HideFreshRestartNotice == true then
 		return true, nil, "LocalStorage"
@@ -242,13 +261,26 @@ local function SetRestartNoticeAccountSuppressed(value)
 	return true
 end
 
+local function SetRestartNoticeModSuppressed(value)
+	local storage, reason = ModNoticeStorage()
+	if not storage then return false, reason end
+	storage.HideFreshRestartNotice = value == true or nil
+	local write = Global("WriteModPersistentStorageTable")
+	if type(write) ~= "function" then return false, "mod_storage_writer_unavailable" end
+	local ok, err = pcall(write)
+	if ok ~= true then return false, err end
+	if err then return false, tostring(err) end
+	return true
+end
+
 local function SetRestartNoticeSuppressed(value)
+	local mod_ok, mod_reason = SetRestartNoticeModSuppressed(value)
 	local local_ok, local_reason = SetRestartNoticeLocalSuppressed(value)
 	local account_ok, account_reason = SetRestartNoticeAccountSuppressed(value)
-	if local_ok == true or account_ok == true then
+	if mod_ok == true or local_ok == true or account_ok == true then
 		return true
 	end
-	return false, local_reason or account_reason
+	return false, mod_reason or local_reason or account_reason
 end
 
 SuperBigMap.SetFreshRestartNoticeSuppressed = SetRestartNoticeSuppressed
@@ -277,28 +309,51 @@ local function ShowFreshRestartNotice()
 		return
 	end
 	local title = "Super Big Map"
-	local text = "A fresh restart is recommended to play Super Big Map."
-	if type(create_multi_choice) == "function" then
-		text = text .. "\n\nChoose \"Don't show again\" to hide this reminder on this computer."
+	local text = tr("notice_text", "A fresh restart is recommended to play Super Big Map.")
+	-- 1.1.1.405907 lets a mod quit the game; the NDA sandbox hides quit, so there the player is
+	-- asked to restart and no button pretends to do it.
+	local quit_fn = Global("quit")
+	local can_quit = type(quit_fn) == "function"
+	local actions = can_quit and { "restart", "cancel", "suppress" } or { "ok", "suppress" }
+	local labels = { restart = tr("button_restart", "Restart"), cancel = tr("button_cancel", "Cancel"),
+		ok = tr("button_ok", "OK"), suppress = tr("button_suppress", "Don't show again") }
+	if not can_quit then
+		text = text .. "\n\n" .. tr("notice_quit", "Quit and start the game again before starting an expanded colony.")
 	end
+	if type(create_multi_choice) == "function" then
+		text = text .. "\n\n" .. tr("notice_suppress_hint",
+			"Choose \"Don't show again\" to hide this reminder on this computer.", { button = labels.suppress })
+	end
+	-- Returns the chosen action name, or false.
 	local function normalize_choice(choice)
-		if choice == "ok" then return 1 end
-		if choice == "cancel" then return 2 end
-		if type(choice) == "number" then return choice end
+		if choice == "ok" then return can_quit and "restart" or "ok" end
+		if choice == "cancel" then return can_quit and "cancel" or "ok" end
 		if type(choice) == "string" then
-			local numeric = tonumber(choice)
-			if numeric then return numeric end
-			local lower = string.lower(choice)
-			if lower == "choice1" or lower == "restart" then return 1 end
-			if lower == "choice2" or lower == "cancel" then return 2 end
-			if lower == "choice3" or lower == "don't show again" or lower == "dont show again" then return 3 end
+			local numeric = tonumber(choice) or tonumber(string.match(string.lower(choice), "^choice(%d+)$") or "")
+			if numeric then choice = numeric else
+				local lower = string.lower(choice)
+				for _, action in ipairs(actions) do
+					if lower == string.lower(labels[action]) or lower == action
+						or (action == "suppress" and lower == "dont show again") then
+						return action
+					end
+				end
+				return false
+			end
 		end
+		if type(choice) == "number" then return actions[choice] or false end
 		return false
 	end
 	local function wait_for_choice()
 		if type(create_multi_choice) == "function" then
-			local ok, dialog = pcall(create_multi_choice, nil, title, text, nil,
-				"Restart", "Cancel", "Don't show again")
+			-- The multi-choice box uses its choices as localized button texts (unlike WaitQuestion,
+			-- it does not wrap them); debug builds assert on a plain string there.
+			local untranslated = Global("Untranslated")
+			local buttons = {}
+			for i, action in ipairs(actions) do
+				buttons[i] = type(untranslated) == "function" and untranslated(labels[action]) or labels[action]
+			end
+			local ok, dialog = pcall(create_multi_choice, nil, title, text, nil, Engine.Unpack(buttons, 1, #buttons))
 			if ok and dialog and type(dialog.Wait) == "function" then
 				local wait_ok, choice = pcall(function() return dialog:Wait() end)
 				if wait_ok then
@@ -306,8 +361,8 @@ local function ShowFreshRestartNotice()
 				end
 			end
 		end
-		if type(wait_question) == "function" then
-			local ok, res = pcall(wait_question, nil, title, text, "Restart", "Cancel")
+		if type(wait_question) == "function" and can_quit then
+			local ok, res = pcall(wait_question, nil, title, text, labels.restart, labels.cancel)
 			if ok then
 				return normalize_choice(res)
 			end
@@ -321,9 +376,10 @@ local function ShowFreshRestartNotice()
 	end
 	-- Show only if the mod is STILL enabled at display time -- guards the on->off-in-the-same-
 	-- screen case (this thread survives the OFF reload). Set the once-marker only when it shows.
-	-- Offer Restart / Cancel / Don't show again. Restart quits the game to desktop (the engine
-	-- has no guaranteed in-process relaunch path here; the player reopens the game so the mod
-	-- loads cleanly for a fresh new game).
+	-- Offer Restart / Cancel / Don't show again where the sandbox exposes quit; Restart quits the
+	-- game to desktop (the engine has no guaranteed in-process relaunch path here; the player
+	-- reopens the game so the mod loads cleanly for a fresh new game). Without quit (NDA), offer
+	-- OK / Don't show again and ask the player to restart.
 	local function maybe_show()
 		if rawget(_G, "SuperBigMapRestartNoticeShown") then return end
 		local hidden = RestartNoticeSuppressed()
@@ -335,10 +391,9 @@ local function ShowFreshRestartNotice()
 		end
 		rawset(_G, "SuperBigMapRestartNoticeShown", true)
 		local choice = wait_for_choice()
-		if choice == 1 then
-			local quit_fn = Global("quit")
-			if type(quit_fn) == "function" then pcall(quit_fn) end
-		elseif choice == 3 then
+		if choice == "restart" and can_quit then
+			pcall(quit_fn)
+		elseif choice == "suppress" then
 			SetRestartNoticeSuppressed(true)
 		end
 	end
@@ -382,6 +437,7 @@ local UNDERGROUND_LOADING_TITLE = "Super Big Map"
 local UNDERGROUND_LOADING_BODY = "Building underground map."
 local UNDERGROUND_LOADING_STATUS = "Please Wait."
 local current_phase_body = LOADING_DEFAULT_STATUS
+
 local loading_on_welcome = false
 local loading_presentation = "surface"
 
@@ -509,9 +565,12 @@ local loading_box_presentation = false
 
 local function LoadingPresentationText()
 	if loading_presentation == "underground" then
-		return UNDERGROUND_LOADING_TITLE, UNDERGROUND_LOADING_BODY, UNDERGROUND_LOADING_STATUS
+		return UNDERGROUND_LOADING_TITLE, tr("underground_loading_body", UNDERGROUND_LOADING_BODY),
+			tr("underground_loading_status", UNDERGROUND_LOADING_STATUS)
 	end
-	return LOADING_TITLE, LOADING_BODY_TAGLINE, current_phase_body
+	local status = current_phase_body
+	if status == LOADING_DEFAULT_STATUS then status = tr("loading_default", LOADING_DEFAULT_STATUS) end
+	return tr("loading_title", LOADING_TITLE), tr("loading_tagline", LOADING_BODY_TAGLINE), status
 end
 
 local function LoadingBoxValid()
@@ -951,7 +1010,10 @@ end
 function SuperBigMap.SetLoadingPhase(message)
 	local text = tostring(message or "")
 	text = text:gsub("%s+$", "")
-	if text == "" then
+	local L = SuperBigMap.Localization
+	if type(L) == "table" and type(L.Phase) == "function" then
+		text = L.Phase(text)
+	elseif text == "" then
 		text = LOADING_DEFAULT_STATUS
 	elseif not text:find("[Pp]lease wait%.?$") then
 		if not text:find("[%.!%?]$") then text = text .. "." end
@@ -959,7 +1021,7 @@ function SuperBigMap.SetLoadingPhase(message)
 	end
 	current_phase_body = text
 	local display_text = loading_presentation == "underground"
-		and UNDERGROUND_LOADING_STATUS or text
+		and tr("underground_loading_status", UNDERGROUND_LOADING_STATUS) or text
 	-- Live-update the FOOTER BUTTON (bottom-most): set the Ok action's name and rebuild the
 	-- action bar (no box recreate -> no flicker). MarsMessageQuestionBox uses the same
 	-- action-name + UpdateActionViews pattern.

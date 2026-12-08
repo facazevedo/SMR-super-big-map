@@ -1,0 +1,452 @@
+#include "VolumetricLightingCommon.fh"
+
+DefineSampler(PS, AnisotropicRepeat, 7);
+
+DefineTexture2D(VS, WaterFlowMap, regWaterFlow, UNORM4_FMT);
+DefineTexture2D(PS, SceneCopyMap, regSceneCopyMap, FLOAT3_FMT);
+DefineTexture2D(PS, DepthMap, regDepthMap, FLOAT_FMT);
+
+#if defined(RAIN)
+	DefineTexture2D(PS, RainRipples, regRainRipplesMap, FLOAT2_FMT);
+	DefineTexture2D(PS, RainOcclusionMap, regRainOcclusionMap, FLOAT_FMT);
+#endif
+
+#define SAMPLE_WATER_TEXTURE(type, name, tex, values) \
+		{ \
+			UNROLL_LOOP \
+			for (int i = 0; i < type; ++i) \
+				textures.name[i] = tex2D(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.tex), tex_coords.name[i], AnisotropicRepeatPS).values; \
+		}
+
+void WGS_CalculateWaveMovement(in WaterObjectData data,
+							out float3 wave_flow,
+							out float3 wave_pos)
+{
+	float phase0 = frac(AnimTime * data.instance_params[0].x * FLOWMAP_CYCLE_SPEED) * NORMAL_FLOW_SPEED;
+	float phase1 = frac(AnimTime * data.instance_params[0].x * FLOWMAP_CYCLE_SPEED + 0.5f) * NORMAL_FLOW_SPEED;
+	float flowLerp = abs((0.5f - phase0/NORMAL_FLOW_SPEED) * 2.0f);
+	
+	float3 pos0 = data.fragment.wpos.xyz - float3(data.direction.xy, 0) * phase0 * 10; //move speed parameter to multiplier
+	float3 pos1 = data.fragment.wpos.xyz - float3(data.direction.xy, 0) * phase1 * 10;
+
+	wave_flow = float3(phase0, phase1, flowLerp);
+
+	wave_pos = lerp(pos0, pos1, flowLerp);
+}
+
+float CalculateFreezed(in WaterObjectData data)
+{
+	if (IsFrostEnabled())
+	{
+		float frost_noise = CalcFrostNoise(data.fragment.wpos, NonInstanceData.GetTemperatureVisualizationParams()) * 2.0f;
+		float heat = SampleHeatGrid(data.fragment.wpos);
+		return Freeze(frost_noise, heat);
+	}
+	return 0;
+}
+
+void WGS_CalculateCaustics(in WaterObjectData data,
+							in float3 normal,
+							in float3 distorted_pixel_pos,
+							out float3 caustics_out)
+{
+	float fade_distance = 1- saturate((length(data.fragment.depth) + 10) * 0.005);
+	float caustics_scale = 0.15 * data.wave_frequency;
+	float caustic_turbulance = 0.8 * data.instance_params[1].x * data.turbulence_speed;
+
+	float3 wave_pos = distorted_pixel_pos.xyz; // + float3(data.wave_pos.x, data.wave_pos.y, 0);
+	
+	float caustics = CellularNoise(wave_pos.xy,caustics_scale * 6, caustic_turbulance * 6); 
+	caustics = saturate(pow(caustics,2));
+	caustics *= saturate(pow((data.distortion.x + data.distortion.y + data.distortion.z)/3, 3)*50);
+	data.distortion += caustics.x * data.colorization[2] * fade_distance;
+	caustics_out = data.distortion;
+}
+
+#ifdef WATER
+
+	void WGS_GetVertexWorldPos(in InputWaterVSData data, out OutputWaterVSData out_data)
+	{	
+		float shore_wave_height = sin(AnimTime + saturate(data.distance_to_shore) * 0.6f) * 0.2f * data.displacement_height;
+
+		float shore_damp = 1 - saturate(1 /pow(100, SHORE_DAMPING_GEOMETRY_WAVES * data.distance_to_shore));
+		#ifdef DBG
+			shore_damp = 1;
+		#endif
+			// shore_damp *= data.hreso_instance_params[0];
+
+		float fade_distance = 1- min((saturate((length(data.nnV) - 300) * 0.001)), 0.9);
+		float bump_amount = DISPLACEMENT_MAX_HEIGHT * max(fade_distance, 0.05) * data.displacement_height;		
+		float wave_freq = lerp(1, 0.1, data.hreso_instance_params[0]);
+		float time_multiplier = TURBULENCE_MULTIPLIER_GEOMETRY_WAVES * data.turbulence_speed;	
+		time_multiplier /= data.hreso_instance_params[0];
+
+		float phase0 = frac(AnimTime * data.instance_params[0].x * FLOWMAP_CYCLE_SPEED) * GEOMETRY_FLOW_SPEED;
+		float phase1 = frac(AnimTime * data.instance_params[0].x * FLOWMAP_CYCLE_SPEED + 0.5f) * GEOMETRY_FLOW_SPEED;
+		float flowLerp = abs((0.5f - phase0/GEOMETRY_FLOW_SPEED) * 2.0f);
+		
+		float3 pos0 = data.wpos.xyz - float3(data.flow_direction.xy, 0) * phase0 * 60 * shore_damp; //distance traveled to frequency ratio
+		float3 pos1 = data.wpos.xyz - float3(data.flow_direction.xy, 0) * phase1 * 60 * shore_damp;
+
+		float3 out_wave = float3(0,0,0);
+		float3 out_normal = float3(0,0,1);
+		float2 wave_front = float2(0,0);
+		//float q = 12;
+
+		int wave_iterations = 12;
+		
+		UNROLL_LOOP
+		for(int i = 0; i < wave_iterations; ++i)
+		{
+			float3 wave1 = float3(0,0,0);
+			float3 normal1 = float3(0,0,0);
+			// float2 dir = RotateToward2D(RotateUV(water_direction[i],180), RotateUV(water_direction[i],0), RotateUV(data.flow_direction.xy, 180), 0.25).xy;
+			float2 dir = water_direction[i];
+			GerstnerWave(dir, wave_freq * water_wavelength[i], bump_amount * water_amplitude[i], time_multiplier * water_speed[i], water_steepness[i], pos0, wave1, normal1);
+			float3 wave2 = float3(0,0,0);
+			float3 normal2 = float3(0,0,0);
+			GerstnerWave(dir, wave_freq * water_wavelength[i], bump_amount * water_amplitude[i], time_multiplier * water_speed[i], water_steepness[i], pos1, wave2, normal2);
+	
+			out_wave += lerp(wave1, wave2, flowLerp);
+			out_normal += lerp(normal1, normal2, flowLerp);
+			wave_front += (dot(out_normal.xy, water_direction[i])) * water_amplitude[i];
+			// wave_front = (1-(cos(dot(out_normal.x, water_direction[i].x)*q) * cos(dot(out_normal.y, water_direction[i].y)*q))) * water_amplitude[i];
+		}
+		
+		out_wave /= wave_iterations;
+		out_normal /= wave_iterations;
+		wave_front /= wave_iterations;
+		// wave_front /= q;
+
+		float blend_shore =  1-saturate(data.distance_to_shore*2);
+
+		// out_wave.z *= 1-saturate(pow(blend_shore,0.8) * 2);
+		out_wave.z -= 0.5;
+		out_data.wpos = data.wpos + lerp(out_wave, float3(0,0,(shore_wave_height + out_wave.z * 0.05)), blend_shore);
+		out_data.wpos.z -= 0.2 * data.displacement_height;
+		out_data.normal = normalize(out_normal);
+
+		out_data.interpolators = float4(saturate(wave_front.x), saturate(wave_front.y), blend_shore, out_wave.z);
+	}
+
+	void WGS_GetTextureCoordinates(	in WaterObjectData data,
+								in InputWaterTextureCoordinates input_tex_coords, 
+								out WaterTexturesCoordinates tex_coords,
+								out WaterTextures textures)
+	{
+		float2 turbulence = float2(lerp(-0.3, 0.3, data.instance_params[0].w * TURBULENCE_MULTIPLIER_NORMAL_WAVES), lerp(-0.5,-1.0, data.instance_params[0].w * TURBULENCE_MULTIPLIER_NORMAL_WAVES));
+		float shore_damp = 1-saturate(1 / pow(100, SHORE_DAMPING_NORMAL_WAVES * data.terrain_depth));
+		#ifdef DBG
+			shore_damp = 1;
+		#endif
+			shore_damp *= data.instance_params[1].x * 8;
+
+		#ifdef BASECOLOR_MAP
+			tex_coords.base_color[0] = data.fragment.wpos.xy * FOAM_TILING * 0.1 - data.direction.xy * data.wave_flow.x * 0.25 * shore_damp;
+			tex_coords.base_color[1] = data.fragment.wpos.xy * FOAM_TILING * 0.1 - data.direction.xy * data.wave_flow.y * 0.25 * shore_damp;
+			tex_coords.base_color[2] = data.fragment.wpos.xy * FOAM_TILING * 0.2 - data.direction.xy * data.wave_flow.x * 0.5 * shore_damp;
+			tex_coords.base_color[3] = data.fragment.wpos.xy * FOAM_TILING * 0.2 - data.direction.xy * data.wave_flow.y * 0.5 * shore_damp;
+		#endif
+		#ifdef NORMAL_MAP
+			tex_coords.normal[0] = data.fragment.wpos.xy * data.instance_params[1].x * 0.025 - data.direction.xy * data.wave_flow.x * 0.5 * shore_damp;
+			tex_coords.normal[1] = data.fragment.wpos.xy * data.instance_params[1].x * 0.025 - data.direction.xy * data.wave_flow.y * 0.5 * shore_damp;
+			tex_coords.normal[2] = data.fragment.wpos.xy * data.instance_params[1].x * 0.060 - data.direction.xy * data.wave_flow.x * turbulence.y * shore_damp;
+			tex_coords.normal[3] = data.fragment.wpos.xy * data.instance_params[1].x * 0.060 - data.direction.xy * data.wave_flow.y * turbulence.y * shore_damp;
+			tex_coords.normal[4] = data.fragment.wpos.xy * data.instance_params[1].x * 0.040 - data.direction.xy * data.wave_flow.x * turbulence.x * shore_damp;
+			tex_coords.normal[5] = data.fragment.wpos.xy * data.instance_params[1].x * 0.040 - data.direction.xy * data.wave_flow.y * turbulence.x * shore_damp;
+			tex_coords.normal[6] = data.fragment.wpos.xy * data.instance_params[1].x * 0.010;
+		#endif
+		#ifdef RM_MAP
+			tex_coords.rm[0] = input_tex_coords.rm;
+		#endif
+		#ifdef AO_MAP
+			tex_coords.ao[0] = input_tex_coords.ao;
+		#endif
+		#ifdef SI_MAP
+			tex_coords.si[0] = input_tex_coords.si;
+		#endif
+		#ifdef SPECIAL_MAP
+			tex_coords.special[0] = input_tex_coords.special;
+		#endif
+		tex_coords.dummy = 0;
+
+		#ifdef BASECOLOR_MAP
+			SAMPLE_WATER_TEXTURE(BASECOLOR_SAMPLES, base_color, BaseColorMap, xyzw);
+		#endif
+		#ifdef NORMAL_MAP
+			UNROLL_LOOP
+				for (int i = 0; i < NORMAL_MAP_SAMPLES; ++i)
+					textures.normal[i] = FetchCompressedNormalmap(GetBindlessUniformTexture(NonInstanceData.MaterialTextures.NormalMap), tex_coords.normal[i], AnisotropicRepeatPS);
+		#endif
+		#ifdef RM_MAP
+			SAMPLE_WATER_TEXTURE(RM_MAP_SAMPLES, rm, RMMap, xyz);
+		#endif 
+		#ifdef AO_MAP
+			SAMPLE_WATER_TEXTURE(AO_MAP_SAMPLES, ao, AOMap, x);
+		#endif
+		#ifdef SI_MAP
+			SAMPLE_WATER_TEXTURE(SI_MAP_SAMPLES, si, SIMap, x);
+		#endif 
+		#ifdef SPECIAL_MAP
+			SAMPLE_WATER_TEXTURE(SPECIAL_MAP_SAMPLES, special, SpecialMap, x);
+		#endif
+	
+	}
+
+	void WGS_CalculateNormal(in WaterObjectData data,
+							in WaterTextures textures,
+							inout MaterialData material_data,
+							out float4 foam)
+	{
+		float fade_distance = 1- min(saturate((length(data.fragment.depth) - 200) * 0.002), 0.9);
+		float bump_amount = max(fade_distance, 0.05) * data.normal_intensity;
+		
+		float3 normal = lerp(textures.normal[0], textures.normal[1], data.wave_flow.z);
+		float3 normal_detail = MixNormal(lerp(textures.normal[2], textures.normal[3], data.wave_flow.z), lerp(textures.normal[4], textures.normal[5], data.wave_flow.z) * float3(0.8,0.8,1));
+
+		float3 wave_normal = MixNormal(normal, normal_detail * float3(0.5,0.5,1));
+		wave_normal.xy *= bump_amount * 0.25;
+		wave_normal.z = 1;
+		
+		foam = float4(normal, 1);
+		float3 frozen_normal = textures.normal[6];
+		frozen_normal.xy *= 0.15;
+
+		material_data.normal = normalize(MixNormal(wave_normal, data.wave_height));
+		material_data.normal = lerp(material_data.normal, frozen_normal, saturate(data.freezed*2));
+	}
+
+	void WGS_CalculateFoam(in WaterObjectData data,
+							in WaterTextures textures,
+							inout MaterialData material_data,
+							out float4 foam)
+	{
+		float foam_shore = pow(1-data.instance_params[0].y, 3.6);
+		foam_shore = saturate(1.0f / pow(100, foam_shore * data.terrain_depth));
+		if (data.instance_params[0].y < 0.01){
+			foam_shore = 0;
+		}
+
+		float2 foam_normal = lerp(textures.base_color[0].yz, textures.base_color[1].yz, data.wave_flow.z) + lerp(textures.base_color[2].yz, textures.base_color[3].yz, data.wave_flow.z) * 0.35;
+		float q = 1;
+		float foam_mask = 1-(cos(data.vertex_shader_interps.x * q) * cos(data.vertex_shader_interps.y * q));
+		foam_mask *= 256; //foam base
+		foam_mask += pow(max(data.vertex_shader_interps.x, data.vertex_shader_interps.y)*36, 1.3) * 1; //foam mid spread
+		float dq = 10;
+		float2 foam_wave_direction = 1- (dot(data.direction.xy, data.vertex_shader_interps.xy)); 
+		float foam_wave_mask = saturate(pow(1- (cos(foam_wave_direction.x * dq) * cos(foam_wave_direction.y * dq)),10));
+		foam_mask += saturate(data.vertex_shader_interps.w * 0.25); // wave peak
+		foam_mask *= max((pow(1- (cos(data.foam.x * foam_wave_mask) * cos(data.foam.y * foam_wave_mask)), 3)) * 120, 0.35); //foam detail
+		// foam_mask *= 3;
+		foam_mask += foam_shore;
+		foam_mask = saturate(foam_mask);
+		foam_mask *= data.instance_params[0].z;
+		material_data.normal = normalize(lerp(material_data.normal, float3(foam_normal,1), foam_mask));
+		foam.z = foam_mask;
+	}
+
+	void WGS_CalculateBaseColorRM(in WaterObjectData data,
+								in WaterTextures textures,
+								inout MaterialData material_data,
+								out float4 post_lighting_params)
+	{	
+		data.distortion.xyz *= 4;
+		float terrain_depth = data.terrain_depth * 10 * data.instance_params[2].z;
+
+		float depth_offset = TerrainWaterAbsorptionCoef * 100 * pow(data.instance_params[2].y, 3.6);
+		float depth_opacity = TerrainWaterAbsorptionCoef * 100 * pow(data.instance_params[2].x, 3.6);
+		
+		float depth_color = saturate(1.0f / pow(100, depth_offset * terrain_depth));
+		float depth_alpha = saturate(1.0f / pow(100, depth_opacity * terrain_depth));
+
+		float3 start_depth = lerp(Gamma2Linear(data.colorization[0]), data.distortion.xyz * data.colorization[0], depth_color);
+		float3 end_depth = lerp(Gamma2Linear(data.colorization[1]), data.distortion.xyz * data.colorization[1], depth_color);
+
+		material_data.base_color.xyz = lerp(start_depth , end_depth, depth_alpha) * 0.25 * (Linear2Gamma(TerrainWaterColor)*2);
+		material_data.base_color.w = saturate(terrain_depth + data.instance_params[2].z);
+
+		float foam_mask = data.foam.z;
+		float foam_texture = lerp(textures.base_color[0].x, textures.base_color[1].x, data.wave_flow.z) + lerp(textures.base_color[2].x, textures.base_color[3].x, data.wave_flow.z) * 0.35;
+		float3 foam_color = float3(0.7,0.7,0.7) * max(foam_texture * 2, 0.25);
+
+		material_data.base_color.xyz = lerp(material_data.base_color.xyz, saturate(foam_color), foam_mask);
+		
+		float4 frost = GetFrostMaterialBaseColor();
+		float3 frost_color =  max((((data.distortion.xyz * 0.25 * data.colorization[0]) - 0.5) * pow((0.1 + 1.0), 2)) + 0.5, 0);
+		frost_color = saturate(frost_color * 0.5 + frost.xyz * 0.25);
+		float frost_mask = max(((data.freezed - 0.5) * pow((3.0 + 1.0), 2)) + 0.5, 0);
+		
+		material_data.base_color.xyz = lerp(material_data.base_color.xyz, frost_color, saturate(frost_mask));
+		
+		material_data.roughness = lerp(0, 1, saturate(foam_mask));
+		material_data.roughness = lerp(material_data.roughness, 0.05, frost_mask);
+		SetMetallic(material_data, 0);
+
+		post_lighting_params = float4(textures.base_color[0].x, textures.base_color[1].y, textures.base_color[0].z, material_data.base_color.w);
+	}
+
+	float4 WGS_PostLighting(in WaterObjectData data,
+						in MaterialData material_data,
+						in float3 diffuse,
+						in float3 sun_specular,
+						in float3 env_specular,
+						in float sun_shadow,
+						in float3 V,
+						in float NoV)
+	{
+		float lm_specular_multiplier = TerrainWaterMinimumDepth * 0.1;
+		env_specular *= lm_specular_multiplier * (Linear2Gamma(TerrainWaterColor)*2) * data.specular_env;
+		sun_specular *= sun_shadow * data.specular_sun;	
+		float3 specular = sun_specular + env_specular;
+
+		float3 scattering = max(0.0, dot(material_data.normal, -V))*float3(0.0, 0.1, 0.07);
+
+		float NoL = saturate(dot(material_data.normal, -SceneLights[0].DirWorld));
+		float3 shadowed_diffuse = lerp(saturate((diffuse * data.colorization[0]*2) + (data.colorization[0]* 0.05))* 0.75, diffuse, 1- sun_shadow * NoL) * (Linear2Gamma(TerrainWaterColor)*2);
+		diffuse = lerp(shadowed_diffuse, diffuse, data.freezed);
+
+		// diffuse *= 1-pow(abs(data.vertex_shader_interps.y*0.2),2.2);
+		// diffuse += scattering * 0.454;
+		
+		data.post_light_data.x *= NoV * 1.5f;
+		data.post_light_data.x = saturate(data.post_light_data.x);
+
+		material_data.base_color.w *= TerrainWaterAbsorptionCoef *100;
+		return float4(diffuse + specular, material_data.base_color.w);
+	}
+#endif
+
+void WGS_CalculateGBuffers(inout WaterObjectData data,
+						   inout WaterTextures textures,
+						   inout MaterialData material_data,
+						   out FRAG_FMT(PROJ_GB0_RT_FMT) gbuffer0, 
+						   out FRAG_FMT(PROJ_GB1_RT_FMT) gbuffer1, 
+						   out FRAG_FMT(PROJ_GB2_RT_FMT) gbuffer2, 
+						   out FRAG_FMT(PROJ_GB3_RT_FMT) gbuffer3)
+{
+	WGS_CalculateNormal(data, textures, material_data, data.foam);
+	float2 distortion_tc = data.screen_tc;
+	#if IS_BLENDING(Refraction)
+		distortion_tc = RefractedScreenTC(TEXTURE_ARG(DepthMap), data.screen_tc, data.fragment, material_data, NonInstanceData.IndexOfRefraction);
+	#endif
+	data.distortion = tex2D(SceneCopyMap, distortion_tc, LinearClampPS).xyz;
+	data.pixel_depth = SampleSceneLinearDepth(DepthMap, distortion_tc, LinearClampPS);
+	float3 distorted_pixel_wpos = data.pixel_depth * data.fragment.view / dot(data.fragment.view, EyeAt) + EyePosWorld;
+	WGS_CalculateCaustics(data, material_data.normal, distorted_pixel_wpos, data.distortion);
+	WGS_CalculateFoam(data, textures, material_data, data.foam);
+
+#if defined(RAIN)
+	if(RipplesScale > 0.0f)
+	{
+		float3 rain_normal;
+		rain_normal.xy = tex2D(RainRipples, data.fragment.wpos.xy * RipplesScale, AnisotropicRepeatPS).xy;
+		rain_normal.z = sqrt(saturate(1.0f - dot(rain_normal.xy, rain_normal.xy)));
+
+		float occlusion = tex2DCmp(RainOcclusionMap, data.rain_occlusion_pos, ShadowSampler);
+		if(occlusion > 0.5f)
+			material_data.normal = MixNormal(material_data.normal, rain_normal);
+	}
+#endif
+
+	// Artificially apply gbuffer storage error so that subsequent lighting calculations use the same normal. 
+	float3x3 viewMatrix = MAT4TO3(View);
+	#ifdef PROJ_WATER_NORMAL_ENCODING_ERROR
+		float3x3 invViewMatrix = MAT4TO3(ViewInverse);
+		#if defined(PROJ_GBUFFER_VIEWSPACE_NORMALS)
+			material_data.normal = TRANSFORM3(material_data.normal, viewMatrix);
+		#endif
+		
+		uint normal_encode_base = GetNormalBase(material_data.normal);
+		uint2 encoded_normal = uint2(EncodeGBufferNormal(material_data.normal, normal_encode_base) * BIT_MASK(10));
+
+		float2 enc = encoded_normal / float(BIT_MASK(10));
+		material_data.normal = DecodeGBufferNormal(enc, normal_encode_base);
+
+		#if defined(PROJ_GBUFFER_VIEWSPACE_NORMALS)
+			material_data.normal = TRANSFORM3(material_data.normal, invViewMatrix);
+		#endif
+	#endif
+
+	material_data.geometry_normal = material_data.normal;
+	// !!! Do not modify material_data.normal after this line !!!
+
+	float3 V = data.fragment.view;
+	float  NoV = -dot(material_data.normal, V);
+	float3 RV = reflect(V, material_data.normal);
+
+	WGS_CalculateBaseColorRM(data, textures, material_data, data.post_light_data);
+	
+	float2 rm = data.rm_modifier;
+	material_data.roughness += rm.x;
+	float metallic = GetMetallic(material_data);
+	metallic += rm.y;
+	SetMetallic(material_data, metallic);
+	material_data.base_color.xyz *= data.color_modifier;
+
+	material_data.self_ao = material_data.base_color.w * data.specular_env; // AO is treated as specular multiplier by the reflections
+	DEBUG(material_data, material_data);
+
+	EncodeGBuffers(material_data, gbuffer0, gbuffer1, gbuffer2, gbuffer3);
+}
+
+void WGS_CalculateFinalColor(in WaterObjectData data,
+							 in MaterialData material_data,
+							 out float4 final_color)
+{
+	material_data.base_color.xyz = LightModelDesatBaseColor(material_data.base_color.xyz);
+	material_data.diffuse_color = getDiffuseColor(material_data.base_color.xyz, GetMetallic(material_data));
+	material_data.specular_color = getSpecularColor(material_data.base_color.xyz, GetMetallic(material_data));
+		
+	FragmentData fragment_data = data.fragment;
+
+	const ShadingData shading = GetShadingData(fragment_data, material_data.normal);
+
+	float3 env_specular;
+	ComputeEnvLight(fragment_data.diffuse, env_specular, material_data, shading.NoV, shading.R);
+	
+	int3 cluster = GetClusterPos(fragment_data.depth, data.frag_pos * ClusterViewport, ClusterParams, ClusterSlices);
+	material_data.is_exterior = ComputeIsExterior(fragment_data.wpos, cluster);
+	float3 lights = ComputeLights(fragment_data.wpos, -fragment_data.view, shading.R, cluster, material_data, (EnabledFeatures & LIGHT_SHADOWS_ENABLED) != 0);
+	
+	float sun_shadow = 1.0f;		
+	#if defined(SHADOW)
+		if (SceneLights[0].Intensity > 0.0f)
+			sun_shadow = GetShadow(fragment_data.wpos, fragment_data.depth, material_data.depth_displacement);
+	#endif
+	
+	ComputeDiskLights(fragment_data, material_data, shading, sun_shadow);
+	
+	final_color = WGS_PostLighting(data, material_data, fragment_data.diffuse, fragment_data.specular, env_specular, sun_shadow, fragment_data.view, shading.NoV) + float4(lights, 0);
+	const TVolumetricFog volumetric_fog = GetVolumetricFog(data.frag_pos, fragment_data.depth);
+	final_color.xyz = ApplyFogAtmosphere(final_color.xyz, volumetric_fog, data.aerial_perspective.Scattering, data.aerial_perspective.Extinction);
+	#if IS_BLENDING(Refraction)
+		final_color = float4(lerp(data.distortion, final_color.xyz, final_color.w), 1.0f);
+	#endif
+
+
+	// ======================= Flow Debug =========================================
+	
+	// final_color.xyz = float3((data.direction.xy + 0.5f) / 2.0f, 0);
+	// final_color.xyz = DbgVectorDir(data.fragment.wpos.xy + 3.5, data.direction.xy, 1.25);
+
+	// ============================================================================
+
+	MeshDebugOverrideMainSceneColor(final_color);
+}
+
+void WGS_CalculateMotionVectors(in WaterObjectData data,
+								in float alpha,
+								out float4 motion_vectors, 
+								out float4 reactive_mask)
+{
+	if (alpha >= MotionVectorAlphaCutoff) 
+	{
+		// output motion vector & set reactivity to the contribution that's NOT from this shader
+		motion_vectors = float4(GetMotionVector(data.frag_pos, RTSize, data.proj_motion), 0, 1);
+		reactive_mask = float4(1 - alpha, 0, 0, 0);
+	} else {
+		// don't output motion vector, just add reactivity
+		motion_vectors = broadcast4(0.0f);
+		reactive_mask = float4(alpha, 0, 0, 1);
+	}
+}

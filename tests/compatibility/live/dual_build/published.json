@@ -1,0 +1,47 @@
+{
+  "releases": {
+    "1214": {
+      "source": "Super Big Map 1214 (release commit 2ceb99c) on 405907 with no DLC, exact 57S168E, paused after T1",
+      "file": "SBM published 1214 57S168E 405907 no DLC Mars 361338342.savegame.sav",
+      "sha256": "13462972cbcb4694064e4279f9b4e23fe8124847255e5ab9a2391dbd638f909a",
+      "folder": "C:\\Users\\fazevedo\\Saved Games\\Surviving Mars Relaunched\\76561197960271872",
+      "snapshot": {
+        "deposit_hash": "7875341550733100702",
+        "sector_hash": "6628311080206757499",
+        "rocks": 17194,
+        "deposits": 505,
+        "rock_hash": "-2262435642767064045",
+        "sectors": 400
+      }
+    },
+    "1213": {
+      "source": "Super Big Map 1213 (release commit 89d1633) on 405907 with no DLC, exact 57S168E, paused after T1",
+      "file": "SBM published 1213 57S168E 405907 no DLC Mars 361470180.savegame.sav",
+      "sha256": "41fc344cbd7b4ff9bd930654e8be08531c118dee65e76074fbde222925e232b3",
+      "folder": "C:\\Users\\fazevedo\\Saved Games\\Surviving Mars Relaunched\\76561197960271872",
+      "snapshot": {
+        "sector_hash": "6628311080206757499",
+        "sectors": 400,
+        "deposit_hash": "7875341550733100702",
+        "rock_hash": "-2262435642767064045",
+        "deposits": 505,
+        "rocks": 17194
+      }
+    },
+    "1214-zoom500": {
+      "source": "Super Big Map 1214 (release commit 2ceb99c) on 405907 with no DLC, exact 57S168E, paused after T1, loaded in a fresh process, Max Zoom Level 500% applied under Options / Display and saved",
+      "file": "SBM published 1214-zoom500 57S168E 405907 no DLC 368685859.savegame.sav",
+      "sha256": "32e58c4cadca3f262d2b181aecd3eb6891ed6853e4d8b83192b52469b7ecb811",
+      "folder": "C:\\Users\\fazevedo\\Saved Games\\Surviving Mars Relaunched\\76561197960271872",
+      "snapshot": {
+        "deposit_hash": "7875341550733100702",
+        "rock_hash": "-2262435642767064045",
+        "sector_hash": "6628311080206757499",
+        "sectors": 400,
+        "deposits": 505,
+        "rocks": 17194
+      },
+      "zoom": 500
+    }
+  }
+}

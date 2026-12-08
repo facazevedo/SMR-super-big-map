@@ -3560,7 +3560,7 @@ local function RestoreTransferredPrefabFeatureGameLogic(map)
 							end
 							if type(created.SetScale) == "function" then
 								SafeCall(created.SetScale, created,
-									math.max(1, math.min(500, math.floor(100 * object_scale + 0.5))))
+									math.max(1, math.min(SuperBigMap.Engine.MaxObjectScale(), math.floor(100 * object_scale + 0.5))))
 							end
 							sights[#sights + 1] = created
 							used_sights[created] = true
@@ -5785,8 +5785,13 @@ local function GenerateOnTemporaryVanillaBacking(generator, destination, origina
 			local validation = SuperBigMap.DecorationValidation
 			source.SuperBigMapSupportIdSequence = math.max(source.SuperBigMapSupportIdSequence or 0,
 				destination.SuperBigMapSupportIdSequence or 0)
-			local capture = validation and validation.CaptureNativeCompositions(source)
-			if type(capture) ~= "table" or not capture.captured then
+			local geometry = SuperBigMap.DecorationGeometry
+			local mesh_seating = not (geometry and type(geometry.ChooseSeatingRoute) == "function")
+				or geometry.ChooseSeatingRoute(destination) ~= "bbox"
+			-- Seating without meshes ("bbox") uses no composition evidence.
+			local capture = mesh_seating and validation and validation.CaptureNativeCompositions(source)
+				or not mesh_seating and { captured = false, route = "bbox" }
+			if mesh_seating and (type(capture) ~= "table" or not capture.captured) then
 				native_composition_error = "native rock composition capture failed"
 				error(native_composition_error)
 				return false
@@ -7453,7 +7458,7 @@ local function ApplyDeferredWonderStretch(wonder, marker, map, ratios)
 	end
 	local uniform_scale = tonumber(ratios.uniform_scale) or ratios.scale_x
 	local expected_scale = math.max(1,
-		math.min(500, math.floor(source_marker_scale * uniform_scale + 0.5)))
+		math.min(SuperBigMap.Engine.MaxObjectScale(), math.floor(source_marker_scale * uniform_scale + 0.5)))
 	local old_scale = type(wonder.GetScale) == "function" and wonder:GetScale()
 		or live_marker_scale or source_marker_scale
 	local had_grids = wonder.grids_applied == true
@@ -11811,6 +11816,19 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 			end_loading()
 			return
 		end
+		-- Rocks are seated against their CPU meshes where the build exposes them, else by their
+		-- bounding boxes (a console build may lack the mesh loader). See Geometry.SeatingRoute.
+		local geometry = SuperBigMap.DecorationGeometry
+		local seating_route = "mesh"
+		if type(geometry) == "table" and type(geometry.ChooseSeatingRoute) == "function" then
+			seating_route = geometry.ChooseSeatingRoute(map)
+		end
+		if not seating_route then
+			SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map,
+				"this game build does not expose the mesh data required to seat expanded-map rocks")
+			end_loading()
+			return
+		end
 		local map_w, map_h = TerrainSize(map)
 		if type(map_w) ~= "number" or map_w <= 0 or type(map_h) ~= "number" or map_h <= 0 then
 			SuperBigMap.GenerationReadiness.RecordSurfaceExpansionFailure(map, "surface map dimensions unavailable")
@@ -12619,7 +12637,9 @@ local function RunSurfaceStretchIfEnabled(map, readiness_source)
 					-- Read-only verification: a late terrain cut must not silently remove
 					-- support from finished decorations. No correction follows the entrance.
 					if validation then validation.Run("Validate", map, "surface final placement") end
-					local final_support = validation.WithCorrectionEvidence(map, "Surface", function(owner)
+					-- The mesh census needs CPU meshes; a map seated by bounding boxes has none to read.
+					local final_support = map.SuperBigMapSeatingRoute == "bbox" and { unresolved = 0, route = "bbox" }
+						or validation.WithCorrectionEvidence(map, "Surface", function(owner)
 						return validation.SurfaceSupportSummary(owner)
 					end, {}) -- Fresh evidence, with no provisional object exclusions.
 					if not final_support or final_support.unresolved ~= 0 then
@@ -13175,6 +13195,13 @@ local function RunUndergroundStretchIfEnabled(map, force_now)
 	local gen_t = map.SuperBigMapGeneratorWidthTiles
 	if not (type(desired) == "number" and type(gen_t) == "number" and desired > gen_t) then
 		return false
+	end
+	-- The underground is seated like the surface: against CPU meshes, or by bounding boxes on a
+	-- platform without the mesh loader (Geometry.SeatingRoute).
+	local geometry = SuperBigMap.DecorationGeometry
+	if type(geometry) == "table" and type(geometry.ChooseSeatingRoute) == "function"
+		and not geometry.ChooseSeatingRoute(map) then
+		return false, "this game build does not expose the mesh data required to seat expanded-map rocks"
 	end
 	-- The source terrain, enrichments, and two linked passage anchors are eager. Buried-wonder
 	-- construction and the expensive expansion/post-processing are postponed while the underground
@@ -14112,9 +14139,11 @@ local function ShowDeferredUndergroundAccessFailure(reason)
 	if type(create_box) ~= "function" then return end
 	local untranslated = Global("Untranslated")
 	local wrap = type(untranslated) == "function" and untranslated or function(s) return s end
+	local L = SuperBigMap.Localization
 	pcall(create_box, nil, wrap("Super Big Map"), wrap(
-		"The underground could not be prepared safely, so elevator access remains blocked."
-		.. "\n\n" .. tostring(reason or "Unknown error")))
+		(L and L.Text("underground_elevator_blocked")
+			or "The underground could not be prepared safely, so elevator access remains blocked.")
+		.. "\n\n" .. tostring(reason or (L and L.Text("unknown_error")) or "Unknown error")))
 end
 
 -- DroneBase recreates its NightLightLight attachments from OnTransferToMapDone. Vanilla normally
@@ -14943,9 +14972,11 @@ local function PatchDeferredUndergroundAccess(source)
 			if type(create_box) == "function" then
 				local untranslated = Global("Untranslated")
 				local wrap = type(untranslated) == "function" and untranslated or function(s) return s end
+				local L = SuperBigMap.Localization
 				pcall(create_box, nil, wrap("Super Big Map"), wrap(
-					"The underground could not be prepared safely, so access remains blocked. "
-					.. "\n\n" .. tostring(reason or "Unknown error")))
+					(L and L.Text("underground_access_blocked")
+						or "The underground could not be prepared safely, so access remains blocked.")
+					.. "\n\n" .. tostring(reason or (L and L.Text("unknown_error")) or "Unknown error")))
 			end
 		end
 
@@ -15160,9 +15191,11 @@ local function HandleDeferredUndergroundMapChange(map_slot, map)
 			if type(create_box) == "function" then
 				local untranslated = Global("Untranslated")
 				local wrap = type(untranslated) == "function" and untranslated or function(s) return s end
+				local L = SuperBigMap.Localization
 				pcall(create_box, nil, wrap("Super Big Map"), wrap(
-					"The underground first-access route bypassed its preparation gate, and recovery failed. "
-					.. "\n\n" .. tostring(err or "Unknown error")))
+					(L and L.Text("underground_bypass_failed")
+						or "The underground first-access route bypassed its preparation gate, and recovery failed.")
+					.. "\n\n" .. tostring(err or (L and L.Text("unknown_error")) or "Unknown error")))
 			end
 		end
 	end)

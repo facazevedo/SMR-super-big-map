@@ -147,8 +147,12 @@ local function ApplyUndergroundDarknessState(map)
 			hr.EnableDarknessReveal = 0
 		end
 	end
-	if not complete and darkness and type(darkness.SetMarking) == "function" then
-		SafeCall(darkness.SetMarking, false)
+	if not complete and darkness then
+		if type(darkness.ReleaseMapState) == "function" then
+			SafeCall(darkness.ReleaseMapState)
+		elseif type(darkness.SetMarking) == "function" then
+			SafeCall(darkness.SetMarking, false)
+		end
 	end
 	LoadingLifecycle("UndergroundDarknessState", map, {
 		environment = tostring(environment), before = tostring(before),
@@ -433,6 +437,15 @@ function Lifecycle.Apply(map, rebuild, skip_buildable_rebuild)
 	if not IsModMap(map) then
 		NormalizeVanillaRuntimeState(map, "Lifecycle.Apply non-mod map")
 		return false, "not a mod map"
+	end
+
+	-- NormalizeVanillaRuntimeState removes the Max Zoom Level option while a map that is not
+	-- expanded is current: the source map during an expanded START, Phobos, a vanilla save. Put
+	-- it back (idempotently) whenever an expanded map is applied, or a new expanded colony never
+	-- shows it on Options / Mods / Super Big Map.
+	local zoom_option = SuperBigMap.ZoomOption
+	if zoom_option and type(zoom_option.ApplyModBehavior) == "function" then
+		SafeCall(zoom_option.ApplyModBehavior)
 	end
 
 	-- Strict correspondence is also an old-save migration: remove only explicitly stamped
@@ -1569,6 +1582,13 @@ end)
 -- The engine sends ModUnloadLua just before it unloads a mod's Lua (the mod was disabled or
 -- removed without restarting the game). Leave nothing of the shader override active: switch the
 -- reflection marks off, unmount, and restore vanilla's darkness strength for the current map.
+-- Applying options re-applies the screen-space reflections the underground darkness fallback holds
+-- off. A no-op unless the fallback currently holds them.
+RegisterOnce("OptionsApply", function()
+	local darkness = SuperBigMap.UndergroundDarkness
+	if darkness and type(darkness.OptionsApplied) == "function" then SafeCall(darkness.OptionsApplied) end
+end)
+
 RegisterOnce("ModUnloadLua", function(mod_id)
 	local own_id = rawget(_G, "CurrentModId") or "SuperBigMap"
 	if mod_id ~= own_id then return end

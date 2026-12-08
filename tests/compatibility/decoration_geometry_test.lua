@@ -1,4 +1,5 @@
-SuperBigMap={Engine={Global=function()return nil end}}
+local globals={}
+SuperBigMap={Engine={Global=function(name)return globals[name] end}}
 dofile('Code/sbm_decoration_geometry.lua')
 local G=SuperBigMap.DecorationGeometry
 local formats={fmt_sint16_c2=28,fmt_sint16_c1=26,fmt_float32_c3=3}
@@ -27,6 +28,26 @@ assert(decoded,err);assert(decoded.vertices[1][3]==490 and decoded.vertices[3][3
 data.maxBonesPerVertex=nil;assert(not G.Decode(data,{-3,-3,490,3,3,496},formats),'missing animation metadata')
 local entity=G.Entity('missing',0);assert(not entity.complete and entity.reason)
 print('decoration geometry: split/float decoding, disconnected fragments, exact seams, bounds guard and missing-data failures passed')
+-- NDA runtime materials omit the disabled Distortion field. An actual enabled
+-- value remains unsupported, including on a baked terrain projection.
+local material={BlendType='blendNone',AlphaTestValue=0,VertexNoise='noiseNone',
+ SpecialType='specialNone',TerrainDistortedMode='TerrainDistortedModeDisabled',
+ Displacement="TResRef('')",ViewDependentOpacity=0,Terrain=false}
+globals.ResourceManager={GetResourceID=function(path)return path end,
+ LoadToolResource=function()return {AsAnyRef=function()return {get=function()return material end}end}end}
+assert(G.ToolResources()==globals.ResourceManager,'direct tool resource API must be used when exposed')
+assert(G.Material('nda-rock').complete,'omitted disabled distortion must keep opaque rock coverage')
+material.SpecialType='specialBakedDecal';material.BlendType='blendNormal'
+assert(G.Material('nda-crater').render_kind=='terrain texture projection',
+ 'omitted disabled distortion must keep crater classification')
+material.Distortion=true
+assert(not G.Material('nda-distorted').complete,'enabled distortion must remain unsupported')
+local original=globals.ResourceManager
+globals.ResourceManager={GetResourceID=original.GetResourceID}
+globals.g_ConsoleFENV={ResourceManager=original}
+assert(G.ToolResources()==original,'NDA console must expose the original resource API')
+globals.g_ConsoleFENV={ResourceManager=globals.ResourceManager}
+assert(not G.ToolResources(),'a sandboxed console must not count as CPU mesh access')
 -- Fused extrema capture must retain the scalar seven-pass witness order and
 -- first-vertex tie handling, not merely equivalent bounding-box coordinates.
 math.randomseed(379)

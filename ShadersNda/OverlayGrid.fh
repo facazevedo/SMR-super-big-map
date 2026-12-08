@@ -1,0 +1,111 @@
+#ifndef __OVERLAY_GRID_FH
+#define __OVERLAY_GRID_FH
+
+#if defined(OVERLAY_GRID)
+
+struct OverlayGridCB {
+	float4 OverlayGridBorder;
+	uint4 OverlayGridPalette[256 / 4];
+};
+
+#define FIELD_NAME_OVERLAY_GRID OverlayGrid
+#define DEFER_BUFF_OVERLAY_GRID OverlayGridCB FIELD_NAME_OVERLAY_GRID;
+
+DefineTexture2D(PS, OverlayGrid, regOverlayGrid, UINT_FMT);
+
+float4 GetOverlayGridColor(in OverlayGridCB params, float2 pos)
+{
+	pos = pos / GRID_SPACING;
+	float q = pos.x - pos.y * sqrt(3.0f) / 3.0f;
+	float r = pos.y * sqrt(3.0f) * 2.0f / 3.0f;
+	float3 abc = float3(q, r, -q - r);
+	float3 rabc = round(abc);
+	float3 delta = abs(rabc - abc);
+	if (delta.x > delta.y && delta.x > delta.z)
+		rabc.x = -rabc.y - rabc.z;
+	else if (delta.y > delta.z)
+		rabc.y = -rabc.x - rabc.z;
+
+	uint id = tex2DFetch(OverlayGrid, int2(rabc.x + rabc.y / 2, rabc.y)).x;
+	float4 color = UnpackBGRA(params.OverlayGridPalette[id / 4][id % 4]);
+
+	float current_hex_per_pixel = fwidth(pos.x);
+	float max_hex_per_pixel = 1.0f / 4.0f;
+
+	float is_border = (HexPattern(pos) > 0.95 ? 1.0f : 0.0f) * saturate((max_hex_per_pixel - current_hex_per_pixel) * 20.0f);
+	return lerp(
+		color,
+		float4(params.OverlayGridBorder.xyz, params.OverlayGridBorder.w * step(1.0f / 255.0f, color.w)),
+		is_border);
+}
+
+void PostShadingOverlayGrid(in OverlayGridCB params, in MaterialData material_data, inout FragmentData fragment_data)
+{
+	float3 wpos = fragment_data.wpos;
+	float2 width = min(fwidth(wpos.xy), float2(GRID_SPACING, GRID_SPACING));
+
+	BRANCH
+	if (material_data.is_terrain)
+	{
+#if 0
+		BEGIN_ARRAY(CONST_ARRAY, float2, offsets, 36)
+			float2(0.976f, 0.696f), float2(0.023f, 0.839f), float2(0.523f, 0.982f), float2(0.273f, 0.005f),
+			float2(0.773f, 0.148f), float2(0.148f, 0.291f), float2(0.648f, 0.434f), float2(0.398f, 0.577f),
+			float2(0.898f, 0.720f), float2(0.085f, 0.862f), float2(0.585f, 0.026f), float2(0.335f, 0.169f),
+			float2(0.835f, 0.311f), float2(0.210f, 0.454f), float2(0.710f, 0.597f), float2(0.460f, 0.740f),
+			float2(0.960f, 0.883f), float2(0.054f, 0.046f), float2(0.554f, 0.189f), float2(0.304f, 0.332f),
+			float2(0.804f, 0.475f), float2(0.179f, 0.618f), float2(0.679f, 0.760f), float2(0.429f, 0.903f),
+			float2(0.929f, 0.067f), float2(0.117f, 0.209f), float2(0.617f, 0.352f), float2(0.367f, 0.495f),
+			float2(0.867f, 0.638f), float2(0.242f, 0.781f), float2(0.742f, 0.924f), float2(0.492f, 0.087f),
+			float2(0.992f, 0.230f), float2(0.003f, 0.373f), float2(0.503f, 0.516f), float2(0.253f, 0.658f)
+		END_ARRAY
+
+		const int taps = 16;
+		float4 grid_color = broadcast4(0.0f);
+		for (int i = 0; i < taps; ++i)
+		{
+			float4 s = GetOverlayGridColor(params, wpos.xy + width * offsets[i]);
+			grid_color += float4(s.xyz * s.w, s.w);
+		}
+		grid_color.xyz /= grid_color.w;
+		grid_color.w /= taps;
+		fragment_data.color = lerp(fragment_data.color, grid_color.xyz, grid_color.w);
+#else
+		int2 taps = int2(4, 4);
+		width /= taps;
+		float2 curr_pos = wpos.xy;
+
+		float4 grid_color = broadcast4(0.0f);
+		UNROLL_LOOP
+		for (int step_x = 0; step_x < taps.x; ++step_x, curr_pos.x += width.x)
+		{
+			curr_pos.y = wpos.y;
+			UNROLL_LOOP
+			for (int step_y = 0; step_y < taps.y; ++step_y, curr_pos.y += width.y)
+			{
+				float4 s = GetOverlayGridColor(params, curr_pos);
+				grid_color += float4(s.xyz * s.w, s.w);
+			}
+		}
+
+		if(grid_color.w > 0.01f)
+		{
+			grid_color.xyz = grid_color.xyz / grid_color.w;
+		}
+		grid_color.w /= taps.x * taps.y;
+
+		fragment_data.color = lerp(fragment_data.color, grid_color.xyz, grid_color.w);
+#endif
+	}
+}
+
+#else // OVERLAY_GRID
+
+#define FIELD_NAME_OVERLAY_GRID dummy_cb
+#define DEFER_BUFF_OVERLAY_GRID
+
+void PostShadingOverlayGrid(int dummy, MaterialData material_data, FragmentData fragment_data) {}
+
+#endif // OVERLAY_GRID
+
+#endif // __OVERLAY_GRID_FH

@@ -1,0 +1,165 @@
+#ifndef __PLANET_ATMOSPHERE_FH
+#define __PLANET_ATMOSPHERE_FH
+
+#include "AtmosphereDefinitions.h"
+
+#define EARTH_RS 6360.0
+#define EARTH_RA 6420.0
+#define VIEWDIR_SAMPLES 40.0
+#define SUN_AD 0.53
+#define SUN_INT 20.0
+
+bool intersect_with_atmosphere(in float3 ro, in float3 rd, out float t)
+{
+	float3 L = -ro;
+	float tc = dot(L, rd);
+	float d2 = dot(L,L) - tc*tc;
+
+	// sky approx works only if we are in the sphere
+	//if (d2 < 0) return false; 
+
+	float radius2 = EARTH_RA*EARTH_RA;
+	//if (d2 > radius2) return false; // in the sphere
+	
+	float t1c = sqrt(radius2 - d2);
+	
+	//t = tc - t1c; // not interested in ray opposite intersection
+	t =  tc + t1c; 
+	return true;
+}
+
+float compute_sun_visibility(float alt)
+{
+	return clamp(0.5 + alt / SUN_AD, 0.0, 1.0);
+}
+
+float3 compute_sky_light_approx(in float3 ro, in float3 rd, float3 sun_dir, out float3 summ, out float3 sumr)
+{
+	sumr = float3(0.0, 0.0, 0.0);
+	float odr = 0.0; 
+
+	summ = float3(0.0, 0.0, 0.0);
+	float odm = 0.0; 
+
+	float totald;
+	intersect_with_atmosphere(ro, rd, totald);
+	
+	float sun_alt = asin(sun_dir.z);
+	
+	float sh_m = -rcp(MieDensityExpScale);
+	float sh_r = -rcp(RayleighDensityExpScale);
+	
+	float sun_alt_deg = sun_alt * 180 / PI;
+	float div_xr = 0.03425602*pow(sh_r, 0.444784);
+	float div_xm = 0.03425602*pow(sh_m, 0.444784);
+
+	float km_sin_b = 550.6967*pow(sh_m, 0.4590619);
+	float kr_sin_b = 550.6967*pow(sh_r, 0.4590619);
+	float km_sin_a = 0.04268792*sh_m - 4.773326;
+	float kr_sin_a = 0.04268792*sh_r - 4.773326;
+
+
+	float km_exp_b = 30.29522*pow(sh_m, 0.4533639);
+	float kr_exp_b = 30.29522*pow(sh_r, 0.4533639);
+
+	float km_exp_a = 0.002524803*sh_m - 1.745569;
+	float kr_exp_a = 0.002524803*sh_r - 1.745569;
+
+	float km_sin = km_sin_a + km_sin_b / (1 + pow((sun_alt_deg / div_xm), 1.22));
+	float km_exp = km_exp_a + km_exp_b / (1 + pow((sun_alt_deg / div_xm), 1.22));
+
+	float kr_sin = kr_sin_a + kr_sin_b / (1 + pow((sun_alt_deg / div_xr), 1.22));
+	float kr_exp = kr_exp_a + kr_exp_b / (1 + pow((sun_alt_deg / div_xr), 1.22));
+
+	if (sun_alt_deg < 0)
+	{
+		float afterdark = 1.45;
+		km_sin = (km_sin_b*pow(afterdark, -sun_alt_deg));
+		km_exp = (km_exp_b*pow(afterdark, -sun_alt_deg));
+		kr_sin = (kr_sin_b*pow(afterdark, -sun_alt_deg));
+		kr_exp = (kr_exp_b*pow(afterdark, -sun_alt_deg));
+	}
+
+	const float view_angle = asin(rd.z);
+	const float sl = totald / VIEWDIR_SAMPLES;
+	for (float sampleIndex = 0.0f; sampleIndex < VIEWDIR_SAMPLES; ++sampleIndex)
+	{
+		float3 sp = ro + rd * (sampleIndex + 0.5f) * sl;
+		float h = length(sp) - EARTH_RS;
+		float hr = exp(-h / sh_r) * sl;
+		odr += hr;
+		float hm = exp(-h / sh_m) * sl;
+		odm += hm;
+		float tm;
+		float sp_alt = PI_2 - asin(EARTH_RS / length(sp));
+		// sp_alt += acos(normalize(sp).z) + sun_alt;
+		float coef = compute_sun_visibility(sp_alt);
+		if (coef > 0.0)
+		{
+			const float odlm = hm * (km_sin*sin(view_angle) + km_exp*exp(-7.0f * view_angle)) / 255.0f;
+			const float odlr = hr * (kr_sin*sin(view_angle) + kr_exp*exp(-7.0f * view_angle)) / 255.0f;
+			const float3 tau = RayleighScattering * (odr + odlr) + MieScattering * 1.05f * (odm + odlm);
+			const float3 attenuation = float3(exp(-tau.x), exp(-tau.y), exp(-tau.z));
+
+			sumr += hr * attenuation * coef;
+			summ += hm * attenuation * coef;
+
+		}
+	}
+	return sumr;
+}
+
+float sky_phase_r(float mu2)
+{
+	return (3.0 / (16.0 * PI)) * (1.0 + mu2);
+}
+
+float sky_phase_m(float mu, float mc)
+{
+	float mu2 = mu * mu;
+	float mc2 = mc * mc;
+	return ((3.0 / (8.0 * PI)) * ((1.0 - mc2) * (1.0 + mu2))) /
+		((2.0 + mc2) * pow(1.0 + mc2 - 2.0 * mc * mu, 1.5));
+}
+
+float4 sky_light_apply_phase(float3 summ, float3 sumr, float3 V, float3 sun_dir)
+{
+	float  mu = dot(V, normalize(sun_dir));
+	float  phase_m = sky_phase_m(mu, MiePhaseG);
+	float  phase_r = sky_phase_r(mu * mu);
+	float4 result = float4(SUN_INT * SceneLights[0].Intensity * (sumr * phase_r * (RayleighScattering) + summ * phase_m * (MieScattering)), 1.0);
+	return result;
+}
+
+float3 sky_light(float3 V, float3 sun_dir)
+{
+	float3 summ, sumr;
+	compute_sky_light_approx(float3(0.0f, 0.0f, EARTH_RS + 0.1f), V, sun_dir, summ, sumr);
+	return sky_light_apply_phase(summ, sumr, V, sun_dir).xyz;
+}
+
+float3 ComputePlanetV(float3 planet_pos, float3 V)
+{
+	float3 planet_offset = EyePosWorld.xyz - planet_pos + V * dot(planet_pos - EyePosWorld.xyz, V);
+	float3 Oz = normalize(EyePosWorld.xyz - planet_pos);
+	float3 Oy = normalize(cross(Oz, float3(1.0f, 0.0f, 0.0f)));
+	float3 Ox = cross(Oy, Oz);
+	float2 phi = normalize(float2(dot(planet_offset, Ox), dot(planet_offset, Oy))); 
+
+	float theta = clamp((length(planet_offset) + 10.0) / 20.0f - 1.0f, -1.0f, 1.0f) * PI_2;
+	return float3(
+		cos(theta) * phi.x,
+		cos(theta) * phi.y,
+		sin(theta)
+	);
+}
+
+float3 PlanetSurfaceSunlight(float3 skyV, float3 normal)
+{
+	float bfactor = max(0, skyV.z + 0.5);
+	float3 sky = sky_light(skyV, -AtmosphereLightDirWorld.xyz);
+	bfactor *= max(0, dot(normal, -SceneLights[0].DirWorld.xyz));
+	return sky * bfactor;
+}
+
+#endif // __PLANET_ATMOSPHERE_FH

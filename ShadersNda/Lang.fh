@@ -1,0 +1,1169 @@
+#define JOIN(x, y) JOIN2(x, y)
+#define JOIN2(x, y) x ## y
+
+#define SHADER_MODEL_HLSL6_0 300
+#define SHADER_MODEL_HLSL6_6 400
+#define SHADER_MODEL_GLSL410 101
+#define SHADER_MODEL_GLSL500 201
+
+#define IS_SHADER_MODEL_BASE(curr_model, ask_model) (JOIN(SHADER_MODEL_, ask_model) && curr_model == JOIN(SHADER_MODEL_, ask_model))
+#define MIN_SHADER_MODEL_BASE(curr_model, ask_model) (JOIN(SHADER_MODEL_, ask_model) && curr_model >= JOIN(SHADER_MODEL_, ask_model))
+
+#define _SHADER_STAGE_PS 0
+#define _SHADER_STAGE_VS 1
+#define _SHADER_STAGE_CS 2
+
+#if defined(__GLSLC_VER_MAJOR)
+	#define NVN
+#endif
+#if defined(__PSSL__)
+	#define PSSL
+#endif
+#if defined(__XBOX_SCARLETT)
+#	define XBOX_SCARLETT
+#endif
+#if defined(XBOX_SCARLETT)
+#	define XBOX
+#endif
+
+// Copy of C's "float.h" header macros
+#define FLT_MAX 3.402823466e+38f // max value
+
+#if defined(HLSL)
+	#define IS_SHADER_MODEL(model) IS_SHADER_MODEL_BASE(HLSL, model)
+	#define MIN_SHADER_MODEL(model) MIN_SHADER_MODEL_BASE(HLSL, model)
+#elif defined(GLSL)
+	#define IS_SHADER_MODEL(model) IS_SHADER_MODEL_BASE(GLSL, model)
+	#define MIN_SHADER_MODEL(model) MIN_SHADER_MODEL_BASE(GLSL, model)
+#endif
+
+#if defined(HLSL)
+	#define COH_COHERENT     globallycoherent
+	#define COH_NON_COHERENT 
+
+	// Accourding to HLSL documentation (https://docs.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-variable-syntax):
+	// Global variables that are not marked static or extern are not compiled into the shader.
+	// The compiler does not automatically set default values for global variables and cannot use them in optimizations. 
+	#define GLOBAL_CONST static const
+	#define METHOD_CONST
+#elif defined(GLSL)
+	#define COH_COHERENT     coherent
+	#define COH_NON_COHERENT
+	#define GLOBAL_CONST const
+#elif defined(PSSL)
+	#include "PsslLang.fh"
+#else
+	#error "Unsupported shading language!"
+#endif
+
+#if defined(HLSL) || defined(PSSL)
+	// flow control constructs
+	#define LOOP [loop]
+	#define UNROLL_LOOP [unroll]
+	#define BRANCH [branch]
+	#define FLATTEN [flatten]
+
+	#if defined(HLSL)
+		#pragma warning(disable : 3571) // The pow(f, e) intrinsic function won't work for negative f, ...
+		#pragma warning(disable : 3556) // Integer modulus may be much slower, try using uints if possible. 
+		#pragma warning(disable : 4537) // global coherent mismatch
+
+		#if defined(__SHADER_STAGE_PIXEL)
+		#	define _CURRENT_SHADER_STAGE _SHADER_STAGE_PS
+		#elif defined(__SHADER_STAGE_VERTEX)
+		#	define _CURRENT_SHADER_STAGE _SHADER_STAGE_VS
+		#elif defined(__SHADER_STAGE_COMPUTE)
+		#	define _CURRENT_SHADER_STAGE _SHADER_STAGE_CS
+		#elif !defined(RENDER_STATE)
+		#	error Shader stage not implemented!
+		#endif
+
+		#define DEFINE_INTERPS  struct vertout_s { linear noperspective centroid float4 _pos: SV_POSITION;
+
+		#define DECL_FLAT_INTERP(type, name) nointerpolation type name: name
+		#define DECL_NONPERSPECTIVE_INTERP(type, name) noperspective type name: name
+		#define DECL_RT_SLICE(name) nointerpolation uint name : SV_RenderTargetArrayIndex
+
+		#if !defined(RENDER_STATE)
+			#define DECL_FO_RT(type, name, reg) FRAG_FMT(type) name: JOIN(SV_TARGET, reg)
+			#define DECL_FO_BLEND(name) float4 name: SV_TARGET1
+			#define DECL_FO_DEPTH float depth: SV_Depth
+			#define DECL_FO_GE_DEPTH float depth: SV_DepthGreaterEqual
+			#define DECL_FO_LE_DEPTH float depth: SV_DepthLessEqual
+			#define DECL_FO_STENCIL uint stencil: SV_StencilRef
+		#endif
+
+		#define BEGIN_VERT_SHADER \
+			[RootSignature(COMPILE_TIME_ROOT_SIGNATURE)] \
+			vertout_s VertexShaderMain(vertin_s _in, uint vid___ : SV_VertexID, uint iid__ : SV_InstanceID) { vertout_s _interp;
+
+		#define BEGIN_FRAG_SHADER \
+			[RootSignature(COMPILE_TIME_ROOT_SIGNATURE)] \
+			fragout_s PixelShaderMain(vertout_s _interp, bool _vface: SV_ISFRONTFACE, uint pid__: SV_PrimitiveID) { fragout_s _out;
+		#define FRAG_PRIMITIVE_ID pid__
+
+		#define BEGIN_COMPUTE_SHADER(_size_x, _size_y, _size_z) \
+			[RootSignature(COMPILE_TIME_ROOT_SIGNATURE)][numthreads(_size_x, _size_y, _size_z)] \
+			void ComputeShaderMain(uint3 DISPATCH_THREAD_ID : SV_DispatchThreadID, uint3 DISPATCH_GROUP_ID : SV_GroupID, uint3 GROUP_THREAD_ID : SV_GroupThreadID, uint GROUP_THREAD_INDEX : SV_GroupIndex) {
+		#define END_COMPUTE_SHADER }
+
+		#define _fmt_HALF_FMT  min16float
+		#define _fmt_HALF2_FMT min16float
+		#define _fmt_HALF3_FMT min16float
+		#define _fmt_HALF4_FMT min16float
+
+		#define BUFFER Buffer
+		#define RW_BUFFER RWBuffer
+		#define RAW_BUFFER ByteAddressBuffer
+		#define RW_RAW_BUFFER(coh) JOIN(COH_, coh) RWByteAddressBuffer
+		#define RW_TEXTURE_2D RWTexture2D
+		#define RW_TEXTURE_3D RWTexture3D
+		#define TEXTURE_ARRAY Texture2DArray
+		#define RW_TEXTURE_ARRAY RWTexture2DArray
+
+		#define RW_RESOURCE_TYPE(type, fmt, cmp, coh) JOIN(COH_, coh) type<JOIN(fmt, cmp)>
+		#define STRUCTURED_BUFFER(fmt) StructuredBuffer<fmt>
+		#define RW_STRUCTURED_BUFFER(fmt, coh) JOIN(COH_, coh) RWStructuredBuffer<fmt>
+
+		#define texCubeLod(tex, tc, lod, sampler) tex.SampleLevel(sampler, tc, lod)
+		#define tex2DLod(tex, tc, lod, sampler) tex.SampleLevel(sampler, tc, lod)
+		#define tex2DLodOffset(tex, tc, lod, offset, sampler) tex.SampleLevel(sampler, tc, lod, offset)
+		#define tex2DGrad(tex, tc, dx, dy, sampler) tex.SampleGrad(sampler, tc, dx, dy)
+		#define tex2DCmp(tex, tc, sampler) tex.SampleCmpLevelZero(sampler, tc.xy, tc.z)
+		#define tex2DSliceCmp(tex, tc, slice, sampler) tex.SampleCmpLevelZero(sampler, float3(tc.xy, slice), tc.z)
+		#define tex2DProjCmp(tex, tc, sampler) tex.SampleCmpLevelZero(sampler, (tc).xy/(tc).w, (tc).z/(tc).w)
+		#define tex3DLod(tex, tc, lod, sampler) tex.SampleLevel(sampler, tc, lod)
+
+		#ifndef RENDER_STATE
+			#define SMP_REG_VS(reg) SMP_REG(reg)
+			#define SMP_REG_PS(reg) SMP_REG(reg)
+			#define SMP_REG_CS(reg) SMP_REG(reg)
+
+			#define SRV_REG_VS(reg) SRV_REG(reg)
+			#define SRV_REG_PS(reg) SRV_REG(reg)
+			#define SRV_REG_CS(reg) SRV_REG(reg)
+
+			#define BUF_REG_VS(reg) SRV_REG_VS(reg)
+			#define BUF_REG_PS(reg) SRV_REG_PS(reg)
+			#define BUF_REG_CS(reg) SRV_REG_CS(reg)
+
+			#define UAV_REG_VS(reg) UAV_REG(reg)
+			#define UAV_REG_PS(reg) UAV_REG(reg)
+			#define UAV_REG_CS(reg) UAV_REG(reg)
+		#endif
+
+		#define BEGIN_CBUFFER(name, idx) cbuffer name: register(JOIN(b, idx)) {
+		#define END_CBUFFER };
+	
+		struct __BindlessHeapData {
+			uint DescriptorBase;
+		};
+
+		#define DefineResourceDescriptorHeap(name, reg) ConstantBuffer<__BindlessHeapData> name : register(JOIN(b, reg))
+		#define IndexResourceDescriptorHeapUniform(name, index) ResourceDescriptorHeap[index + name.DescriptorBase]
+		#define IndexResourceDescriptorHeapNonUniform(name, index) ResourceDescriptorHeap[NonUniformResourceIndex(index + name.DescriptorBase)]
+
+		typedef unorm float  unorm_float1;
+		typedef unorm float2 unorm_float2;
+		typedef unorm float3 unorm_float3;
+		typedef unorm float4 unorm_float4;
+		typedef snorm float  snorm_float1;
+		typedef snorm float2 snorm_float2;
+		typedef snorm float3 snorm_float3;
+		typedef snorm float4 snorm_float4;
+
+		#define _fmt_UNORM_FMT  unorm_float
+		#define _fmt_UNORM2_FMT unorm_float
+		#define _fmt_UNORM3_FMT unorm_float
+		#define _fmt_UNORM4_FMT unorm_float
+		#define _fmt_SNORM_FMT  snorm_float
+		#define _fmt_SNORM2_FMT snorm_float
+		#define _fmt_SNORM3_FMT snorm_float
+		#define _fmt_SNORM4_FMT snorm_float
+
+		#define _cmp_UNORM_FMT  1
+		#define _cmp_UNORM2_FMT 2
+		#define _cmp_UNORM3_FMT 3
+		#define _cmp_UNORM4_FMT 4
+		#define _cmp_SNORM_FMT  1
+		#define _cmp_SNORM2_FMT 2
+		#define _cmp_SNORM3_FMT 3
+		#define _cmp_SNORM4_FMT 4
+	
+		#define DefineTexture2DTable(stage, name, slots, reg, fmtcmp) DefineTexture2D(stage, name[slots], reg, fmtcmp)
+		#define IndexTex2DTable(name, index) name[NonUniformResourceIndex(index)]
+	#endif
+
+	#define DefineStructBuffer(  stage, name, reg, fmt)         STRUCTURED_BUFFER(fmt     ) name SRV_REG_##stage(reg)
+	#define DefineRWStructBuffer(stage, name, reg, fmt, coh) RW_STRUCTURED_BUFFER(fmt, coh) name UAV_REG_##stage(reg)
+
+	// vertex inputs
+
+	#define DEFINE_VERT_INP struct vertin_s { struct {
+	#define ENDDEF_VERT_INP } _stuff : VA;};
+
+	#define DECL_VATTR(type, name) _sdr_##type name
+	#define VATTR(name) _in._stuff.name
+	#define VATTR_IN_DECL(name) vertin_s name
+	#define VATTR_IN_VALUE(name) name
+
+	// interpolators
+
+	#define ENDDEF_INTERPS };
+	#define DECL_INTERP(type, name) type name: name
+	#define INTERP(name) _interp.name
+	#define VERT_POS _interp._pos
+	#define FRAG_POS _interp._pos.xy
+	#define FRAG_FRONT_FACING _vface
+
+	// fragment outputs
+
+	#define DEFINE_FRAG_OUTP  struct fragout_s {
+	#define ENDDEF_FRAG_OUTP };
+	#define FRAG_OUT(name) _out.name
+
+	// main vertex shader function format
+	#define VERTEX_ID vid___
+	#define INSTANCE_ID iid__
+	#define VERT_RETURN return _interp
+	#define END_VERT_SHADER VERT_RETURN; }
+	
+	// main fragment shader function format
+	#define FRAG_RETURN return _out
+	#define END_FRAG_SHADER FRAG_RETURN; }
+
+	// compute shader
+
+	#define COMPUTE_RETURN return
+
+	// uniforms
+
+	#define uint1 uint
+	#define int1 int
+	#define float1 float
+
+	#define _fmt_UINT_FMT   uint
+	#define _fmt_UINT2_FMT  uint
+	#define _fmt_UINT3_FMT  uint
+	#define _fmt_UINT4_FMT  uint
+	#define _fmt_INT_FMT    int
+	#define _fmt_INT2_FMT   int
+	#define _fmt_INT3_FMT   int
+	#define _fmt_INT4_FMT   int
+	#define _fmt_FLOAT_FMT  float
+	#define _fmt_FLOAT2_FMT float
+	#define _fmt_FLOAT3_FMT float
+	#define _fmt_FLOAT4_FMT float
+
+	#define _cmp_UINT_FMT   1
+	#define _cmp_UINT2_FMT  2
+	#define _cmp_UINT3_FMT  3
+	#define _cmp_UINT4_FMT  4
+	#define _cmp_INT_FMT    1
+	#define _cmp_INT2_FMT   2
+	#define _cmp_INT3_FMT   3
+	#define _cmp_INT4_FMT   4
+	#define _cmp_FLOAT_FMT  1
+	#define _cmp_FLOAT2_FMT 2
+	#define _cmp_FLOAT3_FMT 3
+	#define _cmp_FLOAT4_FMT 4
+	#define _cmp_HALF_FMT   1
+	#define _cmp_HALF2_FMT  2
+	#define _cmp_HALF3_FMT  3
+	#define _cmp_HALF4_FMT  4
+
+	#define SAMPLER SamplerState
+	#define SAMPLER_CMP SamplerComparisonState
+	#define TEXTURE_2D Texture2D
+	#define TEXTURE_3D Texture3D
+	#define TEXTURE_CUBE TextureCube
+	#define TEXTURE_SHADOW Texture2D
+	#define TEXTURE_SHADOW_ARRAY TEXTURE_ARRAY
+
+	#ifndef RENDER_STATE
+		#define SRV_REG(reg) : register(t##reg)
+		#define SMP_REG(reg) : register(s##reg)
+		#define UAV_REG(reg) : register(u##reg)
+	#else
+		#define SMP_REG_VS(reg) SMP_VS_REG_##reg
+		#define SMP_REG_PS(reg) SMP_PS_REG_##reg
+		#define SMP_REG_CS(reg) SMP_CS_REG_##reg
+	#endif
+
+	#define RESOURCE_TYPE(type, fmtcmp) type<JOIN(FMT_OF(fmtcmp), CMP_OF(fmtcmp))>
+
+	#define DEF_SAMPLER(type, name, reg) type name reg
+	#define DEF_RO_RESOURCE(type, fmt, cmp      , name, reg) type<JOIN(fmt, cmp)> name reg 
+
+	#define DEF_RW_RESOURCE(type, fmt, cmp, ifmt, name, reg, coh) RW_RESOURCE_TYPE(type, fmt, cmp, coh) name reg
+
+	#define DECL_SAMPLER(type, name) type name
+	#define SAMPLER_ARG(name) name
+
+	#define DECL_TEXTURE(type, fmtcmp, name) RESOURCE_TYPE(type, fmtcmp) name
+	#define TEXTURE_ARG(name) name
+
+	// misc
+	#define equal(v1, v2) ((v1) == (v2))
+	#define notEqual(v1, v2) ((v1) != (v2))
+	#define lessThan(v1, v2) ((v1) < (v2))
+	#define lessThanEqual(v1, v2) ((v1) <= (v2))
+	#define greaterThan(v1, v2) ((v1) > (v2))
+	#define greaterThanEqual(v1, v2) ((v1) >= (v2))
+	#define DISCARD clip(-1)
+
+	#define tex2DFetchMS(tex, tc_i, sample) tex.Load(tc_i, sample)
+	#define tex2DFetchOffsetMS(tex, tc_i, sample, offset) tex.Load(tc_i, sample, offset)
+	#define tex2D(tex, tc, sampler) tex.Sample(sampler, tc)
+	#define tex2DBias(tex, tc, bias, sampler) tex.SampleBias(sampler, tc, bias)
+	#define tex2DOffset(tex, tc, offset, sampler) tex.Sample(sampler, tc, offset)
+	#define tex3D(tex, tc, sampler) tex.Sample(sampler, tc)
+	#define tex2DOffset(tex, tc, offset, sampler) tex.Sample(sampler, tc, offset)
+	#define texCube(tex, tc, sampler) tex.Sample(sampler, tc)
+	#define tex2DGatherRed(tex, tc, sampler) tex.GatherRed(sampler, tc)
+	#define tex2DGatherGreen(tex, tc, sampler) tex.GatherGreen(sampler, tc)
+	#define tex2DGatherBlue(tex, tc, sampler) tex.GatherBlue(sampler, tc)
+	#define tex2DGatherRedInt(tex, pos, scale, sampler) tex.GatherRed(sampler, (pos + 0.5f) / scale)
+	#define tex2DGatherRedOffset(tex, tc, offset, sampler) tex.GatherRed(sampler, tc, offset)
+	#define tex2DGatherGreenOffset(tex, tc, offset, sampler) tex.GatherGreen(sampler, tc, offset)
+	#define tex2DGatherBlueOffset(tex, tc, offset, sampler) tex.GatherBlue(sampler, tc, offset)
+	#define tex2DFetchLodOffset(tex, tc, lod, off) tex.Load(int3(tc, lod), off)
+	#define tex2DFetchOffset(tex, tc, off) tex.Load(int3(tc, 0), off)
+	#define tex2DFetchLod(tex, tc, lod) tex.Load(int3(tc, lod))
+	#define tex2DFetch(tex, tc) tex[tc]
+	#define tex3DFetch(tex, tc) tex[tc]
+	#define tex2DProj(tex, tc, sampler) tex.Sample(sampler, tc.xy/(tc).w)
+	#define bufferLoad(buf, idx) buf[idx]
+	#define RW_bufferLoad(buf, tc) buf[tc]
+	#define RW_bufferStore(buf, tc, val) (buf[tc] = val)
+	#define RW_textureLoad(tex, tc) tex[tc]
+	#define RW_textureStore(tex, tc, val) (tex[tc] = val)
+	#define rawBufferLoad(buf, offset, type)    buf.Load<type>(offset)
+	#define RW_rawBufferLoad(buf, offset, type) buf.Load<type>(offset)
+	#define RW_rawBufferStore(buf, offset, val) buf.Store(offset, val)
+
+	#define inout in out
+	#define MAT_ROW3(m, i) m._m ## i ## 0_m ## i ## 1_m ## i ## 2
+	#define MAT_COL3(m, i) m._m0 ## i ## _m1 ## i ## _m2 ## i
+	#define MAT_INDEX(m, row, column) (m._m ## row ## column)
+	#define MAT4TO3(m) (float3x3)(m)
+	float4 TRANSFORM(float4 v, float4x4 m) { return mul(m, v); }
+	float3 TRANSFORM3(float3 v, float3x3 m) { return mul(m, v); }
+	float2 TRANSFORM2(float2 v, float2x2 m) { return mul(m, v); }
+	#define mod fmod
+
+	#define _overloadForAllFMTs(resource_type)  \
+		_getSizeImpl(resource_type<uint>)   \
+		_getSizeImpl(resource_type<uint2>)  \
+		_getSizeImpl(resource_type<uint3>)  \
+		_getSizeImpl(resource_type<uint4>)  \
+		_getSizeImpl(resource_type<int>)    \
+		_getSizeImpl(resource_type<int2>)   \
+		_getSizeImpl(resource_type<int3>)   \
+		_getSizeImpl(resource_type<int4>)   \
+		_getSizeImpl(resource_type<float>)  \
+		_getSizeImpl(resource_type<float2>) \
+		_getSizeImpl(resource_type<float3>) \
+		_getSizeImpl(resource_type<float4>)
+
+	#define _getSizeImpl(type)            \
+	uint2 tex2DSize(type tex)             \
+	{                                     \
+		uint width, height;               \
+		tex.GetDimensions(width, height); \
+		return uint2(width, height);      \
+	}
+
+	_overloadForAllFMTs(RW_TEXTURE_2D)
+
+	#undef _getSizeImpl
+	#define _getSizeImpl(type)                       \
+	uint3 tex2DSize(type tex, uint mip = 0u)         \
+	{                                                \
+		uint width, height, lods;                    \
+		tex.GetDimensions(mip, width, height, lods); \
+		return uint3(width, height, lods);           \
+	}
+
+	_overloadForAllFMTs(TEXTURE_2D)
+	_overloadForAllFMTs(TEXTURE_CUBE)
+
+	#undef _getSizeImpl
+	#define _getSizeImpl(type)                    \
+	uint3 tex2DSize(type tex)                     \
+	{                                             \
+		uint width, height, slices;               \
+		tex.GetDimensions(width, height, slices); \
+		return uint3(width, height, slices);      \
+	}
+
+	_overloadForAllFMTs(RW_TEXTURE_ARRAY)
+
+	#undef _getSizeImpl
+	#define _getSizeImpl(type)                                 \
+	uint4 tex2DSize(type tex, uint mip = 0u)                   \
+	{                                                          \
+		uint width, height, slices, lods;                      \
+		tex.GetDimensions(mip, width, height, slices, lods);   \
+		return uint4(width, height, slices, lods);             \
+	}
+
+	_overloadForAllFMTs(TEXTURE_ARRAY)
+
+	#undef _getSizeImpl
+	#define _getSizeImpl(type)                   \
+	uint3 tex3DSize(type tex)                    \
+	{                                            \
+		uint width, height, depth;               \
+		tex.GetDimensions(width, height, depth); \
+		return uint3(width, height, depth);      \
+	}
+
+	_overloadForAllFMTs(RW_TEXTURE_3D)
+
+	#undef _getSizeImpl
+	#define _getSizeImpl(type)                              \
+	uint4 tex3DSize(type tex, uint mip = 0u)                \
+	{                                                       \
+		uint width, height, depth, lods;                    \
+		tex.GetDimensions(mip, width, height, depth, lods); \
+		return uint4(width, height, depth, lods);           \
+	}
+
+	_overloadForAllFMTs(TEXTURE_3D)
+
+	#undef _getSizeImpl
+	#undef _overloadForAllFMTs
+
+	template<typename Buf> uint bufferSize(Buf buffer)
+	{
+		uint size;
+		buffer.GetDimensions(size);
+		return size;
+	}
+
+	template<typename StructBuf> uint structBufferSize(StructBuf buffer)
+	{
+		uint numElements, stride;
+		buffer.GetDimensions(numElements, stride);
+		return numElements;
+	}
+
+#elif defined(GLSL)
+	// flow control constructs
+	#define LOOP
+	#define UNROLL_LOOP 
+	#define BRANCH
+	#define FLATTEN
+
+	// vertex inputs
+
+	#define PP_COUNTER(name) \
+		@n@pif !defined(name) @n@pdefine name 0@n \
+		@pelif name ==  0 @n@pundef name @n@pdefine name  1@n \
+		@pelif name ==  1 @n@pundef name @n@pdefine name  2@n \
+		@pelif name ==  2 @n@pundef name @n@pdefine name  3@n \
+		@pelif name ==  3 @n@pundef name @n@pdefine name  4@n \
+		@pelif name ==  4 @n@pundef name @n@pdefine name  5@n \
+		@pelif name ==  5 @n@pundef name @n@pdefine name  6@n \
+		@pelif name ==  6 @n@pundef name @n@pdefine name  7@n \
+		@pelif name ==  7 @n@pundef name @n@pdefine name  8@n \
+		@pelif name ==  8 @n@pundef name @n@pdefine name  9@n \
+		@pelif name ==  9 @n@pundef name @n@pdefine name 10@n \
+		@pelif name == 10 @n@pundef name @n@pdefine name 11@n \
+		@pelif name == 11 @n@pundef name @n@pdefine name 12@n \
+		@pelif name == 12 @n@pundef name @n@pdefine name 13@n \
+		@pelif name == 13 @n@pundef name @n@pdefine name 14@n \
+		@pelif name == 14 @n@pundef name @n@pdefine name 15@n \
+		@pelif name == 15 @n@perror "Not supported (idx < 16)!"@n \
+		@pendif@n@l __LINE__
+
+	#define DEFINE_VERT_INP @pifdef VertexShader
+	#define ENDDEF_VERT_INP @pendif
+
+	#define DECL_VATTR(type, name) PP_COUNTER(VATTR_LOCATION_GL) layout(location = VATTR_LOCATION_GL) in JOIN(_sdr_, type) _va_##name
+	#define VATTR(name) _va_##name
+	#define VATTR_IN_DECL(name)
+	#define VATTR_IN_VALUE(name)
+
+	// interpolators
+
+	#define DEFINE_INTERPS
+	#define ENDDEF_INTERPS
+	#define DECL_INTERP(type, name) varying type interp_ ## name
+	#define DECL_FLAT_INTERP(type, name) flat varying type interp_ ## name
+	#define DECL_NONPERSPECTIVE_INTERP(type, name) noperspective type interp_ ## name
+	#define INTERP(name) interp_ ## name
+	#define FRAG_POS gl_FragCoord.xy
+	#define FRAG_FRONT_FACING gl_FrontFacing
+
+	@pifdef FragmentShader
+	@pdefine VERT_POS gl_FragCoord
+	@pdefine varying in
+	@pelse
+	@pdefine VERT_POS _vert_pos
+	@pdefine varying out
+	@pendif
+
+	// fragment outputs
+
+	#define DEFINE_FRAG_OUTP @pifdef FragmentShader
+	#if !defined(RENDER_STATE)
+		#define DECL_FO_RT(type, name, reg) layout(location = reg) out FRAG_FMT(type) _fo_##name
+		#define DECL_FO_BLEND(name) layout(location = 1) out float4 _fo_##name
+		#define DECL_FO_DEPTH @pdefine _fo_depth gl_FragDepth@n@l __LINE__
+		#define DECL_FO_GE_DEPTH layout(depth_greater) out float gl_FragDepth; @n DECL_FO_DEPTH
+		#define DECL_FO_LE_DEPTH layout(depth_less) out float gl_FragDepth; @n DECL_FO_DEPTH
+	#endif
+	#define ENDDEF_FRAG_OUTP @pendif
+	#define FRAG_OUT(name) _fo_##name
+
+	// vertex shader
+
+	#define BEGIN_VERT_SHADER @n@pifdef VertexShader@nvoid main() { vec4 _vert_pos;@n@l __LINE__
+	#define VERT_RETURN gl_Position = vec4(_vert_pos.x, _vert_pos.y, _vert_pos.z*2.0 - _vert_pos.w, _vert_pos.w); return
+	#define END_VERT_SHADER VERT_RETURN; }@n@pendif@n@l __LINE__
+	#define VERTEX_ID uint(gl_VertexID)
+	#define INSTANCE_ID gl_InstanceID
+	// fragment shader
+
+	#define BEGIN_FRAG_SHADER @n@pifdef FragmentShader@nvoid main() {@n@l __LINE__
+	#define FRAG_RETURN return
+	#define END_FRAG_SHADER }@n@pendif@n@l __LINE__
+
+	// compute shader
+	#define DISPATCH_THREAD_ID gl_GlobalInvocationID
+	#define GROUP_THREAD_ID gl_LocalInvocationID
+	#define GROUP_THREAD_INDEX gl_LocalInvocationIndex
+	#define DISPATCH_GROUP_ID gl_WorkGroupID
+	#define BEGIN_COMPUTE_SHADER(_size_x, _size_y, _size_z) \
+		@pdefine ComputeShaderMain@n \
+		layout(local_size_x = _size_x, local_size_y = _size_y, local_size_z = _size_z) in; \
+		@n@pifdef ComputeShader@nvoid main() {@n@l __LINE__
+	#define END_COMPUTE_SHADER } @n@pendif@n@l __LINE__
+	#define COMPUTE_RETURN return
+
+	// uniforms
+
+	#define fsampler        sampler
+	#define fsamplerShadow  samplerShadow 
+	#define fsamplerCube    samplerCube
+	#define fimage2D        image2D
+	#define fimage3D        image3D
+	#define ftexture2D      texture2D
+	#define ftexture2DArray texture2DArray
+	#define ftexture3D      texture3D
+	#define ftextureCube    textureCube
+
+	#define uvec1           uint
+	#define ivec1           int
+	#define fvec1           float
+	#define fvec2           vec2
+	#define fvec3           vec3
+	#define fvec4           vec4
+
+	#define _fmt_UINT_FMT    u
+	#define _fmt_UINT2_FMT   u
+	#define _fmt_UINT4_FMT   u
+	#define _fmt_INT_FMT     i
+	#define _fmt_INT2_FMT    i
+	#define _fmt_INT4_FMT    i
+	#define _fmt_FLOAT_FMT   f
+	#define _fmt_FLOAT2_FMT  f
+	#define _fmt_FLOAT3_FMT  f
+	#define _fmt_FLOAT4_FMT  f
+	#define _fmt_HALF_FMT    h
+	#define _fmt_HALF2_FMT   h
+	#define _fmt_HALF3_FMT   h
+	#define _fmt_HALF4_FMT   h
+
+	#define _cmp_UINT_FMT    1
+	#define _cmp_UINT2_FMT   2
+	#define _cmp_UINT4_FMT   4
+	#define _cmp_INT_FMT     1
+	#define _cmp_INT2_FMT    2
+	#define _cmp_INT4_FMT    4
+	#define _cmp_FLOAT_FMT   1
+	#define _cmp_FLOAT2_FMT  2
+	#define _cmp_FLOAT3_FMT  3
+	#define _cmp_FLOAT4_FMT  4
+	#define _cmp_HALF_FMT    1
+	#define _cmp_HALF2_FMT   2
+	#define _cmp_HALF3_FMT   3
+	#define _cmp_HALF4_FMT   4
+
+	#define UNORM_FMT  FLOAT_FMT
+	#define UNORM2_FMT FLOAT2_FMT
+	#define UNORM3_FMT FLOAT3_FMT
+	#define UNORM4_FMT FLOAT4_FMT
+	#define SNORM_FMT  FLOAT_FMT
+	#define SNORM2_FMT FLOAT2_FMT
+	#define SNORM3_FMT FLOAT3_FMT
+	#define SNORM4_FMT FLOAT4_FMT
+
+	#define SAMPLER sampler
+	#define SAMPLER_CMP samplerShadow
+	#define RW_TEXTURE_2D image2D
+	#define RW_TEXTURE_3D image3D
+	#define RW_TEXTURE_ARRAY image2DArray
+	#define TEXTURE_2D texture2D
+	#define TEXTURE_3D texture3D
+	#define TEXTURE_CUBE textureCube
+	#define TEXTURE_ARRAY texture2DArray
+	#define TEXTURE_SHADOW texture2D
+	#define TEXTURE_SHADOW_ARRAY texture2DArray
+
+	#ifndef RENDER_STATE
+		#define SRV_REG_VS(reg) @n@pifdef VertexShader@n layout(binding=reg)@n@pendif@n@l __LINE__
+		#define SRV_REG_PS(reg) @n@pifdef FragmentShader@n layout(binding=reg)@n@pendif@n@l __LINE__
+		#define SRV_REG_CS(reg) @n@pifdef ComputeShader@n layout(binding=reg)@n@pendif@n@l __LINE__
+
+		#define BUF_REG_VS(reg)  layout(std430 @n@pifdef VertexShader@n , binding=reg @n@pendif@n)@n@l __LINE__
+		#define BUF_REG_PS(reg)  layout(std430 @n@pifdef FragmentShader@n , binding=reg @n@pendif@n)@n@l __LINE__
+		#define BUF_REG_CS(reg)  layout(std430 @n@pifdef ComputeShader@n , binding=reg @n@pendif@n)@n@l __LINE__
+
+		#define SMP_REG_VS(reg) @n@pifdef VertexShader@n layout(binding=reg)@n@pendif@n@l __LINE__
+		#define SMP_REG_PS(reg) @n@pifdef FragmentShader@n layout(binding=reg)@n@pendif@n@l __LINE__
+		#define SMP_REG_CS(reg) @n@pifdef ComputeShader@n layout(binding=reg)@n@pendif@n@l __LINE__
+
+		#define UAV_REG_VS(reg) (reg)
+		#define UAV_REG_PS(reg) (reg)
+		#define UAV_REG_CS(reg) (reg)
+	#else
+		#define SMP_REG_VS(reg) SMP_VS_REG_##reg
+		#define SMP_REG_PS(reg) SMP_PS_REG_##reg
+		#define SMP_REG_CS(reg) SMP_CS_REG_##reg
+
+		#define SRV_REG_VS(reg) SRV_VS_REG_##reg
+		#define SRV_REG_PS(reg) SRV_PS_REG_##reg
+		#define SRV_REG_CS(reg) SRV_CS_REG_##reg
+
+		#define BUF_REG_VS(reg) SRV_REG_VS(reg)
+		#define BUF_REG_PS(reg) SRV_REG_PS(reg)
+		#define BUF_REG_CS(reg) SRV_REG_CS(reg)
+	#endif
+
+	#define DEF_SAMPLER(type, name, reg) reg uniform type name
+	#define DEF_RO_RESOURCE(type, fmt, cmp, name, reg) reg uniform JOIN(fmt,type) name
+	#define DEF_RW_RESOURCE(type, fmt, cmp, ifmt, name, reg, coh) layout(binding = reg, JOIN(_rwt_,ifmt)) JOIN(COH_, coh) uniform JOIN(fmt,type) name
+
+	#define DEF_SSBO(name, reg, fmt, cmp, coh) reg JOIN(COH_, coh) buffer JOIN(buf,name) { JOIN(JOIN(fmt, vec), cmp) name[]; }
+
+	#define DECL_SAMPLER(type, name) type name
+	#define SAMPLER_ARG(name) name
+
+	#define DECL_TEXTURE(type, fmtcmp, name) JOIN(FMT_OF(fmtcmp),type) name
+	#define TEXTURE_ARG(name) name
+
+	// types
+
+	#define int4 ivec4
+	#define int3 ivec3
+	#define int2 ivec2
+	#define uint2 uvec2
+	#define uint3 uvec3
+	#define uint4 uvec4
+	#define bool4 bvec4
+	#define bool3 bvec3
+	#define bool2 bvec2
+	#define samplerCUBE samplerCube
+	#define half float
+	#define half2 vec2
+	#define half3 vec3
+	#define half4 vec4
+	#define float4 vec4
+	#define float3 vec3
+	#define float2 vec2
+	#define matrix mat4
+	#define float2x2 mat2
+	#define float3x3 mat3
+	#define float4x4 mat4
+
+	// funcs
+	
+	float  asfloat(int  x) { return intBitsToFloat(x); }
+	float2 asfloat(int2 x) { return intBitsToFloat(x); }
+	float3 asfloat(int3 x) { return intBitsToFloat(x); }
+	float4 asfloat(int4 x) { return intBitsToFloat(x); }
+
+	float  asfloat(uint  x) { return uintBitsToFloat(x); }
+	float2 asfloat(uint2 x) { return uintBitsToFloat(x); }
+	float3 asfloat(uint3 x) { return uintBitsToFloat(x); }
+	float4 asfloat(uint4 x) { return uintBitsToFloat(x); }
+
+	int  asint(float  x) { return floatBitsToInt(x); }
+	int2 asint(float2 x) { return floatBitsToInt(x); }
+	int3 asint(float3 x) { return floatBitsToInt(x); }
+	int4 asint(float4 x) { return floatBitsToInt(x); }
+
+	uint  asuint(float  x) { return floatBitsToUint(x); }
+	uint2 asuint(float2 x) { return floatBitsToUint(x); }
+	uint3 asuint(float3 x) { return floatBitsToUint(x); }
+	uint4 asuint(float4 x) { return floatBitsToUint(x); }
+
+	#define rcp(x) (1.0f / (x)) 
+	#define frac fract
+	#define lerp mix
+	#define rsqrt inversesqrt
+	#define groupshared shared
+	#define static uniform
+	#define sincos(angle, s, c) s = sin(angle), c = cos(angle)
+	#define clip(val) if(val < 0) DISCARD;
+	#define saturate(x) clamp(x, 0.0, 1.0)
+	#define mad(a, b, c) ((a)*(b) + (c))
+	#define log10(num) log2(num)*0.30102999566f
+	#define atan2(y, x) atan(y, x)
+	void GroupMemoryBarrierWithGroupSync() { 
+#ifdef ComputeShader
+		memoryBarrierShared(); barrier(); 
+#endif
+	}
+	#define InterlockedMin(dest, val, org) org = atomicMin(dest, val)
+	#define InterlockedMax(dest, val, org) org = atomicMax(dest, val)
+	#define InterlockedAdd(dest, val, org) org = atomicAdd(dest, val)
+	#define InterlockedCompareExchange(dest, comp, val, org) org = atomicCompSwap(dest, comp, val)
+	//#define TRANSFORM(vec, mat) ((mat) * (vec))
+	#define TRANSFORM(vec, mat) float4( \
+		dot(vec, float4((mat)[0][0], (mat)[0][1], (mat)[0][2], (mat)[0][3])), \
+		dot(vec, float4((mat)[1][0], (mat)[1][1], (mat)[1][2], (mat)[1][3])), \
+		dot(vec, float4((mat)[2][0], (mat)[2][1], (mat)[2][2], (mat)[2][3])), \
+		dot(vec, float4((mat)[3][0], (mat)[3][1], (mat)[3][2], (mat)[3][3])))
+	#define TRANSFORM3(vec, mat) float3( \
+		dot(vec, float3((mat)[0][0], (mat)[0][1], (mat)[0][2])), \
+		dot(vec, float3((mat)[1][0], (mat)[1][1], (mat)[1][2])), \
+		dot(vec, float3((mat)[2][0], (mat)[2][1], (mat)[2][2])))
+	#define TRANSFORM2(vec, mat) float2( \
+		dot(vec, float2((mat)[0][0], (mat)[0][1])), \
+		dot(vec, float2((mat)[1][0], (mat)[1][1])))
+
+	// misc
+	@pifdef FragmentShader
+	@pdefine DISCARD discard
+	@pdefine ddx dFdx
+	@pdefine ddy dFdy
+	@pdefine ddx_fine dFdxFine
+	@pdefine ddy_fine dFdyFine
+	@pelse
+	@pdefine DISCARD
+	@pdefine ddx
+	@pdefine ddy
+	@pdefine ddx_fine
+	@pdefine ddy_fine
+	@pendif
+	
+	@pifndef FragmentShader
+	@pdefine fwidth
+	@pendif
+
+	sampler2D getSampler(texture2D tex, sampler samp) { return sampler2D(tex, samp); }
+	sampler2D getSampler(texture2D tex) { return sampler2D(uint64_t(tex)); }
+	usampler2D getSampler(utexture2D tex, sampler samp) { return usampler2D(tex, samp); }
+	usampler2D getSampler(utexture2D tex) { return usampler2D(uint64_t(tex)); }
+	isampler2D getSampler(itexture2D tex, sampler samp) { return isampler2D(tex, samp); }
+	isampler2D getSampler(itexture2D tex) { return isampler2D(uint64_t(tex)); }
+	
+	sampler3D getSampler(texture3D tex, sampler samp) { return sampler3D(tex, samp); }
+	sampler3D getSampler(texture3D tex) { return sampler3D(uint64_t(tex)); }
+	usampler3D getSampler(utexture3D tex, sampler samp) { return usampler3D(tex, samp); }
+	usampler3D getSampler(utexture3D tex) { return usampler3D(uint64_t(tex)); }
+	isampler3D getSampler(itexture3D tex, sampler samp) { return isampler3D(tex, samp); }
+	isampler3D getSampler(itexture3D tex) { return isampler3D(uint64_t(tex)); }
+	
+	samplerCube getSampler(textureCube tex, sampler samp) { return samplerCube(tex, samp); }
+	samplerCube getSampler(textureCube tex) { return samplerCube(uint64_t(tex)); }
+
+	sampler2DArray getSampler(texture2DArray tex, sampler samp) { return sampler2DArray(tex, samp); }
+	sampler2DArray getSampler(texture2DArray tex) { return sampler2DArray(uint64_t(tex)); }
+
+	sampler2DShadow getSampler(texture2D tex, samplerShadow samp) { return sampler2DShadow(tex, samp); }
+	sampler2DArrayShadow getSampler(texture2DArray tex, samplerShadow samp) { return sampler2DArrayShadow(tex, samp); }
+
+	#define MAT_ROW3(m, i) ((m)[i].xyz) // flip because opengl's matrices are column major
+	#define MAT_COL3(m, i) vec3((m)[0][i], (m)[1][i], (m)[2][i])
+	#define MAT_INDEX(m, row, column) (m[column][row])
+	#define MAT4TO3(m) mat3(m)
+	#define tex2DSize(tex, mip) textureSize(getSampler(tex), mip)
+	#define tex2DGatherRed(tex, tc) textureGather(getSampler(tex), tc)
+	#define tex2DGatherGreen(tex, tc) textureGather(getSampler(tex), tc, 1)
+	#define tex2DGatherBlue(tex, tc) textureGather(getSampler(tex), tc, 2)
+	#define tex2DGatherRedInt(tex, pos, scale) textureGather(getSampler(tex), (pos + 0.5f) / scale)
+	#define tex2DGatherRedOffset(tex, tc, offset) textureGatherOffset(getSampler(tex), tc, offset)
+	#define tex2DGatherGreenOffset(tex, tc, offset) textureGatherOffset(getSampler(tex), tc, offset, 1)
+	#define tex2DGatherBlueOffset(tex, tc, offset) textureGatherOffset(getSampler(tex), tc, offset, 2)
+	#define tex2DFetchLodOffset(tex, tc, lod, off) texelFetchOffset(getSampler(tex), tc, lod, off)
+	#define tex2DFetchOffset(tex, tc, off) texelFetchOffset(getSampler(tex), tc, 0, off)
+	#define tex2DFetchLod(tex, tc, lod) texelFetch(getSampler(tex), tc, lod)
+	#define tex2DFetch(tex, tc) texelFetch(getSampler(tex), tc, 0)
+	#define tex3DFetch(tex, tc) texelFetch(getSampler(tex), tc, 0)
+	#define tex2DCmp(tex, tc) texture(getSampler(tex, JOIN(_sampler_,tex)), tc)
+	#define tex2DSliceCmp(tex, tc, slice) texture(getSampler(tex, JOIN(_sampler_,tex)), float4(tc.xy, slice, tc.z))
+	#define tex2DProjCmp(tex, tc) textureProj(getSampler(tex, JOIN(_sampler_,tex)), tc)
+	#define tex2D(tex, tc) texture(getSampler(tex, JOIN(_sampler_,tex)), tc)
+	#define tex2DOffset(tex, tc, offset) textureOffset(getSampler(tex, JOIN(_sampler_,tex)), tc, offset)
+	#define tex3D(tex, tc) texture(getSampler(tex, JOIN(_sampler_,tex)), tc)
+	#define tex3DOffset(tex, tc, offset) textureOffset(getSampler(tex, JOIN(_sampler_,tex)), tc, offset)
+	#define texCube(tex, tc, lod) texture(getSampler(tex, JOIN(_sampler_,tex)), tc)
+	#define texCubeLod(tex, tc, lod) textureLod(getSampler(tex, JOIN(_sampler_,tex)), tc, lod)
+	#define tex2DLod(tex, tc, lod) textureLod(getSampler(tex, JOIN(_sampler_,tex)), tc, lod)
+	#define tex2DLodOffset(tex, tc, lod, offset) textureLodOffset(getSampler(tex, JOIN(_sampler_,tex)), tc, lod, offset)
+	#define tex2DProj(tex, tc) textureProj(getSampler(tex, JOIN(_sampler_,tex)), tc)
+	#define tex2DGrad(tex, tc, dx, dy) textureGrad(getSampler(tex, JOIN(_sampler_,tex)), tc, dx, dy)
+	#define tex3DLod(tex, tc, lod) textureLod(getSampler(tex, JOIN(_sampler_,tex)), tc, lod)
+	#define bufferLoad(buf, idx) buf[int(idx)]
+	#define RW_bufferLoad(buf, idx) buf[int(idx)]
+	#define RW_bufferStore(buf, idx, val) buf[int(idx)] = val
+	#define RW_textureLoad(tex, tc) imageLoad(tex, tc)
+	#define RW_textureStore(tex, tc, val) imageStore(tex, tc, gvec4(val))
+
+	#define BEGIN_CBUFFER(name, reg) layout(std140, binding = reg) uniform name {
+	#define END_CBUFFER };
+
+	#define DefineStructBuffer(  stage, name, reg, fmt)      BUF_REG_##stage(reg)                 readonly buffer JOIN(ssbo, name) { fmt name[]; }
+	#define DefineRWStructBuffer(stage, name, reg, fmt, coh) BUF_REG_##stage(reg) JOIN(COH_, coh)          buffer JOIN(ssbo, name) { fmt name[]; }
+#endif
+
+#define IS_SHADER_STAGE(stage) (_CURRENT_SHADER_STAGE == JOIN(_SHADER_STAGE_, stage))
+
+#if IS_SHADER_STAGE(PS)
+#	define SHADER_STAGE PS
+#elif IS_SHADER_STAGE(VS)
+#	define SHADER_STAGE VS
+#elif IS_SHADER_STAGE(CS)
+#	define SHADER_STAGE CS
+#elif !defined(RENDER_STATE)
+#	error Shader stage not implemented!
+#endif
+
+#define DECL_UNIFORM_ARR(type, name, size) type name[size];
+#define DECL_UNIFORM(type, name) type name;
+
+#if defined(RENDER_STATE)
+	// Available params:
+	// STREAM = vertex buffer to read from
+	// OFFSET = element offset in buffer stride (using this resets auto offsets)
+	// STEP_RATE = give step rate for it (using this enables instancing)
+	#define DECL_VATTR_EXTRA(type, name, params) __DEF_VATTR( name; TYPE = JOIN(fmt_, type); params )
+
+	#undef DECL_VATTR
+	#define DECL_VATTR(type, name) DECL_VATTR_EXTRA(type, name, STREAM = 0) 
+
+	#define DECL_FO_RT(type, name, reg) JOIN(DATA_FORMAT_RT, reg) = JOIN(fmt_, type)
+
+	#undef BEGIN_COMPUTE_SHADER
+	#define BEGIN_COMPUTE_SHADER(_size_x, _size_y, _size_z) \
+		THREAD_GROUP_SIZE_X = _size_x; \
+		THREAD_GROUP_SIZE_Y = _size_y; \
+		THREAD_GROUP_SIZE_Z = _size_z; \
+		void ComputeShaderMain() {
+#else
+	#define DECL_VATTR_EXTRA(type, name, params) DECL_VATTR(type, name)
+#endif
+
+// shader format
+
+#define SDR_FMT(format) JOIN(_sdr_, format)
+
+// Vertex attribute type
+
+#define VAT_FMT(format) SDR_FMT(format)
+
+#define _sdr_float32_c1 float
+#define _sdr_float32_c2 float2
+#define _sdr_float32_c3 float3
+#define _sdr_float32_c4 float4
+
+#define _sdr_uint32_c1 uint
+#define _sdr_uint32_c2 uint2
+#define _sdr_uint32_c3 uint3
+#define _sdr_uint32_c4 uint4
+
+#define _sdr_sint32_c1 int
+#define _sdr_sint32_c2 int2
+#define _sdr_sint32_c3 int3
+#define _sdr_sint32_c4 int4
+
+#define _sdr_float16_c1 float
+#define _sdr_float16_c2 float2
+#define _sdr_float16_c4 float4
+#define _sdr_float_r11g11b10 float3
+
+#define _sdr_unorm16_c1 float
+#define _sdr_snorm16_c1 float
+#define _sdr_unorm16_c2 float2
+#define _sdr_snorm16_c2 float2
+#define _sdr_unorm16_c4 float4
+#define _sdr_snorm16_c4 float4
+
+#define _sdr_uint16_c1 uint
+#define _sdr_sint16_c1 int
+#define _sdr_uint16_c2 uint2
+#define _sdr_sint16_c2 int2
+#define _sdr_uint16_c4 uint4
+#define _sdr_sint16_c4 int4
+
+#define _sdr_unorm8_c1 float
+#define _sdr_snorm8_c1 float
+#define _sdr_unorm8_c2 float2
+#define _sdr_snorm8_c2 float2
+#define _sdr_unorm8_c4 float4
+#define _sdr_snorm8_c4 float4
+#define _sdr_unorm8_bgra float4
+#define _sdr_srgb8_c4 float4
+
+#define _sdr_uint8_c1 uint
+#define _sdr_sint8_c1 int
+#define _sdr_uint8_c2 uint2
+#define _sdr_sint8_c2 int2
+#define _sdr_uint8_c4 uint4
+#define _sdr_sint8_c4 int4
+
+#define _sdr_unorm8_bgra float4
+#define _sdr_srgb8_bgra float4
+
+#define _sdr_unorm8_bgrx float4
+#define _sdr_srgb8_bgrx float4
+
+#define _sdr_unorm_r10g10b10a2 float4
+#define _sdr_unorm_b5g6r5 float3
+
+// Sampler type
+	
+#define SRV_FMT(format) JOIN(_srv_, format)
+#define UAV_FMT(format) SRV_FMT(format)
+
+#define _srv_float32_c1 FLOAT_FMT
+#define _srv_float32_c2 FLOAT2_FMT
+#define _srv_float32_c3 FLOAT3_FMT
+#define _srv_float32_c4 FLOAT4_FMT
+
+#define _srv_uint32_c1 UINT_FMT
+#define _srv_uint32_c2 UINT2_FMT
+#define _srv_uint32_c3 UINT3_FMT
+#define _srv_uint32_c4 UINT4_FMT
+
+#define _srv_sint32_c1 INT_FMT
+#define _srv_sint32_c2 INT2_FMT
+#define _srv_sint32_c3 INT3_FMT
+#define _srv_sint32_c4 INT4_FMT
+
+#define _srv_float16_c1 FLOAT_FMT
+#define _srv_float16_c2 FLOAT2_FMT
+#define _srv_float16_c4 FLOAT4_FMT
+
+#define _srv_unorm16_c1 UNORM_FMT
+#define _srv_snorm16_c1 SNORM_FMT
+#define _srv_unorm16_c2 UNORM2_FMT
+#define _srv_snorm16_c2 SNORM2_FMT
+#define _srv_unorm16_c4 UNORM4_FMT
+#define _srv_snorm16_c4 SNORM4_FMT
+
+#define _srv_uint16_c1 UINT_FMT
+#define _srv_sint16_c1 INT_FMT
+#define _srv_uint16_c2 UINT2_FMT
+#define _srv_sint16_c2 INT2_FMT
+#define _srv_uint16_c4 UINT4_FMT
+#define _srv_sint16_c4 INT4_FMT
+
+#define _srv_unorm8_c1 UNORM_FMT
+#define _srv_snorm8_c1 SNORM_FMT
+#define _srv_unorm8_c2 UNORM2_FMT
+#define _srv_snorm8_c2 SNORM2_FMT
+#define _srv_unorm8_c4 UNORM4_FMT
+#define _srv_snorm8_c4 SNORM4_FMT
+#define _srv_srgb8_c4 FLOAT4_FMT
+
+#define _srv_unorm8_bgra UNORM4_FMT
+#define _srv_srgb8_bgra UNORM4_FMT
+
+#define _srv_unorm8_bgrx UNORM3_FMT
+#define _srv_srgb8_bgrx UNORM3_FMT
+
+#define _srv_uint8_c1 UINT_FMT
+#define _srv_sint8_c1 INT_FMT
+#define _srv_uint8_c2 UINT2_FMT
+#define _srv_sint8_c2 INT2_FMT
+#define _srv_uint8_c4 UINT4_FMT
+#define _srv_sint8_c4 INT4_FMT
+
+#define _srv_unorm_r10g10b10a2 UNORM4_FMT
+#define _srv_float_r11g11b10 FLOAT3_FMT
+#define _srv_unorm_b5g6r5 UNORM3_FMT
+
+// Fragment output type
+	
+#define FRAG_FMT(format) JOIN(_fot_, format)
+
+#define _fot_float32_c1 float4
+#define _fot_float32_c2 float4
+#define _fot_float32_c3 float4
+#define _fot_float32_c4 float4
+
+#define _fot_uint32_c1 uint
+#define _fot_uint32_c2 uint2
+#define _fot_uint32_c3 uint3
+#define _fot_uint32_c4 uint4
+
+#define _fot_sint32_c1 int
+#define _fot_sint32_c2 int2
+#define _fot_sint32_c3 int3
+#define _fot_sint32_c4 int4
+
+#define _fot_float16_c1 float4
+#define _fot_float16_c2 float4
+#define _fot_float16_c4 float4
+
+#define _fot_unorm16_c1 float4
+#define _fot_snorm16_c1 float4
+#define _fot_unorm16_c2 float4
+#define _fot_snorm16_c2 float4
+#define _fot_unorm16_c4 float4
+#define _fot_snorm16_c4 float4
+
+#define _fot_uint16_c1 uint4
+#define _fot_sint16_c1 int4
+#define _fot_uint16_c2 uint4
+#define _fot_sint16_c2 int4
+#define _fot_uint16_c4 uint4
+#define _fot_sint16_c4 int4
+
+#define _fot_unorm8_c1 float4
+#define _fot_snorm8_c1 float4
+#define _fot_unorm8_c2 float4
+#define _fot_snorm8_c2 float4
+#define _fot_unorm8_c4 float4
+#define _fot_snorm8_c4 float4
+#define _fot_srgb8_c4 float4
+
+#define _fot_unorm8_bgra float4
+#define _fot_srgb8_bgra float4
+
+#define _fot_unorm8_bgrx float4
+#define _fot_srgb8_bgrx float4
+
+#define _fot_uint8_c1 uint
+#define _fot_sint8_c1 int
+#define _fot_uint8_c2 uint2
+#define _fot_sint8_c2 int2
+#define _fot_uint8_c4 uint4
+#define _fot_sint8_c4 int4
+
+#define _fot_unorm_r10g10b10a2 float4
+#define _fot_float_r11g11b10 float4
+#define _fot_unorm_b5g6r5 float4
+
+// RW Texture formats
+
+#define _rwt_unorm8_c1 r8
+#define _rwt_unorm8_c2 rg8
+#define _rwt_unorm8_c3 rgb8
+#define _rwt_unorm8_c4 rgba8
+
+#define _rwt_unorm16_c1 r16
+#define _rwt_unorm16_c2 rg16
+#define _rwt_unorm16_c4 rgba16
+
+#define _rwt_unorm_b5g6r5 bgr565
+#define _rwt_unorm_r10g10b10a2 rgb10_a2
+
+#define _rwt_snorm8_c1 r8_snorm
+#define _rwt_snorm8_c2 rg8_snorm
+#define _rwt_snorm8_c4 rgba8_snorm
+
+#define _rwt_snorm16_c1 r16_snorm
+#define _rwt_snorm16_c2 rg16_snorm
+#define _rwt_snorm16_c4 rgba16_snorm
+
+#define _rwt_float32_c1 r32f
+#define _rwt_float32_c2 rg32f
+#define _rwt_float32_c4 rgba32f
+
+#define _rwt_float16_c1 r16f
+#define _rwt_float16_c2 rg16f
+#define _rwt_float16_c4 rgba16f
+
+#define _rwt_float_r11g11b10 r11f_g11f_b10f
+
+#define _rwt_int8_c1 r8i
+#define _rwt_int8_c2 rg8i
+#define _rwt_int8_c4 rgba8i
+
+#define _rwt_int16_c1 r16i
+#define _rwt_int16_c2 rg16i
+#define _rwt_int16_c4 rgba16i
+	
+#define _rwt_int32_c1 r32i
+#define _rwt_int32_c2 rg32i
+#define _rwt_int32_c4 rgba32i
+
+#define _rwt_uint8_c1 r8ui
+#define _rwt_uint8_c2 rg8ui
+#define _rwt_uint8_c4 rgba8ui
+
+#define _rwt_uint16_c1 r16ui
+#define _rwt_uint16_c2 rg16ui
+#define _rwt_uint16_c4 rgba16ui
+
+#define _rwt_uint_r10g10b10a2 rgb10_a2ui
+	
+#define _rwt_uint32_c1 r32ui
+#define _rwt_uint32_c2 rg32ui
+#define _rwt_uint32_c3 rgb32ui
+#define _rwt_uint32_c4 rgba32ui
+
+
+#define _DefineSampler( name, reg ) DEF_SAMPLER( SAMPLER, name, reg )
+#define _DefineSamplerCmp( name, reg ) DEF_SAMPLER( SAMPLER_CMP, name, reg )
+
+#define _DefineTexture2D(        name, reg, fmt, cmp ) DEF_RO_RESOURCE( TEXTURE_2D          , fmt, cmp, name, reg );
+#define _DefineTextureArray(     name, reg, fmt, cmp ) DEF_RO_RESOURCE( TEXTURE_ARRAY       , fmt, cmp, name, reg );
+#define _DefineTextureCube(      name, reg, fmt, cmp ) DEF_RO_RESOURCE( TEXTURE_CUBE        , fmt, cmp, name, reg );
+#define _DefineTexture3D(        name, reg, fmt, cmp ) DEF_RO_RESOURCE( TEXTURE_3D          , fmt, cmp, name, reg );
+
+#ifndef GLSL
+	#define _DefineBuffer(name, reg, fmt, cmp) DEF_RO_RESOURCE( BUFFER              , fmt, cmp, name, reg )
+#else
+	#define _DefineBuffer(name, reg, fmt, cmp) DEF_SSBO(name, reg, fmt, cmp, NON_COHERENT)
+#endif
+
+#define FMT_OF(fmtcmp) JOIN(_fmt_,fmtcmp)
+#define CMP_OF(fmtcmp) JOIN(_cmp_,fmtcmp)
+
+#define DefineRWTexture2D( name, reg, fmtcmp, ifmt, coh ) DEF_RW_RESOURCE( RW_TEXTURE_2D   , FMT_OF(fmtcmp), CMP_OF(fmtcmp), ifmt, name, UAV_REG_CS(reg), coh )
+#define DefineRWTextureArray( name, reg, fmtcmp, ifmt, coh ) DEF_RW_RESOURCE( RW_TEXTURE_ARRAY, FMT_OF(fmtcmp), CMP_OF(fmtcmp), ifmt, name, UAV_REG_CS(reg), coh )
+#define DefineRWTexture3D( name, reg, fmtcmp, ifmt, coh ) DEF_RW_RESOURCE( RW_TEXTURE_3D   , FMT_OF(fmtcmp), CMP_OF(fmtcmp), ifmt, name, UAV_REG_CS(reg), coh )
+
+#ifndef GLSL
+	#define DefineRWBuffer(    name, reg, fmtcmp, ifmt, coh ) DEF_RW_RESOURCE( RW_BUFFER    , FMT_OF(fmtcmp), CMP_OF(fmtcmp), ifmt, name, UAV_REG_CS(reg), coh )
+#else
+	#define DefineRWBuffer(    name, reg, fmtcmp, ifmt, coh ) DEF_SSBO(name, BUF_REG_CS(reg), FMT_OF(fmtcmp), CMP_OF(fmtcmp), coh)
+#endif
+
+#define DefineSampler(stage, name, reg) _DefineSampler(JOIN(name, stage), SMP_REG_##stage(reg))
+#define DefineSamplerCmp(stage, name, reg) _DefineSamplerCmp(JOIN(name, stage), SMP_REG_##stage(reg))
+#define DefineTexture2D(stage, name, reg, fmtcmp) _DefineTexture2D(name, SRV_REG_##stage(reg), FMT_OF(fmtcmp), CMP_OF(fmtcmp))
+#define DefineTextureArray(stage, name, reg, fmtcmp) _DefineTextureArray(name, SRV_REG_##stage(reg), FMT_OF(fmtcmp), CMP_OF(fmtcmp))
+#define DefineTextureCube(stage, name, reg, fmtcmp) _DefineTextureCube(name, SRV_REG_##stage(reg), FMT_OF(fmtcmp), CMP_OF(fmtcmp))
+#define DefineTexture3D(stage, name, reg, fmtcmp) _DefineTexture3D(name, SRV_REG_##stage(reg), FMT_OF(fmtcmp), CMP_OF(fmtcmp))
+#define DefineBuffer(stage, name, reg, fmtcmp) _DefineBuffer(name, BUF_REG_##stage(reg), FMT_OF(fmtcmp), CMP_OF(fmtcmp))
+
+#define DefineRawBuffer(stage, name, reg)                RAW_BUFFER         name SRV_REG_##stage(reg)
+#define DefineRWRawBuffer(stage, name, reg, coh)         RW_RAW_BUFFER(coh) name UAV_REG_##stage(reg)
+
+// depth stencil test control constructs
+// FORCE_EARLY_DEPTH_STENCIL:
+//	This asks for depth and stencil testing only before shader execution regardless of discards in shader.
+//	Could and will produce wrong results when dicarding or exporting depth stencil in shader.
+//	Not compatible with shader depth export on most APIs (PSSL2 is an exception).
+// ENABLE_RE_DEPTH_STENCIL:
+//	This asks for depth and stencil testing before and after shader execution.
+//	Could and will produce wrong results when depth stencil test on rasterization results differ from depth stencil test on shader outputted values.
+//	Should be avoided in cases where the testing overhead is higher than the shading cost.
+#if defined(HLSL)
+	#define FORCE_EARLY_DEPTH_STENCIL [earlydepthstencil]
+	#define ENABLE_RE_DEPTH_STENCIL
+#elif defined(GLSL)
+	#define FORCE_EARLY_DEPTH_STENCIL layout(early_fragment_tests) in;
+	#define ENABLE_RE_DEPTH_STENCIL
+#endif
+
+#define mul Do not use mul, use TRANSFORM instead!

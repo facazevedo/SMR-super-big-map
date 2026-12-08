@@ -1,0 +1,449 @@
+#include "AtmosphereCommon.fh"
+#include "TemperatureVisualization.fh"
+
+
+DefineRawBuffer(VS, PerObjDataBufferVS, regPerObjData_VS);
+DefineRawBuffer(PS, PerObjDataBuffer, regPerObjData);
+
+
+struct WaterObjectData
+{
+	// float4 vertex_color;
+	float2 screen_tc;
+
+	FragmentData fragment;
+	float pixel_depth;
+	float2 frag_pos;
+
+	float3 colorization[4];
+	float2 rm_modifier;
+	float3 color_modifier;
+	float4 foam;
+	float2 direction;
+	float3 distortion;
+	float3 flow;
+	float3 rain_occlusion_pos;
+	TAerialPerspective aerial_perspective;
+
+	float depth_alpha;
+	float4 post_light_data;
+
+	float4 instance_params[3];
+	float2 hreso_instance_params;
+
+	float terrain_depth;
+	float terrain_height;
+	float4 vertex_shader_interps;
+	float3 wave_flow;
+	float3 wave_height;
+	float3 wave_pos;
+	float freezed;
+
+	float3 proj_motion;
+};
+
+// TODO parameters naming
+#define directional_speed instance_params[0].y;
+#define direction_param instance_params[0].z;
+#define turbulence_speed instance_params[0].w;
+#define wave_frequency instance_params[1].x;
+#define normal_intensity instance_params[1].y;
+#define specular_sun instance_params[1].z;
+#define specular_env instance_params[1].w;
+#define depth_scale instance_params[2].z;
+#define displacement_height hreso_instance_params[1].x;
+#define displacement_frequency hreso_instance_params[0].x;
+
+struct WaterTexturesCoordinates
+{
+	float2 base_color[BASECOLOR_SAMPLES];
+	float2 normal[NORMAL_MAP_SAMPLES];
+	#ifdef RM_MAP
+		float2 rm[RM_MAP_SAMPLES];
+	#endif
+	#ifdef AO_MAP
+		float2 ao[AO_MAP_SAMPLES];
+	#endif
+	#ifdef SI_MAP
+		float2 si[SI_MAP_SAMPLES];
+	#endif
+	#ifdef SPECIAL_MAP
+		float2 special[SPECIAL_MAP_SAMPLES];
+	#endif
+	float dummy;
+};
+
+struct WaterTextures
+{
+	float4 base_color[BASECOLOR_SAMPLES];
+	float3 normal[NORMAL_MAP_SAMPLES];
+	#ifdef RM_MAP
+		float3 rm[RM_MAP_SAMPLES];
+	#endif
+	#ifdef AO_MAP
+		float ao[AO_MAP_SAMPLES];
+	#endif
+	#ifdef SI_MAP
+		float si[SI_MAP_SAMPLES];
+	#endif
+	#ifdef SPECIAL_MAP
+		float special[SPECIAL_MAP_SAMPLES];
+	#endif
+	float dummy;
+};
+
+struct InputWaterTextureCoordinates
+{
+	#ifdef BASECOLOR_MAP
+		float2 base_color;
+	#endif
+	#ifdef RM_MAP
+		float2 rm;
+	#endif
+	#ifdef NORMAL_MAP
+		float2 normal;
+	#endif
+	#ifdef AO_MAP
+		float2 ao;
+	#endif
+	#ifdef SI_MAP
+		float2 si;
+	#endif
+	#ifdef SPECIAL_MAP
+		float2 special;
+	#endif
+	float dummy;
+};
+
+struct InputWaterVSData
+{
+	float3 wpos;
+	float distance_to_shore;
+	float terrain_height;
+	float4 instance_params[3];
+	float2 hreso_instance_params;
+	float2 wind_direction;
+	float2 flow_direction;
+	float3 nnV;
+};
+
+struct OutputWaterVSData
+{
+	float3 wpos;
+	float4 interpolators;
+	float3 normal;
+};
+
+uint Hash(uint seed)
+{
+    seed ^= 2747636419u;
+    seed *= 2654435769u;
+    seed ^= seed >> 16;
+    seed *= 2654435769u;
+    seed ^= seed >> 16;
+    seed *= 2654435769u;
+    return seed;
+}
+
+float3 Hash23(float2 seed)
+{
+	return frac(sin(float3(dot(seed.xyx, float3(127.1f, 311.7f, 74.7f)),
+						dot(seed.yxx, float3(269.5f, 183.3f, 246.1f)),
+						dot(seed.xyy, float3(113.5f, 271.9f, 124.6f)))) * 43758.5453123f);
+}
+
+float2 grad(float2 p)  // replace this anything that returns a random vector
+{
+	// 2D to 1D  (feel free to replace by some other)
+	int n = int(p.x) + int(p.y) * 11111;
+
+	// Hugo Elias hash (feel free to replace by another one)
+	n = (n<<13)^n;
+	n = (n*(n*n*15731+789221)+1376312589)>>16;
+
+	// simple random vectors
+	// return float2(cos(float(n)),sin(float(n)));
+	// return 1;
+
+	// Perlin style vectors
+	n &= 7;
+	float2 gr = float2(n&1,n>>1)*2.0-1.0;
+	return ( n>=6 ) ? float2(0.0,gr.x) : 
+	       ( n>=4 ) ? float2(gr.x,0.0) :
+	                          gr;                          
+}
+
+float3 Hash33(float3 seed)
+{
+	return float3(grad(seed.xy).x, grad(seed.xy).y, grad(seed.xy).x);
+}
+
+float random (float2 p) {
+    return frac(sin(dot(p.xy, float2(12.9898,78.233))) * 43758.5453123);
+}
+
+float2 random2 (float2 p) {
+    return frac(sin(float2(dot(p,float2(127.1,311.7)),dot(p,float2(269.5,183.3))))*43758.5453);
+}
+
+float CellularNoise(float2 p, float scale, float speed) {
+	float color = 0;
+ 
+    p *= scale;
+
+    // Tile the space
+    float2 i_st = floor(p);
+    float2 f_st = frac(p);
+
+    float m_dist = 1;  // minimum distance
+
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            // Neighbor place in the grid
+            float2 neighbor = float2(float(x),float(y));
+
+            // Random position from current + neighbor place in the grid
+            float2 pnt = random2(i_st + neighbor);
+
+			// Animate the point
+            pnt = 0.5 + 0.5*sin((AnimTime*speed) + 6.2831*pnt);
+
+			// Vector between the pixel and the point
+            float2 diff = neighbor + pnt - f_st;
+
+            // Distance to the point
+            float dist = length(diff);
+
+            // Keep the closer distance
+            m_dist = min(m_dist, dist);
+        }
+    }
+
+    // Draw the min distance (distance field)
+    color += m_dist;
+
+    // Draw cell center
+    // color += 1-step(0.02, m_dist);
+
+    // Draw grid
+    // color.r += step(0.98, f_st.x) + step(0.98, f_st.y);
+
+    // Show isolines
+    // color -= step(.7,abs(sin(27.0*m_dist)))*.5;
+    return color;
+}
+
+void GerstnerWave(in float2 direction,
+				in float wavelength,
+				in float amplitude,
+				in float speed,
+				in float steepness,
+				in float3 wpos,
+				inout float3 wave,
+				inout float3 normal)
+{
+	direction = normalize(direction);
+	float wi = 2 * PI / wavelength;
+	float Qi = steepness / (max(amplitude, 0.01) * wi); //sqrt(9.8 / (max(amplitude, 0.01) * wi));
+	float phi = speed * wi;
+	float rad = dot(direction, wpos.xy) * wi + AnimTime * phi;
+	
+	normal.x += -1 * amplitude * direction.x * wi * cos(rad);
+	normal.y += -1 * amplitude * direction.y * wi * cos(rad);
+	normal.z += 1;
+	
+	wave.x += cos(rad) * amplitude * direction.x * Qi;
+	wave.y += cos(rad) * amplitude * direction.y * Qi;
+	wave.z += sin(rad) * amplitude;
+}
+
+void HexTile(in float2 uv,
+			in float tiling,
+			in float sharpness,
+			inout float2 uv1,
+			inout float2 uv2,
+			inout float2 uv3,
+			inout float3 uv_weights)
+{	
+	uv *= tiling;
+	uv.x = uv.x - (uv.y * (0.5f/(1.732f/2.0f)));
+	uv.y = uv.y * (1.0f/(1.732f/2.0f));
+
+	float uv_step = floor(uv.x) - floor(uv.y);
+	// float3 grid = round(frac((float3(0,1,2) + uv_step) * 0.33333f + 1.66666f)); (floating point error?)
+	float3 grid = round(frac(((float3(0.0f,1.0f,2.0f) + uv_step) * (1.00f/3.00f)) + (5.00f/3.00f)));
+
+	float2 grid_mask = frac(uv);
+	float d = (frac(uv.x) + frac(uv.y)) - 1;  
+	if (d > 0)
+		grid_mask = 1 - frac(uv.yx);
+
+	float3 hex_grid = float3(abs(d), grid_mask.x, grid_mask.y);
+	hex_grid = float3(dot(grid.zxy, hex_grid), dot(grid.yzx, hex_grid), dot(grid.xyz, hex_grid));
+	hex_grid = pow(hex_grid, sharpness);
+	hex_grid /= dot(hex_grid, float3(1.0f,1.0f,1.0f));
+
+	uv1 = floor(uv)  + grid.xy;
+	uv2 = floor(uv)  + grid.zx;
+	uv3 = floor(uv)  + grid.yz;
+	// uv3 = test(uv3);
+	uv_weights = hex_grid;
+}
+
+float2 RotateUV(float2 uv, float rotation)
+{
+    float mid = 0.5;
+    return float2(
+    	cos(rotation) * (uv.x - mid) + sin(rotation) * (uv.y - mid) + mid,
+    	cos(rotation) * (uv.y - mid) - sin(rotation) * (uv.x - mid) + mid);
+}
+
+float2 UVTransform(float2 uv, float2 seed)
+{
+	float3 random = Hash23(seed);
+	float rotation = lerp(0,10, random.x);
+	float offset = lerp(-0.1,0.1, random.x);
+	uv = RotateUV(uv, rotation);
+	// uv += offset;
+	return uv;
+
+}
+
+void GetClosestPointOnRectEdge(float2 rectSize, float2 pt, inout float2 closestOnEdge, out bool inside)
+{
+	closestOnEdge.x = pt.x < rectSize.x * 0.5 ? 0 : rectSize.x;
+	closestOnEdge.y = pt.y < rectSize.y * 0.5 ? 0 : rectSize.y;
+	inside = all(lessThanEqual(broadcast2(0.0), pt)) && all(lessThanEqual(pt, rectSize));
+}
+
+float2 CircularFlow(float2 uv, float2 center)
+{
+    float2 d = uv - center;
+    float dist = length(d);
+
+    // Avoid divide by zero
+    d = (dist > 0.0001) ? d / dist : float2(0, 0);
+
+    // Rotate 90 degrees (CCW)
+    return float2(-d.y, d.x);
+}
+
+float SignedAngle2D(float2 a, float2 b)
+{
+    a = normalize(a);
+    b = normalize(b);
+
+    float sinA = a.x * b.y - a.y * b.x;
+    float cosA = dot(a, b);
+
+    return atan2(sinA, cosA);
+}
+
+float2 RotateToward2D(float2 v, float2 fromDir, float2 toDir, float strength)
+{
+    fromDir = normalize(fromDir);
+    toDir   = normalize(toDir);
+    strength = saturate(strength);
+
+    float angle = SignedAngle2D(fromDir, toDir);
+    angle *= strength;
+
+    float s = sin(angle);
+    float c = cos(angle);
+
+    return float2(
+        v.x * c - v.y * s,
+        v.x * s + v.y * c
+    );
+}
+
+float2 Rotate(float2 p, float2 dir)
+{
+    float angle = atan2(dir.x, dir.y);
+    float s = sin(angle);
+    float c = cos(angle);
+
+    return float2(
+        c * p.x - s * p.y,
+        s * p.x + c * p.y
+    );
+}
+
+float sdBox(float2 p, float2 b)
+{
+    float2 d = abs(p) - b;
+    return length(max(d, 0)) + min(max(d.x, d.y), 0);
+}
+
+float sdTriangle(float2 p)
+{
+    const float k = 1.7320508; // sqrt(3)
+    p.x = abs(p.x);
+    return max(p.x * k + p.y, -p.y);
+}
+
+float sdCircle(float2 p, float r)
+{
+    return length(p) - r;
+}
+
+float sdArrow(float2 p)
+{
+    float shaft = sdBox(p - float2(0, 0.2), float2(0.01, 0.2));
+    float head  = sdTriangle((p - float2(0.0, 0.4)) * float2(-1.25, 1.25))/10;
+    float circle = sdCircle(p, 0.04);
+    return min(min(shaft, head), circle);
+}
+
+float3 AxisColorSigned(float2 flow)
+{
+    float3 color = 0;
+
+    color += flow.x > 0 ? float3(1,0,0) * abs(flow.x) : float3(0,1,1) * abs(flow.x); // +X red / -X cyan
+    color += flow.y > 0 ? float3(0,1,0) * abs(flow.y) : float3(1,0,1) * abs(flow.y); // +Y green / -Y magenta
+
+    return saturate(color);
+}
+
+float3 DbgVectorDir(float2 uv, float2 flow, float dbgScale)
+{
+    float2 gridUV = frac(uv * 0.1 * dbgScale);   // density of arrows
+    float2 center = gridUV - 0.5;
+
+    float2 dir = normalize(flow + 1e-5);
+    float len = length(flow);
+
+    // // Project point onto flow direction
+    float proj = dot(center, dir);
+    float dist = length(center - dir * proj) * 10;
+
+    float arrow_l = smoothstep(0.75f, 0.01f, dist);
+    float arrow = smoothstep(0.4, 0.45, proj * 1) + arrow_l;
+
+    float2 p = Rotate(center, dir);
+    float sdf = sdArrow(p);
+
+    // Anti-alias
+    // float aa = fwidth(sdf);
+    float arrw = smoothstep(0.01, 0.0, sdf);
+    arrw = saturate(min(arrw, 0.1) * 25);
+
+    float2 grid = abs(frac(uv * 0.1 * dbgScale) - 0.5);
+    float2 l = smoothstep(0.5 - 0.02 * dbgScale, 0.5, grid);
+
+    return lerp(AxisColorSigned(dir), 1, arrw * saturate(len)) + (max(l.x, l.y) * 0.1);
+}
+
+float WorldGrid(float2 pos, float cellSize, float lineWidth)
+{
+    float2 grid = abs(frac(pos / cellSize) - 0.5);
+    float2 l = smoothstep(0.5 - lineWidth, 0.5, grid);
+    return max(l.x, l.y);
+}
+
+uint4 LoadWaterParams(RAW_BUFFER DataBuffer, int waterParamsDataOffs)
+{
+	if (waterParamsDataOffs < 0 || bufferSize(DataBuffer) < waterParamsDataOffs + sizeof(uint4))
+		return uint4(0, 0, 0, 0);
+	return rawBufferLoad(DataBuffer, waterParamsDataOffs, uint4);
+}

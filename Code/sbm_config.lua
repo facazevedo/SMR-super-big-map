@@ -69,7 +69,8 @@ config.EnableNormalZoomPlus = true
 config.ZoomPlusLookatDistZoomOutMultiplier = 9
 config.NormalZoomMultiplier = config.ZoomPlusLookatDistZoomOutMultiplier
 
--- IN-GAME "Max Zoom Level" option (Options / Display), handled by sbm_zoom_option.lua.
+-- IN-GAME "Max Zoom Level" option (Options / Mods / Super Big Map, only in an expanded game;
+-- up to 1214 it was under Options / Display), handled by sbm_zoom_option.lua.
 -- Adds a slider letting the player set how far the camera zooms out. The value is a
 -- PERCENT of vanilla max zoom (100% = exactly vanilla / ZoomPlus off; higher = further)
 -- and is stored PER-SAVEGAME (engine storage = "session" -> GameVar g_SessionOptions,
@@ -180,11 +181,13 @@ config.PreventLandingPadFlatten = true
 -- any Elevator cursor/site fallback through the no-flatten path on Super Big Map maps.
 config.PreventElevatorFlatten = true
 
--- Test aids, off in published builds: bottom-right buttons that (1) open the normal Elevator
--- placement cursor, unlock and quick-build the next placed Elevator, (2) follow the normal
--- underground map switch path, (3) reveal every surface sector, and (4) reveal all underground
--- resources, anomalies, effects, buried wonders, and darkness for inspection.
+-- Testing aids, off for players. Place Elevator opens the construction cursor and quick-builds the
+-- next placed elevator.
 config.PlaceElevatorButtonEnabled = false
+-- Reveal Surface Sectors and Reveal Underground All on expanded gameplay maps.
+config.MapRevealButtonsEnabled = false
+-- Enable the full inspection set, including Switch to Underground.
+config.MapInspectionButtonsEnabled = false
 
 -- Impassable edge border (WORLD UNITS) kept around the expanded map. DEFAULT is full
 -- passability (0) so a rover unloaded from a rocket that lands anywhere -- including near
@@ -497,17 +500,20 @@ config.DeferUndergroundExpansionUntilFirstAccess = true
 -- TEMP test aid: remove the underground darkness blanket on any underground gameplay map,
 -- including vanilla-mode tests, and restore the previous value on surface/menu transitions.
 config.UndergroundRevealAllDarkness = false
--- Expanded undergrounds paint the unexplored area completely black: darkness strength 100 plus
--- the shipped reflection shaders (Shaders/, ShaderCache/) that keep the reflection composite
--- from adding wall glints there while leaving explored pixels untouched. Falls back to the
--- vanilla strength when the shaders cannot be mounted. Everywhere else (vanilla sessions, the
--- surface, the menus) those shaders run their vanilla code paths. See
--- Code/sbm_underground_darkness.lua.
+-- Complete darkness is on by default for expanded undergrounds. At mod startup the installed
+-- NDA build (Lua 411442/assets 35150) mounts ShadersNda/ and ShaderCacheNda/ before the
+-- renderer builds its reflection programs. The older known build uses Shaders/ and
+-- ShaderCache/. The effect sets darkness strength 100 and the reflection marker only on
+-- expanded underground maps; other maps run the vanilla shader path. Without the shaders
+-- (consoles, an unvalidated build, or a failed mount) the expanded underground still gets
+-- strength 100, with screen-space reflections off while it is shown. See
+-- Code/sbm_underground_darkness.lua and NDA_SHADER_STRATEGY_REVIEW.md.
 config.UndergroundCompleteDarkness = true
--- The game build whose compiled-shader cache the shipped ShaderCache/ bypass entries name
--- (LuaRevision / AssetsRevision as the game reports them). Any other build disables the override.
-config.UndergroundCompleteDarknessLuaRevision = 405907
-config.UndergroundCompleteDarknessAssetsRevision = 33225
+-- The shader route (PC only). Off tests the fallback below on a PC.
+config.UndergroundDarknessShaders = true
+-- Without the shaders (consoles, or a PC where every route fails), keep complete darkness by
+-- switching the screen-space reflections off while an expanded underground is shown.
+config.UndergroundDarknessReflectionsFallback = true
 -- The complete darkness would be pointless if the overview rollover still told how much open cave
 -- a dark sector holds. On expanded undergrounds the rollover's "Buildable area" reads "?" until
 -- this share of the sector's reachable ground has been lit at least once (by vehicles, buildings,
@@ -535,6 +541,14 @@ config.UndergroundExplorationUI = true
 -- while meshes grew x1.333 in all axes; formations sculpted into relief floated). When disabled,
 -- only X/Y is stretched and slopes become shallower.
 config.StretchScaleHeights = true
+-- Default for Options / Mods / Super Big Map / "Independent X, Y, Z scaling of decorations".
+-- true (independent): match static decoration meshes and collision to the new map's X, Y and
+-- terrain Z ratios, keep native positions after mapping, and seat top-ups. Where the terrain's
+-- height ratio differs from X/Y this builds a mesh variant per decoration and loads several times
+-- slower (17S11W: about 330 s instead of 75 s). false (dependent, the default): one uniform scale,
+-- as in version 1213. The player's option wins when set. The choice is copied to the colony at
+-- expanded START; 1213 and earlier saves keep the uniform behavior on all layers.
+config.scale_decorations_independently = false
 
 -- RELIEF-AWARE decoration Z (user-designed): before the terrain stretch, annotate each object's
 -- relationship to its ground (dz = z - terrain height); after the stretch, place it at the
@@ -545,6 +559,13 @@ config.StretchReliefAwareDecor = true
 -- Lower only decorative rocks whose sampled native support was lost because their mesh grows
 -- more in Z than height-capped terrain. Never reshape terrain or resize/rotate gameplay objects.
 config.StretchGroundUnsupportedRocks = true
+-- Seat rocks against their CPU meshes where the game exposes the mesh loader. Off tests the
+-- bounding-box fallback below on a PC.
+config.RockSeatingMeshes = true
+-- Without the mesh loader (a console build may lack it), seat rocks by their bounding boxes and
+-- engine collision rays, skip the decor density top-up and scale decorations uniformly. Off makes
+-- such a platform refuse the expansion instead.
+config.RockSeatingBoundingBoxFallback = true
 -- STAMP OUT-OF-BOX SOURCE OBJECTS (sbm_terrain_copy AnnotateDecorRelief). Native generation puts a
 -- few objects just BEYOND the source rect, and the stretch passes enumerate that rect only, so
 -- those objects are never stamped with their immutable native transform. The surface path is immune
@@ -1046,6 +1067,8 @@ C.FIX_ROCKET_LANDING_Z = as_bool(config.FixRocketLandingZ)
 C.PREVENT_LANDING_PAD_FLATTEN = as_bool(config.PreventLandingPadFlatten)
 C.PREVENT_ELEVATOR_FLATTEN = as_bool(config.PreventElevatorFlatten)
 C.PLACE_ELEVATOR_BUTTON_ENABLED = as_bool(config.PlaceElevatorButtonEnabled)
+C.MAP_REVEAL_BUTTONS_ENABLED = as_bool(config.MapRevealButtonsEnabled)
+C.MAP_INSPECTION_BUTTONS_ENABLED = as_bool(config.MapInspectionButtonsEnabled)
 C.EXPANDED_MAP_EDGE_BORDER = (type(config.ExpandedMapEdgeBorder) == "number" and config.ExpandedMapEdgeBorder >= 0)
 	and math.floor(config.ExpandedMapEdgeBorder) or false
 C.CLAMP_HEAT_QUERIES = as_bool(config.ClampHeatQueriesOnExpandedMap)
@@ -1146,8 +1169,8 @@ C.STRETCH_UNDERGROUND = expansion_step_07
 C.DEFER_UNDERGROUND_EXPANSION_UNTIL_FIRST_ACCESS = as_bool(config.DeferUndergroundExpansionUntilFirstAccess)
 C.UNDERGROUND_REVEAL_ALL_DARKNESS = as_bool(config.UndergroundRevealAllDarkness)
 C.UNDERGROUND_COMPLETE_DARKNESS = as_bool(config.UndergroundCompleteDarkness)
-C.UNDERGROUND_COMPLETE_DARKNESS_LUA_REVISION = config.UndergroundCompleteDarknessLuaRevision
-C.UNDERGROUND_COMPLETE_DARKNESS_ASSETS_REVISION = config.UndergroundCompleteDarknessAssetsRevision
+C.UNDERGROUND_DARKNESS_SHADERS = as_bool(config.UndergroundDarknessShaders)
+C.UNDERGROUND_DARKNESS_REFLECTIONS_FALLBACK = as_bool(config.UndergroundDarknessReflectionsFallback)
 C.UNDERGROUND_BUILDABLE_AREA_NEEDS_SURVEY = as_bool(config.UndergroundBuildableAreaNeedsSurvey)
 C.UNDERGROUND_SURVEY_FRACTION = config.UndergroundSurveyFraction
 C.UNDERGROUND_REVEAL_ALL_ENRICHMENTS_FOR_TESTING =
@@ -1157,8 +1180,11 @@ C.UNDERGROUND_EXPLORATION_UI = as_bool(config.UndergroundExplorationUI)
 C.STRETCH_MOVE_ENTRANCE_VISUALS = expansion_step_08
 	and as_bool(config.StretchMoveEntranceVisuals)
 C.STRETCH_SCALE_HEIGHTS = as_bool(config.StretchScaleHeights)
+C.scale_decorations_independently = as_bool(config.scale_decorations_independently)
 C.STRETCH_RELIEF_AWARE_DECOR = as_bool(config.StretchReliefAwareDecor)
 C.STRETCH_GROUND_UNSUPPORTED_ROCKS = as_bool(config.StretchGroundUnsupportedRocks)
+C.ROCK_SEATING_MESHES = as_bool(config.RockSeatingMeshes)
+C.ROCK_SEATING_BOUNDING_BOX_FALLBACK = as_bool(config.RockSeatingBoundingBoxFallback)
 C.DECORATION_VALIDATION_ENABLED = as_bool(config.DecorationValidation)
 C.STRETCH_STAMP_OUT_OF_BOX_SOURCES = as_bool(config.StretchStampOutOfBoxSources)
 C.STRETCH_DESPAWN_OUT_OF_BOX_CONTENT = as_bool(config.StretchDespawnOutOfBoxContent)

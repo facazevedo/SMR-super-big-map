@@ -1,0 +1,350 @@
+#define MaxHizMip (PROJ_MAX_SAO_MIPS - 1)
+
+#if defined(USE_HYPERBOLIC_DEPTH)
+	DefineTexture2D(PS, DepthMap, regDepthMap, FLOAT_FMT);
+	#define SELECT_HYPERBOLIC_DEPTH(hyperbolic, linear) hyperbolic
+#else
+	DefineTexture2D(PS, LinearDepthMap, regDepthMap, FLOAT_FMT);
+	#define SELECT_HYPERBOLIC_DEPTH(hyperbolic, linear) linear
+#endif
+
+float distanceSquared(float2 a, float2 b)
+{
+	a -= b;
+	return dot(a, a);
+}
+
+float SampleDepth(int2 pixel)
+{
+	return SELECT_HYPERBOLIC_DEPTH(
+		LinearizeDepth(tex2DFetch(DepthMap, pixel).x),
+		tex2DFetchLod(LinearDepthMap, int2(pixel), 0).x
+	);
+}
+
+float SampleDepth(float2 pixel)
+{
+	return SampleDepth(int2(pixel));
+}
+
+void swap(inout float a, inout float b)
+{
+	float t = a;
+	a = b;
+	b = t;
+}
+
+bool intersectsDepthBuffer(float3 sceneZ, float minZ, float maxZ)
+{
+    /*
+     * Based on how far away from the camera the depth is,
+     * adding a bit of extra thickness can help improve some
+     * artifacts. Driving this value up too high can cause
+     * artifacts of its own.
+     */
+    float depthScale = min(1.0f, sceneZ.x * sceneZ.z);
+    sceneZ.x += sceneZ.y + lerp(0.0f, 2.0f, depthScale);
+    return (maxZ >= sceneZ.x) && (minZ - sceneZ.y <= sceneZ.x);
+}
+
+
+bool TraceScreenSpaceRay(float3 csOrig, float3 csDir, float jitter, float2 rt_size, float max_distance, float stride,
+		                 float max_steps, out float stepCount, float z_thickness, float stride_z_cutoff, out float2 hitPixel, out float3 hitPoint)
+{
+	hitPoint = float3(0, 0, 0);
+
+	// Clip to the near plane
+	float rayLength = ((csOrig.z + csDir.z * max_distance) < FrustumNearZ + 1e-4) ?
+		(FrustumNearZ - csOrig.z) / csDir.z : max_distance;
+	float3 csEndPoint = csOrig + csDir * rayLength;
+
+	// Project into homogeneous clip space
+	float4 H0 = TRANSFORM(float4(csOrig, 1.0f), Projection);
+	float4 H1 = TRANSFORM(float4(csEndPoint, 1.0f), Projection);
+
+	float k0 = rcp(H0.w);
+	float k1 = rcp(H1.w);
+
+	// Screen-space endpoints
+	float2 P0 = (H0.xy * k0 * float2(0.5f, -0.5f) + 0.5f) * rt_size;
+	float2 P1 = (H1.xy * k1 * float2(0.5f, -0.5f) + 0.5f) * rt_size;
+
+	// The interpolated homogeneous version of the camera-space points
+	float3 Q0 = csOrig * k0, Q1 = csEndPoint * k1;
+
+	// If the line is degenerate, make it cover at least one pixel
+	// to avoid handling zero-pixel extent as a special case later
+	P1 += broadcast2((distanceSquared(P0, P1) < 0.0001f) ? 0.01f : 0.0f);
+	float2 delta = P1 - P0;
+
+	// Permute so that the primary iteration is in x to collapse
+	// all quadrant-specific DDA cases later
+	bool permute = abs(delta.x) < abs(delta.y);
+	if (permute) {
+		// This is a more-vertical line
+		delta = delta.yx;
+		P0 = P0.yx;
+		P1 = P1.yx;
+	}
+
+	float stepDir = sign(delta.x);
+	float invdx = stepDir / delta.x;
+
+	// Track the derivatives of Q and k
+	float3 dQ = (Q1 - Q0) * invdx;
+	float dk = (k1 - k0) * invdx;
+	float2 dP = float2(stepDir, delta.y * invdx);
+
+	// Scale derivatives by the desired pixel stride and then
+	// offset the starting values by the jitter fraction
+	float strideScale = 1.0f - min(1.0f, csOrig.z * stride_z_cutoff);
+	stride = 1.0f + strideScale * stride;
+
+	dP *= stride;
+	dQ *= stride;
+	dk *= stride;
+
+	P0 += dP * jitter;
+	Q0 += dQ * jitter;
+	k0 += dk * jitter;
+
+	// Slide P from P0 to P1, (now-homogeneous) Q from Q0 to Q1, k from k0 to k1
+    float4 PQk = float4(P0, Q0.z, k0);
+    float4 dPQk = float4(dP, dQ.z, dk);
+	float3 Q = Q0;
+
+	// Adjust end condition for iteration direction
+	float end = P1.x * stepDir;
+
+	float prevZMaxEstimate = csOrig.z;
+	float rayZMin = prevZMaxEstimate;
+	float rayZMax = prevZMaxEstimate;
+	float3 sceneZ = float3(rayZMax + 100.0f, z_thickness, stride_z_cutoff);
+
+	for (stepCount = 0; ((PQk.x * stepDir) <= end) && (stepCount < max_steps) && !intersectsDepthBuffer(sceneZ, rayZMin, rayZMax); ++stepCount)
+	{
+
+		rayZMin = prevZMaxEstimate;
+		rayZMax = mad(dPQk.z, 0.5f, PQk.z) / mad(dPQk.w, 0.5f, PQk.w);
+		prevZMaxEstimate = rayZMax;
+
+		if (rayZMin > rayZMax)
+			swap(rayZMin, rayZMax);
+
+		hitPixel = permute ? PQk.yx : PQk.xy;
+		sceneZ.x = SampleDepth(hitPixel);
+
+		if (sceneZ.x > FrustumFarZ - 1e-2 || sceneZ.x < FrustumNearZ + 1e-4)
+			return false;
+
+		PQk += dPQk;
+	}
+
+	bool hit = intersectsDepthBuffer(sceneZ, rayZMin, rayZMax);
+
+#if defined(REFINE_RESULT)
+	BRANCH
+	if (hit)
+	{
+		PQk -= 2*dPQk;
+		stepCount -= 1.0;
+
+		float invStride = 1.0 / stride;
+		dPQk *= invStride;
+
+		float refinementStepCount = 0.0f;
+
+		prevZMaxEstimate = PQk.z / PQk.w;
+		rayZMin = prevZMaxEstimate;
+
+		sceneZ.x = rayZMin + 100.0f;
+		for (; (refinementStepCount <= stride*1.4) && (rayZMin < sceneZ.x); ++refinementStepCount)
+		{
+			rayZMin = prevZMaxEstimate;
+			rayZMax = mad(dPQk.z, 0.5, PQk.z) / mad(dPQk.w, 0.5, PQk.w);
+
+			prevZMaxEstimate = rayZMax;
+			rayZMin = min(rayZMax, rayZMin);
+
+			hitPixel = permute ? PQk.yx : PQk.xy;
+			sceneZ.x = SampleDepth(hitPixel);
+
+			PQk += dPQk;
+		}
+
+		float steps = stepCount;
+		stepCount += refinementStepCount;
+
+		Q.z -= dQ.z;
+		refinementStepCount -= 1;
+
+		steps += refinementStepCount / stride;
+		Q.xy += dQ.xy * steps;
+		hitPoint = Q / PQk.w;
+	}
+#endif
+
+	return hit;
+}
+
+#if !defined(USE_HYPERBOLIC_DEPTH)
+
+bool TraceScreenSpaceRayHiZ(float3 csOrig, float3 csDir, float2 rt_size, float max_distance, out float step_count,
+							float max_steps, float z_thickness_base, float z_thickness_coef, float num_depth_mips, 
+							float skip_pixels, int pass_behind_pixels, out float2 hitPixel, out float hitDepth)
+{
+	hitPixel = float2(0, 0);
+	hitDepth = -1;
+	step_count = 0;
+
+#if defined(HLSL)
+#	pragma warning(disable : 4000)
+#endif
+
+	const float nearZ = FrustumNearZ + 1e-4, farZ = FrustumFarZ - 1e-2;
+	if (csOrig.z < nearZ || csOrig.z > farZ) {
+		return false;
+	}
+
+#if defined(HLSL)
+#	pragma warning(enable : 4000)
+#endif
+
+	// Clip to the near plane
+	float rayLength = ((csOrig.z + csDir.z * max_distance) < nearZ) ?
+		(FrustumNearZ - csOrig.z) / csDir.z : max_distance;
+	float3 csEndPoint = csOrig + csDir * rayLength;
+
+	//csOrig.z -= 0.001f;
+
+	// Project into homogeneous clip space
+	float4 H0 = TRANSFORM(float4(csOrig, 1.0f), Projection);
+	float4 H1 = TRANSFORM(float4(csEndPoint, 1.0f), Projection);
+
+	float k0 = rcp(H0.w);
+	float k1 = rcp(H1.w);
+
+	// Screen-space endpoints
+	float2 P0 = (H0.xy * k0 * float2(0.5f, -0.5f) + 0.5f) * rt_size;
+	float2 P1 = (H1.xy * k1 * float2(0.5f, -0.5f) + 0.5f) * rt_size;
+
+	// The interpolated homogeneous version of the camera-space points
+	float3 Q0 = csOrig * k0, Q1 = csEndPoint * k1;
+
+	// If the line is degenerate, make it cover at least one pixel
+	// to avoid handling zero-pixel extent as a special case later
+	P1 += broadcast2((distanceSquared(P0, P1) < 0.0001f) ? 0.01f : 0.0f);
+	float2 delta = P1 - P0;
+
+	// Permute so that the primary iteration is in x to collapse
+	// all quadrant-specific DDA cases later
+	bool permute = abs(delta.x) < abs(delta.y);
+	if (permute) {
+		// This is a more-vertical line
+		delta = delta.yx;
+		P0 = P0.yx;
+		P1 = P1.yx;
+	}
+
+	const float stepDir = sign(delta.x);
+	const float invx = 1 / delta.x;
+
+	// Track the derivatives of Q and k
+	const float3 dQ = (Q1 - Q0) * invx;
+	const float dk = (k1 - k0) * invx;
+	const float2 dP = float2(1, delta.y * invx);
+
+	// Slide P from P0 to P1, (now-homogeneous) Q from Q0 to Q1, k from k0 to k1
+    const float4 PQk = float4(P0, Q0.z, k0);
+    const float4 dPQk = float4(dP, dQ.z, dk);
+
+	const int minLevel = 0;
+	const int maxLevel = int(num_depth_mips) - 1;
+
+	int level = minLevel;
+
+	const float z0 = Q0.z;
+	const float dz = Q1.z - Q0.z;
+	const float w0 = k0;
+	const float dw = k1 - k0;
+	const float tNearZ = (nearZ * w0 - z0) / (dz - nearZ * dw);
+	const float tFarZ = (farZ * w0 - z0) / (dz - farZ * dw);
+
+	const float2 tMin = -P0 / delta;
+	const float2 tMax = ((permute ? rt_size.yx : rt_size.xy) - P0) / delta;
+
+	float tEnd = 1;
+	tEnd = min(tEnd, delta.x > 0 ? tMax.x : tMin.x);
+	tEnd = min(tEnd, delta.y > 0 ? tMax.y : tMin.y);
+	tEnd = min(tEnd, csEndPoint.z > csOrig.z ? tFarZ : tNearZ);
+
+	const float nextBoundaryX = delta.x > 0 ? 1.0 : 0.0;
+	const float endX = floor((P0.x + tEnd * delta.x) * stepDir) + nextBoundaryX;
+
+	float curX = PQk.x;
+
+	// skip the origin pixel
+	curX = floor(curX + skip_pixels * stepDir) + nextBoundaryX;
+
+	float4 curPQk = PQk + dPQk * (curX - PQk.x);
+	curPQk.z /= curPQk.w;
+
+	while (curPQk.x * stepDir < endX) {
+		++step_count;
+		if (step_count > max_steps)
+			return false;
+
+		//level = minLevel;
+
+		float stride = (float)(1u << (uint)level);
+		float invStride = 1.0 / stride;
+
+		curX = (floor((curPQk.x + 0.5 * stepDir) * invStride) + nextBoundaryX) * stride;
+		curX = min(curX * stepDir, endX) * stepDir;
+
+		float4 newPQk = PQk + dPQk * (curX - PQk.x);
+		newPQk.z /= newPQk.w;
+
+		float zmin = min(curPQk.z, newPQk.z);
+		float zmax = max(curPQk.z, newPQk.z);
+
+		float2 hitPixel1 = float2(curPQk.x + 0.001 * stepDir, curPQk.y);
+		float2 hitPixel2 = float2(newPQk.x - 0.001 * stepDir, newPQk.y);
+
+		float2 depthPix1 = (permute ? hitPixel1.yx : hitPixel1.xy) * invStride;
+		float2 depthPix2 = (permute ? hitPixel2.yx : hitPixel2.xy) * invStride;
+		float z1 = tex2DFetchLod(LinearDepthMap, int2(depthPix1), level).x;
+		float z2 = tex2DFetchLod(LinearDepthMap, int2(depthPix2), level).x;
+		float sampleZ = min(z1, z2);
+		
+		// Keep those ifs in this configuration, otherwise it makes the xbox mad
+		if (sampleZ < zmax && level == minLevel) 
+		{
+			float thickness = z_thickness_base + sampleZ * z_thickness_coef;
+			if (zmin - thickness <= sampleZ) {
+				hitPixel = curPQk.xy + 0.5 * stepDir * dPQk.xy;
+				hitPixel = permute ? hitPixel.yx : hitPixel.xy;
+				hitDepth = sampleZ;
+				return true;
+			}
+			if (pass_behind_pixels-- <= 0)
+			{
+				return false;
+			}
+		} 
+		else if (sampleZ < zmax)
+		{
+			--level;
+			newPQk = curPQk ;
+		}
+		else 
+		{
+			level = min(level + 1, maxLevel);
+		}
+		curPQk = newPQk;
+	}
+
+	return false;
+}
+
+#endif

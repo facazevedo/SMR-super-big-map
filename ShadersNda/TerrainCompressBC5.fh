@@ -1,0 +1,70 @@
+void GetMinMaxUV(float blockU[16], float blockV[16], out float minU, out float maxU, out float minV, out float maxV)
+{
+	minU = blockU[0];
+	maxU = blockU[0];
+	minV = blockV[0];
+	maxV = blockV[0];
+
+	for (int i = 1; i < 16; ++i)
+	{
+		minU = min(minU, blockU[i]);
+		maxU = max(maxU, blockU[i]);
+		minV = min(minV, blockV[i]);
+		maxV = max(maxV, blockV[i]);
+	}
+}
+
+void GetIndicesAlpha(float block[16], float minA, float maxA, inout uint2 bc5_pack)
+{
+	float d = minA - maxA;
+	float stepInc = 7.0f / d;
+
+	uint index = 0;
+	uint shift = 16;
+	for (int i = 0; i < 6; ++i)
+	{
+		index = uint(round(stepInc * (block[i] - maxA)));
+		index += uint(index > 0) - (7u * uint(index == 7));
+
+		bc5_pack.x |= (index << shift);
+		shift += 3;
+	}
+	bc5_pack.y |= (index >> 1);
+
+	shift = 2;
+	for (int j = 6; j < 16; ++j)
+	{
+		index = uint(round((block[j] - maxA) * stepInc));
+		index += uint(index > 0) - (7u * uint(index == 7));
+
+		bc5_pack.y |= (index << shift);
+		shift += 3;
+	}
+}
+
+void CompressBC5(out uint4 res, in float blockU[16], in float blockV[16])
+{
+	float minU, maxU, minV, maxV;
+	GetMinMaxUV(blockU, blockV, minU, maxU, minV, maxV);
+
+	// Pack our min and max uv values
+	uint minUPacked = uint(round(minU * 255.0f));
+	uint maxUPacked = uint(round(maxU * 255.0f));
+	uint minVPacked = uint(round(minV * 255.0f));
+	uint maxVPacked = uint(round(maxV * 255.0f));
+
+	uint2 outU = uint2((minUPacked << 8) | maxUPacked, 0);
+	uint2 outV = uint2((minVPacked << 8) | maxVPacked, 0);
+
+	if (minUPacked < maxUPacked)
+	{
+		GetIndicesAlpha(blockU, minU, maxU, outU);
+	}
+
+	if (minVPacked < maxVPacked)
+	{
+		GetIndicesAlpha(blockV, minV, maxV, outV);
+	}
+
+	res = uint4(outU.x, outU.y, outV.x, outV.y);
+}

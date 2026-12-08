@@ -1,5 +1,5 @@
 local file=assert(io.open(arg[1] or 'Code/sbm_decoration_validation.lua'));local source=file:read('*a');file:close()
-local first=assert(source:find('function Validator.SeatingEvidence(map,bounds_only)',1,true))
+local first=assert(source:find('local function RetainsNativePosition(map, obj)',1,true))
 local last=assert(source:find('\n-- Keep a small supported stack rigid',first,true))
 local function fixture()
  local rock={SuperBigMapDecorEnginePass=true,GetObjectBBox=function()return {}end,
@@ -21,6 +21,10 @@ local function fixture()
 end
 do
  local o,n,nodes,record,nearby,V,map=fixture()
+ map.SuperBigMapRetainNativeDecorationPositions=true
+ o.SuperBigMapDecorEnginePass=nil
+ assert(#V.SeatingEvidence(map,true)==0,'native rock entered top-up placement')
+ o.SuperBigMapDecorEnginePass=true
  local entries=V.SeatingEvidence(map,true)
  assert(#entries==1 and entries[1].obj==o and entries[1].confirmed,
   'a cosmetic contact at one LOD must not discard a confirmed float at other LODs')
@@ -40,5 +44,10 @@ do
  dependent.groupable=true
  local entries=V.SeatingEvidence(map,true)
  assert(#entries==1 and entries[1].group_root,'eligible incoming dependent must require rigid grouping')
+ map.SuperBigMapRetainNativeDecorationPositions=true
+ assert(#V.SeatingEvidence(map,true)==0,'a retained native dependent must veto moving its top-up support')
+ dependent.obj.SuperBigMapDecorEnginePass=true
+ entries=V.SeatingEvidence(map,true)
+ assert(#entries==1 and entries[1].group_root,'two top-ups must still qualify for rigid seating')
 end
 print('cosmetic support seating: mixed-LOD contact is nominated; unsafe geometry and incoming dependencies stay protected')

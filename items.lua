@@ -12,6 +12,14 @@ return {
 		'CodeFileName', "Code/sbm_engine.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_localization",
+		'CodeFileName', "Code/sbm_localization.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_game_build",
+		'CodeFileName', "Code/sbm_game_build.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_mod_compat",
 		'CodeFileName', "Code/sbm_mod_compat.lua",
 	}),
@@ -60,6 +68,10 @@ return {
 		'CodeFileName', "Code/sbm_zoom_option.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_mod_options",
+		'CodeFileName', "Code/sbm_mod_options.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_sector_grid",
 		'CodeFileName', "Code/sbm_sector_grid.lua",
 	}),
@@ -94,6 +106,10 @@ return {
 	PlaceObj('ModItemCode', {
 		'name', "sbm_decoration_geometry",
 		'CodeFileName', "Code/sbm_decoration_geometry.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_axis_scale",
+		'CodeFileName', "Code/sbm_axis_scale.lua",
 	}),
 	PlaceObj('ModItemCode', {
 		'name', "sbm_decoration_validation",
@@ -158,5 +174,37 @@ return {
 	PlaceObj('ModItemCode', {
 		'name', "SuperBigMap",
 		'CodeFileName', "Code/SuperBigMap.lua",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "Brazilian",
+		'filename', "Mod/SuperBigMap/Localization/sbm_Brazilian.csv",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "French",
+		'filename', "Mod/SuperBigMap/Localization/sbm_French.csv",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "German",
+		'filename', "Mod/SuperBigMap/Localization/sbm_German.csv",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "Polish",
+		'filename', "Mod/SuperBigMap/Localization/sbm_Polish.csv",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "Russian",
+		'filename', "Mod/SuperBigMap/Localization/sbm_Russian.csv",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "Schinese",
+		'filename', "Mod/SuperBigMap/Localization/sbm_Schinese.csv",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "Spanish",
+		'filename', "Mod/SuperBigMap/Localization/sbm_Spanish.csv",
+	}),
+	PlaceObj('ModItemLocTable', {
+		'language', "Turkish",
+		'filename', "Mod/SuperBigMap/Localization/sbm_Turkish.csv",
 	}),
 }

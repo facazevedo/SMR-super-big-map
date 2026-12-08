@@ -1,0 +1,222 @@
+#ifndef TERRAIN_FH
+#define TERRAIN_FH
+
+#include "Normals.fh"
+
+#define NONE 0
+#define BILINEAR 1
+#define BARYCENTRIC 2
+
+#define TR_SPLAT_GB0_RT_FMT unorm8_c4
+#define TR_SPLAT_GB1_RT_FMT srgb8_c4
+#define TR_SPLAT_GB2_RT_FMT unorm8_c4
+
+#if !defined(TERRAIN_HEIGHT_FILTER)
+#	define TERRAIN_HEIGHT_FILTER BARYCENTRIC
+#endif
+
+//#define MATERIAL_SI_MAPS
+#if defined(TERRAIN_PROCESS)
+
+#ifndef RESOURCE_REGISTERS
+#define RESOURCE_REGISTERS
+#	define regTypesMap      5
+#	define regColorization  6
+#endif
+
+DefineTexture2D(PS, TypesMap   , regTypesMap     , UINT_FMT);
+#ifdef COLORIZATION_BC_ONLY
+	DefineTexture2D(PS, Colorization, regColorization	, FLOAT3_FMT);
+#elif COLORIZATION_BC_ROUGHNESS
+	DefineTexture2D(PS, Colorization, regColorization	, FLOAT4_FMT);
+#elif COLORIZATION_BC_GRAYSCALE
+	DefineTexture2D(PS, Colorization, regColorization	, FLOAT_FMT);
+#endif
+
+#endif
+
+#define COLORIZATION_BASE_VALUE (255.0f / 200.0f)
+
+#include "TerrainDefinitions.h"
+
+#if defined(__BINDLESS_FH) && defined(regTerrainParams)
+RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) GetTerrainHeightMap()
+{
+	return GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) >(TerrainHeightMapHandle);
+}
+
+RESOURCE_TYPE(TEXTURE_2D, FLOAT2_FMT) GetTerrainNormalMap()
+{
+	return GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, FLOAT2_FMT) >(TerrainNormalMapHandle);
+}
+
+RESOURCE_TYPE(TEXTURE_2D, FLOAT_FMT) GetWaterDistanceField()
+{
+	return GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, FLOAT_FMT) >(WaterDistanceFieldHandle);
+}
+
+uint FetchTerrainChunkIndex(int2 texel)
+{
+	RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) terrainChunkIndexMap = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) >(TerrainChunkIndexMapHandle);
+	return tex2DFetch(terrainChunkIndexMap, texel).x;
+}
+#endif // defined(__BINDLESS_FH)
+
+#define REMAP_CLAMP(edge0, edge1, X) clamp(((X) - (edge0)) / ((edge1) - (edge0)), 0, 1)
+
+struct WaterCB
+{
+	float VertexStride;
+	float VertexDistance;
+	float OffsetScale;
+	int ContinuousTime;
+};
+
+float sea_hash(float2 p) 
+{
+	float h = dot(p, float2(127.1f, 311.7f));
+	return frac(sin(h)*43758.5453123f);
+}
+
+float sea_octave(float2 uv, float choppy) 
+{
+	float2 i = floor(uv);
+	float2 f = frac(uv);
+	float2 u = f * f*(3.0f - 2.0*f);
+	uv += -1.0f + 2.0f * lerp(lerp(sea_hash(i + float2(0.0f, 0.0f)),
+								   sea_hash(i + float2(1.0f, 0.0f)), u.x),
+							  lerp(sea_hash(i + float2(0.0f, 1.0f)),
+								   sea_hash(i + float2(1.0f, 1.0f)), u.x), u.y);
+
+	float2 wv = 1.0f - abs(sin(uv));
+	float2 swv = abs(cos(uv));
+	wv = lerp(wv, swv, wv);
+	return pow(1.0f - pow(wv.x * wv.y, 0.65f), choppy);
+}
+
+float sea_noise(float2 uv, float time, float choppy)
+{
+	float2x2 octave_m = float2x2(
+		1.6f, -1.2f, 
+		1.2f,  1.6f
+	);
+	float d = 0.0f;
+	float h = 0.0f;
+	float amp = 400.0f;
+	float freq = 0.17f;
+	for (int i = 0; i < 2; i++)
+	{
+		d = sea_octave((uv + time)*freq, choppy);
+		d += sea_octave((uv - time)*freq, choppy);
+		h += d * amp;
+		uv = TRANSFORM2(uv, octave_m);
+		freq *= 1.9f; 
+		amp *= 0.22f;
+		choppy = lerp(choppy, 1.0f, 0.2f);
+	}
+
+	return -(uv.x- h) * 0.0002f;
+}
+
+float4 GatherHeight(float2 position, RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) HeightMap, DECL_SAMPLER(SAMPLER, HeightMapSampler))
+{
+		uint2 height_map_size = tex2DSize(HeightMap, 0).xy;
+		return float4(tex2DGatherRedInt(HeightMap, floor(position), height_map_size, HeightMapSampler));
+}
+
+float GetTerrainHeight(in float2 wpos, RESOURCE_TYPE(TEXTURE_2D, UINT_FMT) HeightMap, DECL_SAMPLER(SAMPLER, HeightMapSampler))
+{
+	wpos /= TerrainScale;
+	float result = 0.0f;
+
+	#if TERRAIN_HEIGHT_FILTER == NONE
+
+		result = tex2DFetch(HeightMap, int2(round(wpos))).x;
+
+	#elif TERRAIN_HEIGHT_FILTER == BILINEAR
+
+		float4 heights = GatherHeight(wpos, TEXTURE_ARG(HeightMap), HeightMapSampler);
+		float2 weights = frac(wpos + 0.5f);
+		result = lerp(lerp(heights.w, heights.z, weights.x),
+			          lerp(heights.x, heights.y, weights.x), weights.y);
+
+	#elif TERRAIN_HEIGHT_FILTER == BARYCENTRIC
+
+		float4 heights = GatherHeight(wpos, TEXTURE_ARG(HeightMap), HeightMapSampler);
+		float2 weights = frac(wpos);
+
+		FLATTEN
+		if (weights.x + weights.y > 1.0f)
+		{
+			weights = 1.0f - weights.yx;
+			heights.w = heights.y;
+		}
+
+		result = heights.x * weights.y + heights.z * weights.x + heights.w * (1.0f - weights.x - weights.y);
+
+	#endif
+
+	return result * TerrainHeightScale;
+}
+
+#if defined(__BINDLESS_FH) && defined(regTerrainParams)
+float GetTerrainHeight(in float2 wpos, DECL_SAMPLER(SAMPLER, HeightMapSampler))
+{
+	return GetTerrainHeight(wpos, GetTerrainHeightMap(), HeightMapSampler);
+}
+
+float3 GetTerrainNormal(float2 position, DECL_SAMPLER(SAMPLER, NormalMapSampler))
+{
+	float2 chunk_normal2 = (tex2DLod(GetTerrainNormalMap(), position / TerrainScale * TerrainTexturesScale, 0, NormalMapSampler).xy - 0.5f) * 2.0f;
+	// No need to shield sqrt, because terrain geometry can never be vertical.
+	float chunk_normalz = sqrt(1 - (chunk_normal2.x * chunk_normal2.x) - (chunk_normal2.y * chunk_normal2.y));
+	float3 chunk_normal = float3(chunk_normal2, chunk_normalz);
+	
+	return chunk_normal;
+}
+#endif // defined(__BINDLESS_FH)
+
+void EncodeSplatGBuffer0(in MaterialData materialData, out FRAG_FMT(TR_SPLAT_GB0_RT_FMT) splat_gb0)
+{
+	splat_gb0.rg = EncodeNormal2(materialData.normal);
+	splat_gb0.b = materialData.roughness;
+	splat_gb0.a = materialData.base_color.a;
+}
+
+void EncodeSplatGBuffer1(in MaterialData materialData, out FRAG_FMT(TR_SPLAT_GB1_RT_FMT) splat_gb1)
+{
+	splat_gb1 = materialData.base_color;
+}
+
+void EncodeSplatGBuffer2(in MaterialData materialData, out FRAG_FMT(TR_SPLAT_GB2_RT_FMT) splat_gb2)
+{
+	splat_gb2.r = materialData.emissive;
+	splat_gb2.g = materialData.depth_displacement;
+	splat_gb2.b = GetMetallic(materialData);
+	splat_gb2.a = materialData.base_color.a;
+}
+
+void EncodeSplatGBuffers(in MaterialData materialData, out FRAG_FMT(TR_SPLAT_GB0_RT_FMT) splat_gb0, out FRAG_FMT(TR_SPLAT_GB1_RT_FMT) splat_gb1, out FRAG_FMT(TR_SPLAT_GB2_RT_FMT) splat_gb2)
+{
+	EncodeSplatGBuffer0(materialData, splat_gb0);
+	EncodeSplatGBuffer1(materialData, splat_gb1);
+	EncodeSplatGBuffer2(materialData, splat_gb2);
+}
+
+MaterialData DecodeSplatGBuffers(in SDR_FMT(TR_SPLAT_GB0_RT_FMT) splat_gb0, in SDR_FMT(TR_SPLAT_GB1_RT_FMT) splat_gb1, in SDR_FMT(TR_SPLAT_GB2_RT_FMT) splat_gb2, in bool decode_normals = true)
+{
+	MaterialData materialData;
+	InitializeMaterialData(materialData);
+
+	materialData.normal = decode_normals ? DecodeNormal2(splat_gb0.rg) : float3(splat_gb0.rg, 0.0f);
+	materialData.roughness = splat_gb0.b;
+	materialData.base_color = float4(splat_gb1.rgb, 1.0f);
+
+	materialData.emissive = splat_gb2.r;
+	materialData.depth_displacement = splat_gb2.g;
+	SetMetallic(materialData, splat_gb2.b);
+
+	return materialData;
+}
+
+#endif

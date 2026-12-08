@@ -1,0 +1,25 @@
+#if defined(__cplusplus)
+#	undef JOIN
+#	undef DUMMY_ARRAY_SIZE
+#	undef float2
+#	undef float3
+#	undef float4
+#	undef float2x2
+#	undef float3x3
+#	undef float3x4
+#	undef float4x3
+#	undef float4x4
+#	undef matrix
+#	undef uint
+#	undef uint2
+#	undef uint3
+#	undef uint4
+#	undef DECL_UNIFORM_ARR
+#	undef DECL_UNIFORM
+#	undef BEGIN_CBUFFER
+#	undef END_CBUFFER
+#	undef GLOBAL_CONST
+#	undef METHOD_CONST
+#else // defined(__cplusplus)
+#	undef INHERIT_EMPTY_BASES
+#endif // defined(__cplusplus)

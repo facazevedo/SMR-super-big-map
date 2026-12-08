@@ -10,8 +10,8 @@ for _,rule in ipairs({'not candidate.complete','candidate.pose.parent','eligible
   'ForEachAttach','node.partial or node.geometry.animated or (not node.supported and not node.native_authored)'}) do
   assert(helper:find(rule,1,true),'rigid dependent rule missing: '..rule)
 end
-assert(validation:find('if RigidGroupDependent(context,other.record) then group_root=true else safe=false end',1,true),
-  'a qualifying dependent makes a group root; any other dependent still vetoes')
+-- The actual nomination decision for native and top-up dependents is exercised
+-- by cosmetic_support_seating_test.lua against the production SeatingEvidence.
 assert(validation:find('if not root or not (root.foundation or entry.group_root) then return nil end',1,true),
   'the group builder accepts group roots')
 assert(seating:find('if grouped then entry=grouped elseif entry.group_root then entry=nil end',1,true),

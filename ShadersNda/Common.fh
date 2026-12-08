@@ -1,0 +1,1119 @@
+#ifndef __COMMON_FH
+#define __COMMON_FH
+
+#include "Lang.fh"
+#include "Const.fh"
+#include "SceneParams.h"
+#include "ColorManagement.fh"
+#include "Blending.h"
+
+#define FULLSCREEN_QUAD_ATTRIBUTES	DECL_VATTR(float32_c3, pos);
+
+// utility functions to handle vector casts
+
+GLOBAL_CONST float4 broadcast4(float rhs) { return float4(rhs, rhs, rhs, rhs); }
+GLOBAL_CONST float3 broadcast3(float rhs) { return float3(rhs, rhs, rhs); }
+GLOBAL_CONST float2 broadcast2(float rhs) { return float2(rhs, rhs); }
+
+GLOBAL_CONST int4 broadcast4(int rhs) { return int4(rhs, rhs, rhs, rhs); }
+GLOBAL_CONST int3 broadcast3(int rhs) { return int3(rhs, rhs, rhs); }
+GLOBAL_CONST int2 broadcast2(int rhs) { return int2(rhs, rhs); }
+
+GLOBAL_CONST uint4 broadcast4(uint rhs) { return uint4(rhs, rhs, rhs, rhs); }
+GLOBAL_CONST uint3 broadcast3(uint rhs) { return uint3(rhs, rhs, rhs); }
+GLOBAL_CONST uint2 broadcast2(uint rhs) { return uint2(rhs, rhs); }
+
+GLOBAL_CONST bool4 broadcast4(bool rhs) { return bool4(rhs, rhs, rhs, rhs); }
+GLOBAL_CONST bool3 broadcast3(bool rhs) { return bool3(rhs, rhs, rhs); }
+GLOBAL_CONST bool2 broadcast2(bool rhs) { return bool2(rhs, rhs); }
+
+GLOBAL_CONST float4 gvec4(float  rhs) { return float4(  rhs,  0.0f,  0.0f,  0.0f); }
+GLOBAL_CONST float4 gvec4(float2 rhs) { return float4(rhs.x, rhs.y,  0.0f,  0.0f); }
+GLOBAL_CONST float4 gvec4(float3 rhs) { return float4(rhs.x, rhs.y, rhs.z,  0.0f); }
+GLOBAL_CONST float4 gvec4(float4 rhs) { return float4(rhs.x, rhs.y, rhs.z, rhs.w); }
+
+GLOBAL_CONST float3 gvec3(float  rhs) { return float3(  rhs,  0.0f,   0.0f); }
+GLOBAL_CONST float3 gvec3(float2 rhs) { return float3(rhs.x, rhs.y,   0.0f); }
+GLOBAL_CONST float3 gvec3(float3 rhs) { return float3(rhs.x, rhs.y,  rhs.z); }
+GLOBAL_CONST float3 gvec3(float4 rhs) { return float3(rhs.x, rhs.y,  rhs.z); }
+
+GLOBAL_CONST float2 gvec2(float  rhs) { return float2(  rhs,  0.0f); }
+GLOBAL_CONST float2 gvec2(float2 rhs) { return float2(rhs.x, rhs.y); }
+GLOBAL_CONST float2 gvec2(float3 rhs) { return float2(rhs.x, rhs.y); }
+GLOBAL_CONST float2 gvec2(float4 rhs) { return float2(rhs.x, rhs.y); }
+
+GLOBAL_CONST int4 gvec4(int  rhs) { return int4(  rhs,     0,     0,     0); }
+GLOBAL_CONST int4 gvec4(int2 rhs) { return int4(rhs.x, rhs.y,     0,     0); }
+GLOBAL_CONST int4 gvec4(int3 rhs) { return int4(rhs.x, rhs.y, rhs.z,     0); }
+GLOBAL_CONST int4 gvec4(int4 rhs) { return int4(rhs.x, rhs.y, rhs.z, rhs.w); }
+
+GLOBAL_CONST int3 gvec3(int  rhs) { return int3(  rhs,     0,      0); }
+GLOBAL_CONST int3 gvec3(int2 rhs) { return int3(rhs.x, rhs.y,      0); }
+GLOBAL_CONST int3 gvec3(int3 rhs) { return int3(rhs.x, rhs.y,  rhs.z); }
+GLOBAL_CONST int3 gvec3(int4 rhs) { return int3(rhs.x, rhs.y,  rhs.z); }
+
+GLOBAL_CONST int2 gvec2(int  rhs) { return int2(  rhs,     0); }
+GLOBAL_CONST int2 gvec2(int2 rhs) { return int2(rhs.x, rhs.y); }
+GLOBAL_CONST int2 gvec2(int3 rhs) { return int2(rhs.x, rhs.y); }
+GLOBAL_CONST int2 gvec2(int4 rhs) { return int2(rhs.x, rhs.y); }
+
+GLOBAL_CONST uint4 gvec4(uint  rhs) { return uint4(  rhs,    0u,    0u,    0u); }
+GLOBAL_CONST uint4 gvec4(uint2 rhs) { return uint4(rhs.x, rhs.y,    0u,    0u); }
+GLOBAL_CONST uint4 gvec4(uint3 rhs) { return uint4(rhs.x, rhs.y, rhs.z,    0u); }
+GLOBAL_CONST uint4 gvec4(uint4 rhs) { return uint4(rhs.x, rhs.y, rhs.z, rhs.w); }
+
+GLOBAL_CONST uint3 gvec3(uint  rhs) { return uint3(  rhs,    0u,     0u); }
+GLOBAL_CONST uint3 gvec3(uint2 rhs) { return uint3(rhs.x, rhs.y,     0u); }
+GLOBAL_CONST uint3 gvec3(uint3 rhs) { return uint3(rhs.x, rhs.y,  rhs.z); }
+GLOBAL_CONST uint3 gvec3(uint4 rhs) { return uint3(rhs.x, rhs.y,  rhs.z); }
+
+GLOBAL_CONST uint2 gvec2(uint  rhs) { return uint2(  rhs,    0u); }
+GLOBAL_CONST uint2 gvec2(uint2 rhs) { return uint2(rhs.x, rhs.y); }
+GLOBAL_CONST uint2 gvec2(uint3 rhs) { return uint2(rhs.x, rhs.y); }
+GLOBAL_CONST uint2 gvec2(uint4 rhs) { return uint2(rhs.x, rhs.y); }
+
+GLOBAL_CONST bool4 gvec4(bool  rhs) { return bool4(  rhs, false, false, false); }
+GLOBAL_CONST bool4 gvec4(bool2 rhs) { return bool4(rhs.x, rhs.y, false, false); }
+GLOBAL_CONST bool4 gvec4(bool3 rhs) { return bool4(rhs.x, rhs.y, rhs.z, false); }
+GLOBAL_CONST bool4 gvec4(bool4 rhs) { return bool4(rhs.x, rhs.y, rhs.z, rhs.w); }
+
+GLOBAL_CONST bool3 gvec3(bool  rhs) { return bool3(  rhs, false,  false); }
+GLOBAL_CONST bool3 gvec3(bool2 rhs) { return bool3(rhs.x, rhs.y,  false); }
+GLOBAL_CONST bool3 gvec3(bool3 rhs) { return bool3(rhs.x, rhs.y,  rhs.z); }
+GLOBAL_CONST bool3 gvec3(bool4 rhs) { return bool3(rhs.x, rhs.y,  rhs.z); }
+
+GLOBAL_CONST bool2 gvec2(bool  rhs) { return bool2(  rhs, false); }
+GLOBAL_CONST bool2 gvec2(bool2 rhs) { return bool2(rhs.x, rhs.y); }
+GLOBAL_CONST bool2 gvec2(bool3 rhs) { return bool2(rhs.x, rhs.y); }
+GLOBAL_CONST bool2 gvec2(bool4 rhs) { return bool2(rhs.x, rhs.y); }
+
+#define OVERLOAD_MIN_OR_MAX(func, type) \
+	type func(type v0, type v1, type v2, type v3) { return func(func(v0, v1), func(v2, v3)); } \
+	type func(type v0, type v1, type v2) { return func(func(v0, v1), v2); } \
+	type func(type v[4]) { return func(v[0], v[1], v[2], v[3]); } \
+	type func(type v[3]) { return func(v[0], v[1], v[2]); } \
+	type func(type v[2]) { return func(v[0], v[1]); }
+
+#define OVERLOAD_MIN_AND_MAX(type) \
+	OVERLOAD_MIN_OR_MAX(min, type) \
+	OVERLOAD_MIN_OR_MAX(max, type)
+
+OVERLOAD_MIN_AND_MAX(float)
+OVERLOAD_MIN_AND_MAX(float2)
+OVERLOAD_MIN_AND_MAX(float3)
+OVERLOAD_MIN_AND_MAX(float4)
+OVERLOAD_MIN_AND_MAX(int)
+OVERLOAD_MIN_AND_MAX(int2)
+OVERLOAD_MIN_AND_MAX(int3)
+OVERLOAD_MIN_AND_MAX(int4)
+OVERLOAD_MIN_AND_MAX(uint)
+OVERLOAD_MIN_AND_MAX(uint2)
+OVERLOAD_MIN_AND_MAX(uint3)
+OVERLOAD_MIN_AND_MAX(uint4)
+
+#undef OVERLOAD_MIN_AND_MAX
+#undef OVERLOAD_MIN_OR_MAX
+
+#define OVERLOAD_MIN_OR_MAX_VECTOR(func, type) \
+	type func(type##4 v) { return func(v[0], v[1], v[2], v[3]); } \
+	type func(type##3 v) { return func(v[0], v[1], v[2]); } \
+	type func(type##2 v) { return func(v[0], v[1]); }
+
+#define OVERLOAD_MIN_AND_MAX_VECTOR(type) \
+	OVERLOAD_MIN_OR_MAX_VECTOR(min, type) \
+	OVERLOAD_MIN_OR_MAX_VECTOR(max, type)
+
+OVERLOAD_MIN_AND_MAX_VECTOR(float)
+OVERLOAD_MIN_AND_MAX_VECTOR(int)
+OVERLOAD_MIN_AND_MAX_VECTOR(uint)
+
+#undef OVERLOAD_MIN_AND_MAX_VECTOR
+#undef OVERLOAD_MIN_OR_MAX_VECTOR
+
+#define BIT_MASK(bits) ((1u << (bits)) - 1u)
+#define Square(x) ((x)*(x))
+
+uint _FoldPowerOf2(uint value)
+{
+	value |= value >> 1u;
+	value |= value >> 2u;
+	value |= value >> 4u;
+	value |= value >> 8u;
+	value |= value >> 16u;
+	return value;
+}
+
+uint NextPowerOf2(uint value)
+{
+	return _FoldPowerOf2(value - 1u) + 1u;
+}
+
+uint PrevPowerOf2(uint value)
+{
+	value = _FoldPowerOf2(value);
+	return value ^ (value >> 1u);
+}
+
+#define D_FUNC GREATEROREQUAL
+#define D_FUNC_FOR_LIGHTS GREATER
+#define D_FUNC_INV LESS
+
+#define __USE_DIFFUSE_DESAT
+
+#define TC_N(map_channel) JOIN(tc,map_channel)
+
+// Keep in sync with EMaterialMapType in reMaterialData.h
+#define mapBaseColor            0
+#define mapRM                   1
+#define mapNormal               2
+#define mapAO                   3
+#define mapSI                   4
+#define mapColorization         5
+#define mapSpecial              6
+#define mapDisplacement         7
+
+DefineSampler(VS, PointClamp, 0);
+DefineSampler(VS, PointRepeat, 1);
+DefineSampler(VS, LinearClamp, 2);
+DefineSampler(VS, LinearRepeat, 3);
+
+DefineSampler(PS, PointClamp, 0);
+DefineSampler(PS, PointRepeat, 1);
+DefineSampler(PS, LinearClamp, 2);
+DefineSampler(PS, LinearRepeat, 3);
+DefineSampler(PS, TrilinearClamp, 4);
+DefineSampler(PS, TrilinearRepeat, 5);
+
+DefineSampler(CS, PointClamp, 0);
+DefineSampler(CS, PointRepeat, 1);
+DefineSampler(CS, LinearClamp, 2);
+DefineSampler(CS, LinearRepeat, 3);
+DefineSampler(CS, TrilinearClamp, 4);
+DefineSampler(CS, TrilinearRepeat, 5);
+
+float RemapValue(float x, float in_min, float in_max, float out_min, float out_max)
+{ // Keep in sync with reMath.h implementation
+	float t = (x - in_min) / (in_max - in_min);
+	return lerp(out_min, out_max, t);
+}
+
+float lerpstep(float edge0, float edge1, float x)
+{
+	float t = (x - edge0) / (edge1 - edge0);
+	return saturate(t);
+}
+
+float2 lerpstep(float2 edge0, float2 edge1, float2 x)
+{
+	float2 t = (x - edge0) / (edge1 - edge0);
+	return saturate(t);
+}
+
+float3 lerpstep(float3 edge0, float3 edge1, float3 x)
+{
+	float3 t = (x - edge0) / (edge1 - edge0);
+	return saturate(t);
+}
+
+float2 RemapTexCoords(float2 tc, float4 rem)
+{
+	return rem.xy + rem.zw * tc;
+}
+
+float2 GetModifiedTexCoord(float2 tc, float4 params)
+{	
+	return params.xy + params.zw * tc.xy;
+}
+
+float2 CalculateAdjustedTexCoord(float2 position, float2 adjustment)
+{
+	return position * adjustment;
+}
+
+float2 ProjectionToTexCoords(in float2 projectionCoords)
+{
+	return projectionCoords * float2(0.5f, -0.5f) + float2(0.5f, 0.5f);
+}
+
+float2 TexToProjectionCoords(in float2 texCoords)
+{
+	return texCoords * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+}
+
+#if defined(DIFFUSEMAP) || defined(SELFILLUM)
+	#define DIFFUSE
+#endif
+
+#if defined(GLOSSMAP) || defined(GLOSSCOLOR)
+	#define SPECULAR
+#endif
+
+float SchlickFresnel(float Ro, float x)
+{
+	return Ro + (1.0 - Ro) * pow(1.0 - x, 5.0);
+}
+
+// This can be baked into texture (see GPU Gems 3 ch.14 for details)
+float Beckman(float NdotH, float roughness)
+{
+	float R2 = roughness * roughness;
+	float NdotH2 = saturate(NdotH * NdotH);
+	return exp(-(1.0 - NdotH2) / (R2 * NdotH2)) / (4.0 * R2 * NdotH2 * NdotH2);
+}
+
+// Quadrantic regression that starts fast and then slows down 
+float Roughstep(float edge0, float edge1, float x) 
+{
+	x = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+	return 0.03041958 + 1.77296*x + -0.8275058*x*x;
+}
+
+#ifndef PI
+	#define PI 3.14159265358979323846
+#endif
+#ifndef PI_2
+	#define PI_2 1.57079632679489661923
+#endif
+#ifndef PI_4
+	#define PI_4 0.785398163397448309616
+#endif
+
+// Do not use actual array size as compile time scales linearly with array length.
+// https://www.gamedev.net/forums/topic/663243-slow-shader-compile-time-when-using-large-arrays/
+// The array size is computed later so that it fills up the whole CB
+#define DUMMY_ARRAY_SIZE 16
+
+#define GetDepth(Sam, tc, sampler) tex2DLod(Sam, tc, 0, sampler).x
+
+float4 LightExp(float4 x)
+{
+	return exp(-x);
+//	return ((-0.029618454517255602 * x + 0.27401786557473795) * x -0.8675218281587295302) *x +0.995102579793913 ;
+}
+
+float4 LightLog(float4 x)
+{
+	return -log(max(x, 0.5/255.0));
+}
+
+float LinearizeDepth( float depth )
+{
+	return 1.0 / ( depth * DepthLinearization.x + DepthLinearization.y );
+}
+
+float LinearizeDepth( float depth, float2 linearization_params )
+{
+	return 1.0 / ( depth * linearization_params.x + linearization_params.y );
+}
+
+float DelinearizeDepth( float depth )
+{
+	return (rcp(depth) - DepthLinearization.y) / DepthLinearization.x;
+}
+
+float DelinearizeDepth( float depth, float2 linearization_params )
+{
+	return (rcp(depth) - linearization_params.y) / linearization_params.x;
+}
+
+#define GetLinearDepth(depth_map, tc, sampler) LinearizeDepth(GetDepth(depth_map, tc, sampler))
+
+#if defined(PASS_SOLID_FORWARD)
+	#define FetchSceneLinearDepth(depth_map, pixel) tex2DFetch(depth_map, pixel).x
+	#define SampleSceneLinearDepth(depth_map, tc, sampler) GetDepth(depth_map, tc, sampler)
+#else
+	#define FetchSceneLinearDepth(depth_map, pixel) LinearizeDepth(tex2DFetch(depth_map, pixel).x)
+	#define SampleSceneLinearDepth(depth_map, tc, sampler) GetLinearDepth(depth_map, tc, sampler)
+#endif
+#define TransformScreenToWorldView(vertex_id) (ScreenToWorld[vertex_id].xyz)
+
+float3 DecodeCompressedNormal(float2 inp) 
+{
+	float3 N;
+	N.xy = inp*2.0-1.0;
+	N.z = sqrt( saturate(1.0 - N.x*N.x - N.y*N.y) );
+	return N;
+}
+#define FetchCompressedNormalmap(NormalMap, tc, sampler) DecodeCompressedNormal(tex2D(NormalMap, tc, sampler).xy)
+
+// Normal map mixing function
+// http://blog.selfshadow.com/publications/blending-in-detail/
+float3 MixNormal(float3 BaseTex, float3 DetailTex)
+{
+	float3 t = BaseTex + float3(0, 0, 1);
+	float3 u = DetailTex*float3(-1, -1, 1);
+	float3 res = t*dot(t, u)/t.z - u;
+	return res;
+}
+
+float UnpackBGRA_R(uint bytes) { return ((bytes >> 16u) & 0xFFu) / 255.0f; }
+float UnpackBGRA_G(uint bytes) { return ((bytes >>  8u) & 0xFFu) / 255.0f; }
+float UnpackBGRA_B(uint bytes) { return ((bytes       ) & 0xFFu) / 255.0f; }
+float UnpackBGRA_A(uint bytes) { return ((bytes >> 24u)        ) / 255.0f; }
+
+float3 UnpackBGR(uint bytes)
+{
+	return float3(
+		UnpackBGRA_R(bytes),
+		UnpackBGRA_G(bytes),
+		UnpackBGRA_B(bytes)
+	);
+}
+
+float4 UnpackBGRA(uint bytes)
+{
+	return float4(UnpackBGR(bytes), UnpackBGRA_A(bytes));
+}
+
+float3 Linear2Gamma(float3 c)
+{
+	return pow(c, broadcast3(1.0f / 2.2f));
+}
+
+float4 Linear2Gamma(float4 c)
+{
+	return float4(Linear2Gamma(c.rgb), c.a);
+}
+
+float3 Gamma2Linear(float3 c)
+{
+	return pow(c, broadcast3(2.2f));
+}
+
+float4 Gamma2Linear(float4 c)
+{
+	return float4(Gamma2Linear(c.rgb), c.a);
+}
+
+// Converts linear sRGB color to luminance Y (linear). Not perceptually corrected( Y * 2 does not result in double the perceived brighness ).
+float LumLinear( float3 color )
+{
+	return dot( color.xyz, float3( 0.2126, 0.7152, 0.0722 ) );
+}
+
+float LumGamma(float3 color)
+{
+	return LumLinear( Gamma2Linear ( color ) );
+}
+
+float3 Desaturate( float3 color, float amount )
+{
+	float lum = LumLinear( color );
+	return lerp( color, broadcast3(lum), amount );
+}
+
+float3 LimitLuminance(float3 color, float maxLum)
+{
+	float lum = LumLinear(color);
+	return color * clamp(lum, 0, maxLum) / max(0.0001, lum);
+}
+
+float3 ComputeCubeTexelVector(float2 tc, int face)
+{
+	float2 offs = tc * 2.0 - 1.0;
+	float3 V = float3(0.0, 0.0, 1.0);
+	if (face == 0)
+		V = float3(1.0, -offs.y, -offs.x);
+	if (face == 1)
+		V = float3(-1.0, -offs.y, offs.x);
+	if (face == 2)
+		V = float3(offs.x, 1.0, offs.y);
+	if (face == 3)
+		V = float3(offs.x, -1.0, -offs.y);
+	if (face == 4)
+		V = float3(offs.x, -offs.y, 1.0);
+	if (face == 5)
+		V = float3(-offs.x, -offs.y, -1.0);
+	V = normalize(V);
+	return V;
+}
+
+float2 ViewToEquirectangularTC(float3 V)
+{
+	float2 tc;
+	tc.x = (atan2(V.y, V.x) + PI) / 2;
+	tc.y = acos(V.z / length(V));
+	return tc / PI;
+}
+
+float3 EquirectangularTCToView(float2 tc)
+{
+	float3 V;
+	tc *= PI;
+	sincos(tc.x * 2.0f - PI, V.y, V.x);
+	V.xy *= sin(tc.y);
+	V.z = cos(tc.y);
+	return V;
+}
+
+// Basic Buffer/Layout-less fullscreen triangle vertex shader
+// Courtesy of https://www.reddit.com/r/gamedev/comments/2j17wk/a_slightly_faster_bufferless_vertex_shader_trick/
+void FullscreenTriangle(in uint id, out float4 position, out float2 texcoord)
+{
+	/*
+		//See: https://web.archive.org/web/20140719063725/http://www.altdev.co/2011/08/08/interesting-vertex-shader-trick/
+
+		( 0, 2)   ( 2, 2)
+		[-1, 3]   [ 3, 3]
+		   2 
+		   .
+		   |`.
+		   |  `.
+		   |    `.
+		   '------`
+		   0         1
+		( 0, 0)   ( 2, 0)
+		[-1,-1]   [ 3,-1]
+
+		ID=0 -> Pos=[-1,-1], Tex=(0,0)
+		ID=1 -> Pos=[ 3,-1], Tex=(2,0)
+		ID=2 -> Pos=[-1, 3], Tex=(0,2)
+	*/
+
+	texcoord.x = (id == 1u) ? 2.0f : 0.0f;
+	texcoord.y = (id == 2u) ? 2.0f : 0.0f;
+
+	position = float4(texcoord * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 1.0f, 1.0f);
+}
+
+void FullscreenTriangle(in uint id, out float4 position)
+{
+	position.x = (id == 1u) ?  3.0f : -1.0f;
+	position.y = (id == 2u) ? -3.0f :  1.0f;
+	position.zw = float2(1.0f, 1.0f);
+}
+
+// Branchless RGB/HSV conversions
+// Courtesy of http://lolengine.net/blog/2013/07/27/rgb-to-hsv-in-glsl
+float3 HsvToRgb(float3 Hsv)
+{
+	float4 K = float4(1.0f, 2.0f / 3.0f, 1.0f / 3.0f, 3.0f);
+	float3 p = abs(frac(Hsv.xxx + K.xyz) * 6.0f - K.www);
+	return Hsv.z * lerp(K.xxx, saturate(p - K.xxx), Hsv.y);
+}
+
+float3 RgbToHsv(float3 Rgb)
+{
+	float4 K = float4(0.0f, -1.0f / 3.0f, 2.0f / 3.0f, -1.0f);
+    float4 p = Rgb.z < Rgb.y ? float4(Rgb.zy, K.wz) : float4(Rgb.yz, K.xy);
+    float4 q = Rgb.x < p.x ? float4(p.xyw, Rgb.x) : float4(Rgb.x, p.yzx);
+
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10f;
+    return float3(abs(q.z + (q.w - q.y) / (6.0f * d + e)), d / (q.x + e), q.x);
+}
+
+#define NaN asfloat(0x7FFFFFFFu)
+#define GameToRenderScalar(x) ((x) * GAMEUNITS_DENOMINATOR)
+
+struct MaterialTexSet 
+{
+	uint BaseColorMap;
+	uint RMMap;
+	uint NormalMap;
+	uint AOMap;
+
+	uint SIMap;
+	uint ColorizationMap;
+	uint SpecialMap;
+	uint DisplacementMap;
+};
+
+struct MaterialData
+{
+	float4 base_color;
+	float special;
+	float3 normal;
+	float3 geometry_normal;
+	float roughness;
+	float3 diffuse_color;
+	float diffuse_wrap;
+	float shared_param;
+	float3 specular_color;
+	float emissive;
+	float depth_displacement;
+	float2 motion_vector;
+	float self_ao;
+	uint normal_encode_base;
+	float is_exterior;
+	bool is_terrain;
+	bool is_translucent;
+	bool is_sss;
+	bool is_three_point_lighted;
+	bool is_water;
+	bool is_custom_specular;
+	bool is_disable_contact_shadows;
+#if defined(PRECISE_SELECTION)
+	uint precise_selection_id;
+#endif
+#if defined(DISCARDABLE)
+	float dissolve_edge;
+#endif
+	EBlendType blend_type;
+};
+
+void InitializeMaterialData(out MaterialData material_data)
+{
+	material_data.base_color = float4(0.5, 0.5, 0.5, 1);
+	material_data.special = 0.5;
+	material_data.normal = float3(0, 0, 0);
+	material_data.geometry_normal = float3(0, 0, 1);
+	material_data.roughness = 0.5;
+	material_data.shared_param = 0;
+	material_data.emissive = 0;
+	material_data.depth_displacement = 0;
+	material_data.motion_vector = float2(0, 0);
+	material_data.self_ao = 1.0f;
+	material_data.diffuse_color = float3(1.0, 1.0, 1.0);
+	material_data.diffuse_wrap = 0.0;
+	material_data.specular_color = float3(1.0, 1.0, 1.0);
+	material_data.normal_encode_base = 0;
+	material_data.is_exterior = 1.0;
+	material_data.is_terrain = false;
+	material_data.is_translucent = false;
+	material_data.is_sss = false;
+	material_data.is_three_point_lighted = false;
+	material_data.is_water = false;
+	material_data.is_custom_specular = false;
+	material_data.is_disable_contact_shadows = false;
+#if defined(PRECISE_SELECTION)
+	material_data.precise_selection_id = 0;
+#endif
+#if defined(DISCARDABLE)
+	material_data.dissolve_edge = 0.0f;
+#endif
+	material_data.blend_type = blendNone;
+}
+
+#define MAX_REFRACTION_THICKNESS 100.0f
+
+bool IsMetallic(MaterialData material_data)
+{
+	return !DYNAMIC_IS_BLENDING(Refraction, material_data.blend_type) && !material_data.is_translucent;
+}
+
+float GetMetallic(MaterialData material_data)
+{
+	return IsMetallic(material_data) ? material_data.shared_param : 0.0f;
+}
+
+float GetTranslucency(MaterialData material_data)
+{
+	return material_data.is_translucent ? material_data.shared_param : 0.0f;
+}
+
+float GetThickness(MaterialData material_data)
+{
+	return DYNAMIC_IS_BLENDING(Refraction, material_data.blend_type) ? material_data.shared_param * MAX_REFRACTION_THICKNESS : 0.5f;
+}
+
+void SetMetallic(inout MaterialData material_data, float metallic)
+{
+	if (IsMetallic(material_data))
+		material_data.shared_param = metallic;
+}
+
+void SetTranslucency(inout MaterialData material_data, float translucency)
+{
+	if (material_data.is_translucent)
+		material_data.shared_param = translucency;
+}
+
+void SetThickness(inout MaterialData material_data, float thickness)
+{
+	if (DYNAMIC_IS_BLENDING(Refraction, material_data.blend_type))
+		material_data.shared_param = thickness / MAX_REFRACTION_THICKNESS;
+}
+
+struct FragmentData
+{
+	float3 diffuse;
+	float3 specular;
+	float3 lights;
+	float3 color;
+	float3 wpos;
+	float depth;
+	float3 view;
+};
+
+void InitializeFragmentData(out FragmentData fragment_data)
+{
+	fragment_data.diffuse = float3(0.0f, 0.0f, 0.0f);
+	fragment_data.specular = float3(0.0f, 0.0f, 0.0f);
+	fragment_data.lights = float3(0.0f, 0.0f, 0.0f);
+	fragment_data.color = float3(0.5f, 0.5f, 0.5f);
+	fragment_data.wpos = float3(0.0f, 1.0f, 0.0f);
+	fragment_data.depth = 0.0f;
+	fragment_data.view = float3(0.0f, 1.0f, 0.0f);
+}
+
+float3 Transform(float3 vec, float4 mat[3])
+{
+	return float3(
+		dot(vec, mat[0].xyz),
+		dot(vec, mat[1].xyz),
+		dot(vec, mat[2].xyz)
+	);
+}
+
+float4 Transform(float4 vec, float4 mat[3])
+{
+	return float4(
+		dot(vec, mat[0]),
+		dot(vec, mat[1]),
+		dot(vec, mat[2]),
+		1.0f
+	);
+}
+
+float3 MatrixRow(float4 mat[3], int row)
+{
+	return float3(mat[0][row], mat[1][row], mat[2][row]);
+}
+
+float3 MatrixRow(float3 mat[3], int row)
+{
+	return float3(mat[0][row], mat[1][row], mat[2][row]);
+}
+
+float4 MatrixRow(matrix mat, int row)
+{
+	return float4(mat[0][row], mat[1][row], mat[2][row], mat[3][row]);
+}
+
+float4 MatrixCol(float4 mat[3], int col)
+{
+	return mat[col];
+}
+
+struct Mat3x4 {
+	float4 mat[3];
+};
+
+Mat3x4 TransformMul(float4 mat1[3], float4 mat2[3])
+{
+	float4 mat1_r0 = float4(MatrixRow(mat1, 0), 0);
+	float4 mat1_r1 = float4(MatrixRow(mat1, 1), 0);
+	float4 mat1_r2 = float4(MatrixRow(mat1, 2), 0);
+	float4 mat1_r3 = float4(MatrixRow(mat1, 2), 1);
+
+	Mat3x4 res;
+
+	res.mat[0] = float4(
+		dot(mat1_r0, mat2[0]),
+		dot(mat1_r1, mat2[0]),
+		dot(mat1_r2, mat2[0]),
+		dot(mat1_r3, mat2[0])
+	);
+	res.mat[1] = float4(
+		dot(mat1_r0, mat2[1]),
+		dot(mat1_r1, mat2[1]),
+		dot(mat1_r2, mat2[1]),
+		dot(mat1_r3, mat2[1])
+	);
+	res.mat[2] = float4(
+		dot(mat1_r0, mat2[2]),
+		dot(mat1_r1, mat2[2]),
+		dot(mat1_r2, mat2[2]),
+		dot(mat1_r3, mat2[2])
+	);
+
+	return res;
+}
+
+// ----------------------------------------------------------------------
+// Temperature to color conversion and vice versa courtesy of https://tannerhelland.com/2012/09/18/convert-temperature-rgb-algorithm-code.html
+// ----------------------------------------------------------------------
+float RGBToKelvin(float3 color)
+{
+	color *= 255.0f;
+	float n = (0.23881f * color.x + 0.25499f * color.y + -0.58291f * color.z) / (0.11109f * color.x + -0.85406f * color.y + 0.52289f * color.z);
+	float cct = 449.0f * pow(n, 3.0f) + 3525.0f * pow(n, 2.0f) + 6823.3f * n + 5520.33f;
+	cct = clamp(cct, 1000.0f, 15000.0f);
+	return cct;
+}
+
+float3 KelvinToRGB(float kelvin)
+{
+	kelvin /= 100.0f;
+
+	float3 color;
+	if (kelvin <= 66.0f)
+	{
+		color.x = 255.0f;
+		color.y = 99.4708025861f * log(kelvin) - 161.1195681661f;
+	}
+	else
+	{
+		color.x = 29.698727446f * pow(kelvin - 60.0f, -0.1332047592f);
+		color.y = 288.1221695283f * pow(kelvin - 60.0f, -0.0755148492f);
+	}
+
+	if (kelvin >= 66)
+	{
+		color.z = 255;
+	}
+	else
+	{
+		if (kelvin <= 19)
+			color.z = 0;
+		else 
+			color.z = 138.5177312231f * log(kelvin - 10.0f) - 305.0447927307f;
+	}
+
+	return saturate(color / 255.0f);
+}
+
+// ----------------------------------------------------------------------
+// AA-ed stripes pattern courtesy of https://developer.nvidia.com/GPUGems/gpugems_ch24.html
+// ----------------------------------------------------------------------
+float AAStripe(in float position, in float width, in float thickness, in float scale)
+{
+	width *= scale;
+	float x0 = mad(position, scale, (width - thickness) * -0.5f);
+	float x1 = x0 + width;
+	float i0 = mad(thickness, floor(x0), min(frac(x0), thickness));
+	float i1 = mad(thickness, floor(x1), min(frac(x1), thickness));
+	float strip = (i1 - i0) / width;
+	return saturate(strip);
+}
+
+float AAStripe(in float2 position, in float2 width, in float thickness, in float scale)
+{
+	return max(
+		AAStripe(position[0], width[0], thickness, scale),
+		AAStripe(position[1], width[1], thickness, scale)
+	);
+}
+
+float AAStripe(in float3 position, in float3 width, in float thickness, in float scale)
+{
+	return max(
+		AAStripe(position.xy, width.xy, thickness, scale),
+		AAStripe(position[2], width[2], thickness, scale)
+	);
+}
+
+float HexPattern(in float2 pos, in float thickness)
+{
+	pos = pos + float2(0.5, 0.435);
+	pos.y *= tan(PI / 6) * 2.0;
+	pos.x += mod(floor(pos.y), 2.0) * 0.5;
+	pos = abs(frac(pos) - 0.5);
+	return step(abs(max(pos.x + pos.y * 1.5, pos.x * 2.0) - 1.0), thickness);
+}
+
+#define LOOP_TIME_PERIOD_0 1.024f
+#define LOOP_TIME_PERIOD_1 8.192f
+#define LOOP_TIME_PERIOD_2 32.768
+#define LOOP_TIME_PERIOD_3 262.144f
+
+float LoopTime(float time, float period)
+{
+	return frac(time / period);
+}
+
+#if defined(DEBUG_ENABLED)
+	struct TDebugStruct
+	{
+		MaterialData material_data;
+		FragmentData fragment_data;
+		float        translucency;
+		float3       env_diffuse_irrad;
+		float3       env_diffuse;
+		float3       env_specular;
+		float3       sun;
+		float3       sun_diffuse;
+		float3       sun_specular;
+		float3       sun_shadow;
+		float        contact_shadow;
+		float3       shadow_diff;
+		float3       pcss_search_radius;
+		float2       brdf;
+		float3       lights;
+		float        lights_shadow;
+		float3       lights_cluster;
+		float3       lights_count;
+		float3       lights_attenuation;
+		float3	     encoded_normal;
+		uint		 encoded_normal_base;
+	}; // struct TDebugStruct
+	#if defined(HLSL) || defined(PSSL)
+		static TDebugStruct _Dbg = (TDebugStruct)0;
+	#else
+		TDebugStruct _Dbg = (TDebugStruct)0;
+	#endif
+	#define DEBUG(param, value) _Dbg.param = value
+#else // defined(DEBUG_ENABLED)
+	#define DEBUG(param, value)
+#endif // defined(DEBUG_ENABLED)
+
+float3 LightModelDesatBaseColor(float3 color)
+{
+	return saturate(Desaturate(color, BaseColorDesat));
+}
+
+float Overlay(float base, float blend)
+{
+	return ( base < 0.5f ) ? 
+		2.0f * base * blend
+		: 1.0f - 2.0f * (1.0f - base) * (1.0f - blend);
+}
+
+float3 Overlay(float3 base, float3 blend)
+{
+	return float3(
+		Overlay(base.x, blend.x),
+		Overlay(base.y, blend.y),
+		Overlay(base.z, blend.z));
+}
+
+void FillMotionData(in const float4 pos, out float3 motionData)
+{
+	float4 projMotion = TRANSFORM(pos, ViewProjectionMotion);
+	projMotion.y *= -1;
+	motionData = projMotion.xyw;
+}
+
+float2 DecodeMotionDataFragment(int2 rtSize, float3 motionData)
+{
+	float2 fpos = motionData.xy / motionData.z;
+	fpos = (fpos + 1) / 2;
+	return fpos * rtSize;
+}
+
+float2 GetMotionVector(float2 screen, in const float3 motionData)
+{
+	float2 fpos = screen * 2 - 1;
+	return (motionData.xy / motionData.z - fpos) * 0.5 + JitterCancel;
+}
+
+float2 GetMotionVector(float2 fragPos, float2 rtSize, in const float3 motionData)
+{
+	return GetMotionVector(fragPos / rtSize, motionData);
+}
+
+#define SKY_DEPTH 1e-6
+
+bool IsSkyDepth(const float depth)
+{
+	return depth < SKY_DEPTH;
+}
+
+float GetSnowStrength(float3 normal, float noise)
+{
+	float3 snow_strength_mul = float3(1.0f, 1.0f, 0.4f) * 100.0f;
+	float3 modified_normal = normalize(normal + SnowData.xyz) * snow_strength_mul;
+	float modified_dot = rsqrt(dot(modified_normal.xyz, modified_normal.xyz));
+	modified_normal.xyz = modified_dot * modified_normal.xyz;
+
+	float snow_noise = rsqrt(dot(modified_normal.xyz, modified_normal.xyz));
+
+	float2 snow_direction = modified_normal.x * float2(-1.0f, 1.0f) + float2(1.0f, 0.0f);
+
+	float upper_bound = pow(SnowData.w, SnowUpperBound);
+	float lower_bound = pow(SnowData.w, SnowLowerBound);
+	float snow_strength_0 = lerp(lower_bound, upper_bound, noise);
+	float snow_strength = dot(float2(1.0f, 1.0f), snow_direction) * snow_strength_0 * 0.5f;
+
+
+	snow_strength = snow_strength * -1.1f + 1.0f;
+	snow_strength = modified_normal.z * snow_noise - snow_strength;
+	snow_strength = min(max(snow_strength, 0.0f) * 10.0f, 1.0f);
+
+	return snow_strength;
+}
+
+float3 GetSnow(float3 normal, float noise)
+{
+	float3 snow_color = SnowColor;
+	return snow_color * GetSnowStrength(normal, noise);
+}
+
+// Simplex 2D noise
+// adapted from https://gist.github.com/patriciogonzalezvivo/670c22f3966e662d2f83
+float2 glsl_mod(float2 x, float2 y) { return (x - y * floor(x / y)); }
+float3 glsl_mod(float3 x, float3 y) { return (x - y * floor(x / y)); }
+float4 glsl_mod(float4 x, float4 y) { return (x - y * floor(x / y)); }
+float3 simplex_noise_permute(float3 x) { return glsl_mod(((x * 34.0) + 1.0) * x, broadcast3(289.0)); }
+float4 simplex_noise_permute(float4 x) { return glsl_mod(((x * 34.0) + 1.0) * x, broadcast4(289.0)); }
+float simplex_noise(float2 v)
+{
+	const float4 C = float4(0.211324865405187, 0.366025403784439,
+							-0.577350269189626, 0.024390243902439);
+	float2 i = floor(v + dot(v, C.yy));
+	float2 x0 = v - i + dot(i, C.xx);
+	float2 i1;
+	i1 = (x0.x > x0.y) ? float2(1.0, 0.0) : float2(0.0, 1.0);
+	float4 x12 = x0.xyxy + C.xxzz;
+	x12.xy -= i1;
+	i = glsl_mod(i, broadcast2(289.0f));
+	float3 p = simplex_noise_permute(simplex_noise_permute(i.y + float3(0.0, i1.y, 1.0)) + i.x + float3(0.0, i1.x, 1.0));
+	float3 m = max(0.5 - float3(dot(x0, x0), dot(x12.xy, x12.xy),
+								dot(x12.zw, x12.zw)),
+				   0.0);
+	m = m * m;
+	m = m * m;
+	float3 x = 2.0 * frac(p * C.www) - 1.0;
+	float3 h = abs(x) - 0.5;
+	float3 ox = floor(x + 0.5);
+	float3 a0 = x - ox;
+	m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
+	float3 g;
+	g.x = a0.x * x0.x + h.x * x0.y;
+	g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+	return 130.0 * dot(m, g);
+}
+
+//	Simplex 3D Noise
+//	by Ian McEwan, Ashima Arts
+//
+float4 taylorInvSqrt(float4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+
+float simplex_noise(float3 v)
+{
+	const float2 C = float2(1.0 / 6.0, 1.0 / 3.0);
+	const float4 D = float4(0.0, 0.5, 1.0, 2.0);
+
+	// First corner
+	float3 i = floor(v + dot(v, C.yyy));
+	float3 x0 = v - i + dot(i, C.xxx);
+
+	// Other corners
+	float3 g = step(x0.yzx, x0.xyz);
+	float3 l = 1.0 - g;
+	float3 i1 = min(g.xyz, l.zxy);
+	float3 i2 = max(g.xyz, l.zxy);
+
+	//  x0 = x0 - 0. + 0.0 * C
+	float3 x1 = x0 - i1 + 1.0 * C.xxx;
+	float3 x2 = x0 - i2 + 2.0 * C.xxx;
+	float3 x3 = x0 - 1. + 3.0 * C.xxx;
+
+	// Permutations
+	i = glsl_mod(i, broadcast3(289.0));
+	float4 p = simplex_noise_permute(simplex_noise_permute(simplex_noise_permute(
+								 i.z + float4(0.0, i1.z, i2.z, 1.0)) +
+							 i.y + float4(0.0, i1.y, i2.y, 1.0)) +
+					 i.x + float4(0.0, i1.x, i2.x, 1.0));
+
+	// Gradients
+	// ( N*N points uniformly over a square, mapped onto an octahedron.)
+	float n_ = 1.0 / 7.0; // N=7
+	float3 ns = n_ * D.wyz - D.xzx;
+
+	float4 j = p - 49.0 * floor(p * ns.z * ns.z); //  mod(p,N*N)
+
+	float4 x_ = floor(j * ns.z);
+	float4 y_ = floor(j - 7.0 * x_); // mod(j,N)
+
+	float4 x = x_ * ns.x + ns.yyyy;
+	float4 y = y_ * ns.x + ns.yyyy;
+	float4 h = 1.0 - abs(x) - abs(y);
+
+	float4 b0 = float4(x.xy, y.xy);
+	float4 b1 = float4(x.zw, y.zw);
+
+	float4 s0 = floor(b0) * 2.0 + 1.0;
+	float4 s1 = floor(b1) * 2.0 + 1.0;
+	float4 sh = -step(h, broadcast4(0.0));
+
+	float4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+	float4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+
+	float3 p0 = float3(a0.xy, h.x);
+	float3 p1 = float3(a0.zw, h.y);
+	float3 p2 = float3(a1.xy, h.z);
+	float3 p3 = float3(a1.zw, h.w);
+
+	//Normalise gradients
+	float4 norm = taylorInvSqrt(float4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+	p0 *= norm.x;
+	p1 *= norm.y;
+	p2 *= norm.z;
+	p3 *= norm.w;
+
+	// Mix final noise value
+	float4 m = max(0.6 - float4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+	m = m * m;
+	return 42.0 * dot(m * m, float4(dot(p0, x0), dot(p1, x1),
+								  dot(p2, x2), dot(p3, x3)));
+}
+
+
+//----------------------- WANG TILE TOOLKIT. Paired with geNoise.cpp from the engine -----------------------
+float TileIndex1D(const float e1, const float e2) {
+	if (e1 == 0 && e2 == 0)
+	{
+		return 0;
+	}
+	else if (e1 > e2 && e2 > 0)
+	{
+		return e1 * e1 + 2 * e2 - 1;
+	}
+	else if (e2 > e1 && e1 >= 0)
+	{
+		return 2 * e1 + e2 * e2;
+	}
+	else if (e1 == e2 && e2 > 0)
+	{
+		return (e1 + 1) * (e1 + 1) - 2;
+	}
+	else if (e1 > e2 && e2 == 0)
+	{
+		return (e1 + 1) * (e1 + 1) - 1;
+	}
+	else {
+		return 0;
+	}
+}
+
+float wang_random(float2 p)
+{
+	float2 K1 = float2(
+		23.14069263277926,
+		2.665144142690225
+	);
+	return (cos(dot(p, K1)) * 12345.6789);
+}
+
+uint wang_rand(int n, int m) { return asuint(wang_random(float2((float)n, (float)m))); }
+
+// conserves scale, so this is drop-in replacement. Use temp in border_loc if no debugging is intended and let the compiler optimize it out
+float2 WangTilesRemap(float2 uv, float2 tiles, uint colors, inout float border_loc)
+{
+	//assert(sqrt(tiles.x) == colors);
+	//assert(tiles.x == tiles.y);
+
+	float2 tile_size = 1.0f / tiles;
+	float2 uv_in_tile = uv % tile_size;
+	int2 tile_index = (int2)(floor(uv / tile_size));
+
+
+	uint edge_left = wang_rand(tile_index.x, tile_index.y) % colors;
+	uint edge_right = wang_rand(tile_index.x + 1, tile_index.y) % colors;
+	uint edge_top = wang_rand(tile_index.x + 1000, tile_index.y) % colors;
+	uint edge_bottom = wang_rand(tile_index.x + 1000, tile_index.y + 1) % colors;
+
+	float x = TileIndex1D((float)edge_left, (float)edge_right);
+	float y = TileIndex1D((float)edge_top, (float)edge_bottom);
+	float2 tile_start = float2(x, y) * tile_size;
+
+	float e = 0.01f;
+	border_loc = -1.0f;
+	if(uv_in_tile.x < e)
+		border_loc = (float)edge_left;
+	if(uv_in_tile.y < e)
+		border_loc = (float)edge_top;
+	if(uv_in_tile.x > tile_size.x - e)
+		border_loc = (float)edge_right;
+	if(uv_in_tile.y > tile_size.y - e)
+		border_loc = (float)edge_bottom;
+
+	float2 result = uv_in_tile + tile_start;
+	return result;
+}
+
+//----------------------- END WANG TILE TOOLKIT -----------------------
+
+#endif // __COMMON_FH

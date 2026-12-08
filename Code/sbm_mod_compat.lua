@@ -1,4 +1,4 @@
--- Super Big Map -- compatibility shims for other mods' mistakes, applied from SBM only.
+-- Super Big Map -- compatibility with companion mods.
 --
 -- ProductionOverUnder (sSK4LjU) replaces InfobarObj.GetResourceText and returns
 -- T{"<resource_text> <arrow>", arrow = "<color 255 0 0>v</color>"}: the arrow is a plain Lua
@@ -21,31 +21,39 @@ SuperBigMap.State = State
 
 local ModCompat = {}
 
+-- Phobos - Mining Colony (mod id "Fobos") compatibility. Nothing below acts unless that mod is
+-- loaded: without it Super Big Map saves with the engine's stock buffer and never reads or writes
+-- any Phobos state. The save handlers are registered at load because the engine refuses OnMsg
+-- registration at runtime and Phobos loads after Super Big Map; each one checks first.
+local PHOBOS_MOD_ID = "Fobos"
 local PHOBOS_SAVE_BUFFER_BYTES = 128 * 1024 * 1024
 
-local function HasExpandedColonyWithPhobos()
+function ModCompat.PhobosDetected()
+	for _, mod in ipairs(Global("ModsLoaded") or {}) do
+		if type(mod) == "table" and mod.id == PHOBOS_MOD_ID then return true end
+	end
+	return false
+end
+
+-- An expanded colony whose Phobos moon map is currently loaded.
+local function HasExpandedColonyWithPhobosMoon()
 	local config = SuperBigMap.Config
 	if config and config.ENABLE_MOD == false then return false end
 	local sectors = SuperBigMap.SectorGrid
 	local phobos = Global("Fobos_Ficha")
 	local moon = type(phobos) == "table" and phobos.map
 	local maps = Global("Maps")
-	if type(moon) ~= "table" or not maps or maps[moon.slot] ~= moon
-		or not sectors or type(sectors.IsModMap) ~= "function"
-		or not sectors.IsModMap(Global("MainMap")) then
-		return false
-	end
-	for _, mod in ipairs(Global("ModsLoaded") or {}) do
-		if mod.id == "Fobos" then return true end
-	end
-	return false
+	return type(moon) == "table" and type(maps) == "table" and maps[moon.slot] == moon
+		and type(sectors) == "table" and type(sectors.IsModMap) == "function"
+		and sectors.IsModMap(Global("MainMap")) == true
 end
 
 local function ReservePhobosSaveBuffer()
+	if not ModCompat.PhobosDetected() then return end
 	local config = Global("config")
 	local original = config and config.MemorySavegameSize
 	if State.phobos_save_buffer or type(original) ~= "number"
-		or original >= PHOBOS_SAVE_BUFFER_BYTES or not HasExpandedColonyWithPhobos() then
+		or original >= PHOBOS_SAVE_BUFFER_BYTES or not HasExpandedColonyWithPhobosMoon() then
 		return
 	end
 	-- The native writer creates its in-memory archive after SaveGameStart.
@@ -54,6 +62,7 @@ local function ReservePhobosSaveBuffer()
 	State.phobos_save_buffer = {config = config, original = original}
 end
 
+-- Undo only what ReservePhobosSaveBuffer changed, even if Phobos was unloaded in between.
 local function RestorePhobosSaveBuffer()
 	local saved = State.phobos_save_buffer
 	if not saved then return end

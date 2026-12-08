@@ -1,0 +1,301 @@
+struct StdVertex
+{
+	float4 pos;
+	float4 prev_pos;
+	float3 unskinned_pos;
+	float3 normal;
+	float3 unskinned_normal;
+	float2 tc1;
+	float2 tc2;
+	float2 tc3;
+	float4 tangent;
+#if NUM_BONES > 0
+	float4 bw[(NUM_BONES + 3) / 4];
+	uint4  bi[(NUM_BONES + 3) / 4];
+#endif
+	float  ao;
+	float  night_emissive;
+	float2 warp_weights;
+	float  deposition;
+	float  transparency;
+	float  wind_branch_id;
+	float  wind_branch_distance;
+};
+
+#define DECL_VATTR_POS \
+	DECL_VATTR(sint16_c2, pos_xy); \
+	DECL_VATTR(sint16_c1, pos_z);
+
+#define UNPACK_POS \
+	IN.pos = float4(VATTR(pos_xy), VATTR(pos_z), 1.0f);
+
+#define DECL_VATTR_TC(n) \
+	DECL_VATTR(sint16_c2, tc##n);
+
+#define UNPACK_TC(n) \
+	IN.tc##n = VATTR(tc##n) / 4000.0f;
+
+#define DECL_VATTR_AO \
+	DECL_VATTR(unorm8_c1, ao);
+
+#define UNPACK_AO \
+	IN.ao = VATTR(ao);
+
+#define DECL_VATTR_NIGHTEMISSIVE \
+	DECL_VATTR(unorm8_c1, night_emissive);
+
+#define UNPACK_NIGHTEMISSIVE \
+	IN.night_emissive = VATTR(night_emissive);
+
+#define DECL_VATTR_WARPWEIGHTS \
+	DECL_VATTR(unorm8_c1, warp_weight_x); \
+	DECL_VATTR(unorm8_c1, warp_weight_y); \
+
+#define UNPACK_WARPWEIGHTS \
+	IN.warp_weights = float2(VATTR(warp_weight_x), VATTR(warp_weight_y));
+
+#define DECL_VATTR_DEPOSITION \
+	DECL_VATTR(unorm8_c1, deposition);
+
+#define UNPACK_DEPOSITION \
+	IN.deposition = VATTR(deposition);
+
+#define DECL_VATTR_TRANSPARENCY \
+	DECL_VATTR(unorm8_c1, transparency);
+
+#define UNPACK_TRANSPARENCY \
+	IN.transparency = VATTR(transparency);
+
+#define DECL_VATTR_WINDBRANCHID \
+	DECL_VATTR(unorm8_c1, wind_branch_id);
+
+#define UNPACK_WINDBRANCHID \
+	IN.wind_branch_id = VATTR(wind_branch_id);
+
+#define DECL_VATTR_WINDBRANCHDISTANCE \
+	DECL_VATTR(unorm8_c1, wind_branch_distance);
+
+#define UNPACK_WINDBRANCHDISTANCE \
+	IN.wind_branch_distance = VATTR(wind_branch_distance) * 255.0 / 254.0; \
+	if (IN.wind_branch_distance > 1) IN.wind_branch_distance = -1;
+
+#define DECL_VATTR_NORMAL \
+	DECL_VATTR(unorm8_c2, normal_xy); \
+	DECL_VATTR(unorm8_c1, normal_z);
+
+#define UNPACK_NORMAL \
+	IN.normal = float3(VATTR(normal_xy), VATTR(normal_z)) * 2.0f - 1.0f;
+
+#define DECL_VATTR_TAN \
+	DECL_VATTR(unorm8_c4, tangent);
+
+#define DECL_VATTR_BIN \
+	DECL_VATTR(unorm8_c2, binormal_xy); \
+	DECL_VATTR(unorm8_c1, binormal_z);
+
+#define UNPACK_TANGENT \
+	IN.tangent = 1.0f - 2.0f * float4(VATTR(tangent)); \
+	IN.normal = cross(1.0f - 2.0f * float3(VATTR(binormal_xy), VATTR(binormal_z)), IN.tangent.xyz) * IN.tangent.w;
+
+#define DECL_VATTR_BONESET(idx) \
+	DECL_VATTR(uint8_c4, bone_indices_##idx); \
+	DECL_VATTR(unorm8_c4, bone_weights_##idx);
+
+#define UNPACK_BONESET(idx) \
+	IN.bi[idx - 1] = VATTR(bone_indices_##idx); \
+	IN.bw[idx - 1] = VATTR(bone_weights_##idx);
+
+// Figure out what vertex attributes the shader will use
+
+#define VA_POS
+
+#if NUM_BONES == 0
+	// non-skinned: no bone attributes
+#elif NUM_BONES <= 4
+	#define VA_BI1
+	#define VA_BW1
+#elif NUM_BONES <= 8
+	#define VA_BI1
+	#define VA_BW1
+	#define VA_BI2
+	#define VA_BW2
+#else
+	#error "More bones than declared here - add a NUM_BONES branch above for each extra 4-bone set"
+#endif
+
+#if defined(SKINNED_DECAL)
+	#if defined(TANGENT_SPACE)
+		#define VA_TANGENT
+		#define VA_BINORMAL
+	#else
+		#define VA_NORMAL
+	#endif
+#endif
+#if !defined(DECAL)
+	#if !defined(PASS_DEPTH_ONLY)
+	#if defined(NORMAL_MAP) || defined(TANGENT_SPACE)
+		#define VA_TANGENT
+		#define VA_BINORMAL
+	#else
+		#define VA_NORMAL
+	#endif
+	#endif
+
+	#if MAX_TC >= 1 && !defined(PASS_DEPTH_ONLY) || defined(PASS_DEPTH_ONLY) && defined(ALPHA_TEST)
+		#define VA_TC1
+	#endif
+
+	#if MAX_TC >= 2 && !defined(PASS_DEPTH_ONLY)
+		#define VA_TC2
+	#endif
+
+	#if MAX_TC >= 3 && !defined(PASS_DEPTH_ONLY)
+		#define VA_TC3
+	#endif
+
+	#if MAX_TC > 3
+		#error "Maximum supported number of texture coordinates exceeded!"
+	#endif
+
+#endif // DECAL
+
+DEFINE_VERT_INP
+
+#if defined(VA_POS)
+	DECL_VATTR_POS
+#endif
+#if defined(VA_TC1)
+	DECL_VATTR_TC(1)
+#endif
+#if defined(VA_TC2)
+	DECL_VATTR_TC(2)
+#endif
+#if defined(VA_TC3)
+	DECL_VATTR_TC(3)
+#endif
+#if defined(VFCOLOR_AO)
+	DECL_VATTR_AO
+#endif 
+#if defined(VFCOLOR_NIGHTEMISSIVE)
+	DECL_VATTR_NIGHTEMISSIVE
+#endif 
+#if defined(VFCOLOR_WARPWEIGHTS)
+	DECL_VATTR_WARPWEIGHTS
+#endif 
+#if defined(VFCOLOR_DEPOSITION)
+	DECL_VATTR_DEPOSITION
+#endif
+#if defined(VFCOLOR_TRANSPARENCY)
+	DECL_VATTR_TRANSPARENCY
+#endif
+#if defined(VFCOLOR_WINDBRANCHID)
+	DECL_VATTR_WINDBRANCHID
+#endif
+#if defined(VFCOLOR_WINDBRANCHDISTANCE)
+	DECL_VATTR_WINDBRANCHDISTANCE
+#endif
+#if defined(VA_NORMAL)
+	DECL_VATTR_NORMAL
+#endif
+#if defined(VA_TANGENT)
+	DECL_VATTR_TAN
+#endif
+#if defined(VA_BINORMAL)
+	DECL_VATTR_BIN
+#endif
+#if defined(VA_BI1)
+	DECL_VATTR_BONESET(1)
+#endif
+#if defined(VA_BI2)
+	DECL_VATTR_BONESET(2)
+#endif
+
+ENDDEF_VERT_INP
+
+#if !(!defined(VA_TANGENT) && !defined(VA_BINORMAL) || defined(VA_TANGENT) && defined(VA_BINORMAL))
+	#error "Either all or none of the tangent space attribute defines should be present!"
+#endif
+
+#if defined(VA_NORMAL) && defined(VA_BINORMAL) && defined(VA_TANGENT)
+	#error "Our tangent spaces are shipped via NORMALSIGN & TANGENT & BINORMAL. Alternatively only VA_NORMAL is provided for normals only. Having both probably means the code above is broken. "
+#endif
+
+#ifdef GLSL
+DEFINE_VERT_INP
+#endif
+
+StdVertex UnpackStdVertex(VATTR_IN_DECL(_in))
+{
+	StdVertex IN;
+	IN.pos = IN.tangent = broadcast4(0.0);
+	IN.unskinned_pos = IN.normal = IN.unskinned_normal = broadcast3(0.0);
+	IN.tc1 = IN.tc2 = IN.tc3 = broadcast2(0.0);
+	IN.ao = IN.night_emissive = IN.deposition = IN.transparency = IN.wind_branch_id = IN.wind_branch_distance = 0;
+	IN.warp_weights = broadcast2(0.0);
+
+	#if defined(VA_POS)
+		UNPACK_POS
+	#endif
+	#if defined(VA_TC1)
+		UNPACK_TC(1)
+	#endif
+	#if defined(VA_TC2)
+		UNPACK_TC(2)
+	#endif
+	#if defined(VA_TC3)
+		UNPACK_TC(3)
+	#endif
+	#if defined(VFCOLOR_AO)
+		UNPACK_AO
+	#endif
+	#if defined(VFCOLOR_NIGHTEMISSIVE)
+		UNPACK_NIGHTEMISSIVE
+	#endif
+	#if defined(VFCOLOR_WARPWEIGHTS)
+		UNPACK_WARPWEIGHTS
+	#endif
+	#if defined(VFCOLOR_DEPOSITION)
+		UNPACK_DEPOSITION
+	#endif
+	#if defined(VFCOLOR_TRANSPARENCY)
+		UNPACK_TRANSPARENCY
+	#endif
+	#if defined(VFCOLOR_WINDBRANCHID)
+		UNPACK_WINDBRANCHID
+	#endif
+	#if defined(VFCOLOR_WINDBRANCHDISTANCE)
+		UNPACK_WINDBRANCHDISTANCE
+	#endif
+	#if defined(VA_NORMAL)
+		UNPACK_NORMAL
+	#endif
+	#if defined(VA_TANGENT) && defined(VA_BINORMAL)
+		UNPACK_TANGENT
+	#endif
+	#if defined(VA_BI1) && defined(VA_BW1)
+		UNPACK_BONESET(1)
+	#endif
+	#if defined(VA_BI2) && defined(VA_BW2)
+		UNPACK_BONESET(2)
+	#endif
+
+	return IN;
+}
+
+#ifdef GLSL
+ENDDEF_VERT_INP
+#endif
+
+#if (NUM_BONES > 0) == !(defined(VA_BI1) && defined(VA_BW1))
+	#error "Bones used for a non-skinned vertex format - a buggy TShaderDef used to compile the shader?"
+#endif
+#if (NUM_BONES > 4) == !(defined(VA_BI2) && defined(VA_BW2))
+	#error "Second bone set inconsistent with NUM_BONES - a buggy TShaderDef used to compile the shader?"
+#endif
+
+// vertex shader wrapper for mesh vertices
+
+#define PROCESS_VERTEX \
+	float4 UnpackCoef = NonInstanceData.UnpackCoef; \
+	StdVertex IN = UnpackStdVertex(VATTR_IN_VALUE(_in)); IN.pos.xyz = IN.pos.xyz * UnpackCoef.www + UnpackCoef.xyz; IN.prev_pos = IN.pos; IN.unskinned_pos = IN.pos.xyz; IN.unskinned_normal = IN.normal; SkinVertex(IN);
+

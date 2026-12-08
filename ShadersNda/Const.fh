@@ -1,0 +1,66 @@
+#ifndef CONSTS_FH
+#define CONSTS_FH
+
+#define MAX_BONES 72
+#define MAX_CASCADES 4
+
+#define PRECISE_SELECTION
+
+//this corresponds to 1/guim
+#define GAMEUNITS_DENOMINATOR 0.01f
+#define GRID_SPACING 10.0f
+#define SMALL_GRID_SPACING 1.0f
+
+#define PROJ_MAT_PROPS_OFFSET 5
+#define PROJ_MAT_PROPS_NORMAL              (0 << PROJ_MAT_PROPS_OFFSET)
+#define PROJ_MAT_PROPS_WATER               (1 << PROJ_MAT_PROPS_OFFSET) // used to mark water in gb0.w
+#define PROJ_MAT_PROPS_TERRAIN             (2 << PROJ_MAT_PROPS_OFFSET) // used to mark terrain in gb0.w
+#define PROJ_MAT_PROPS_TRANSLUCENT         (3 << PROJ_MAT_PROPS_OFFSET) // used to mark translucency in gb0.w
+#define PROJ_MAT_PROPS_SSS                 (4 << PROJ_MAT_PROPS_OFFSET) // used to mark skin objects in gb0.w
+#define PROJ_MAT_PROPS_TRANSLUCENT_SSS     (5 << PROJ_MAT_PROPS_OFFSET) // used to mark translucency + skin
+#define PROJ_MAT_PROPS_THREE_POINT_LIGHTED (6 << PROJ_MAT_PROPS_OFFSET)
+#define PROJ_MAT_PROPS_CUSTOM_SPECULAR     (7 << PROJ_MAT_PROPS_OFFSET)
+#define PROJ_MAT_PROPS_MASK (7 << PROJ_MAT_PROPS_OFFSET)
+
+#define PROJ_RAY_HIT_DEPTH			 0.05
+#define PROJ_RAY_BACKSIDE_FADING	 0.1
+
+#define PROJ_MAX_SAO_MIPS (7)
+
+// For more info refer to: https://www.lightillusion.com/what_is_hdr.html
+#define PROJ_WHITE_LEVEL_NITS 100.0f
+
+#define PROJ_CONTOUR_OUTER_ID_BITS 4
+#define PROJ_USE_CLOUDS
+#define PROJ_USE_BAKED_TERRAIN_DECALS_EXTERIOR
+#define PROJ_CLIP_PLANES_PER_OBJECT 1
+
+#define PROJ_BACK_BUFFER_FMT srgb8_bgra
+#define PROJ_BACK_BUFFER_LINEAR_FMT unorm8_bgra
+#define PROJ_MAIN_RT_FMT float_r11g11b10
+#define PROJ_MAIN_DS_FMT unorm_r24_uint_g8
+
+#define PROJ_GB0_RT_FMT unorm_r10g10b10a2
+#define PROJ_GB1_RT_FMT srgb8_c4
+#define PROJ_GB2_RT_FMT unorm8_c4
+#define PROJ_GB3_RT_FMT unorm8_c4
+
+#define PROJ_GBUFFER_COMPRESS_NORMALS
+#define PROJ_DEFAULT_SHADOW_PCF_SIZE 2
+
+#define PROJ_MAX_TRANSLUCENCY 1
+#define PROJ_TRANSLUCENCY_POWER 20
+
+#define WRONG_PALLETE_COLOR_SPACE
+
+#define PROJ_BILLBOARDS_TEXTURE_STRIDE 8.0f
+
+#define PROJ_COLORIZATION_GAMMA 2.0f
+#define PROJ_COLORIZATION_WHITEPOINT 255.0f
+
+#define PROJ_WATER_NORMAL_ENCODING_ERROR
+
+#define PROJ_QUADRANTIC_LIGHT_FORMULA
+#define PROJ_ACES_EXPOSURE 2.0f
+
+#endif // CONSTS_FH

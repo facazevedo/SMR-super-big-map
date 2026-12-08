@@ -1,0 +1,28 @@
+#ifndef __VOLUMETRIC_LIGHTING_LAYOUT_H
+#define __VOLUMETRIC_LIGHTING_LAYOUT_H
+
+#define OPACITY_SHADOW_RES 512
+#define OPACITY_SHADOW_FOM_QUADS 4
+#define OPACITY_SHADOW_FOM_HARMONICS 7
+#define OPACITY_SHADOW_FRAMES 8
+#define OPACITY_SHADOW_FRAME_FAR0 4
+#define OPACITY_SHADOW_FRAME_FAR1 5
+#define OPACITY_SHADOW_FRAME_NEAR1 6
+#define OPACITY_SHADOW_FRAME_CLOUD 7
+#define OPACITY_SHADOW_FAR_EXTENT_XY 2000.0f
+#define OPACITY_SHADOW_FAR_EXTENT_Z 1800.0f
+#define OPACITY_SHADOW_NEAR_EXTENT 300.0f
+#define OPACITY_SHADOW_CLOUD_EXTENT_XY 1000.0f
+#define OPACITY_SHADOW_CLOUD_EXTENT_Z 1024.0f
+#define OPACITY_SHADOW_GLOBAL_FOG_STEPS 16
+
+#define OPACITY_SHADOW_FAR_DIV 4
+#define OPACITY_SHADOW_CLOUD_DIV 2
+#define OpacityShadowFrameDiv(i) ((i) == OPACITY_SHADOW_FRAME_FAR0 || (i) == OPACITY_SHADOW_FRAME_FAR1 ? OPACITY_SHADOW_FAR_DIV : ((i) == OPACITY_SHADOW_FRAME_CLOUD ? OPACITY_SHADOW_CLOUD_DIV : 1))
+#define OpacityShadowFrameRes(i) (float(OPACITY_SHADOW_RES) / OpacityShadowFrameDiv(i))
+
+#define OpacityShadowFrameSizeAt(i) OpacityShadowFrameSizeMeters[(i) >> 2][(i) & 3]
+#define OpacityShadowWindowStartAt(i) OpacityShadowWindowStart[(i) >> 2][(i) & 3]
+#define OpacityShadowWindowInvLenAt(i) OpacityShadowWindowInvLen[(i) >> 2][(i) & 3]
+
+#endif // __VOLUMETRIC_LIGHTING_LAYOUT_H

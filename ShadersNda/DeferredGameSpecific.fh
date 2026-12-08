@@ -1,0 +1,34 @@
+#ifndef __DEFERRRED_GAME_SPECIFIC_FH
+#define __DEFERRRED_GAME_SPECIFIC_FH
+
+#include "Utils.fh"
+#include "HeatGrid.fh"
+#include "OverlayGrid.fh"
+#include "BuildGrid.fh"
+
+struct ParamsCB
+{
+	DEFER_BUFF_OVERLAY_GRID
+// !!!
+//	DEFER_BUFF_LIGHTS 
+//	DEFER_BUFF_HEAT_GRID
+//  DEFER_BUFF_BUILD_GRID
+	int dummy_cb; // used when feature is not enabled
+};
+
+void PreShading(in ParamsCB params, inout MaterialData material_data, in FragmentData fragment_data)
+{
+	PreShadingHeatGrid(params.FIELD_NAME_HEAT_GRID, material_data, fragment_data);
+}
+
+void PostLights(in ParamsCB params, in MaterialData material_data, inout FragmentData fragment_data)
+{
+}
+
+void PostShading(in ParamsCB params, in MaterialData material_data, inout FragmentData fragment_data)
+{
+	PostShadingOverlayGrid(params.FIELD_NAME_OVERLAY_GRID, material_data, fragment_data);
+	PostShadingBuildGrid(params.FIELD_NAME_BUILD_GRID, material_data, fragment_data);
+}
+
+#endif

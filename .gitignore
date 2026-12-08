@@ -1,3 +1,8 @@
+# Local documents stay out of history.
+*.pdf
+CLAUDE.local.md
+NDA_SHADER_STRATEGY_REVIEW.md
+
 # Ralph loop generated state stays out of history; tasks/ and tools/ are tracked.
 _ralph/runs/
 _ralph/tmp/

@@ -1,0 +1,57 @@
+void GetBlockMinMax(float block[16], out float minBlock, out float maxBlock)
+{
+	minBlock = block[0];
+	maxBlock = block[0];
+
+	for (int i = 1; i < 16; ++i)
+	{
+		minBlock = min(minBlock, block[i]);
+		maxBlock = max(maxBlock, block[i]);
+	}
+}
+
+void GetIndices(float block[16], float min, float max, inout uint2 bc4_pack)
+{
+	float d = min - max;
+	float stepInc = 7.0f / d;
+
+	uint index = 0;
+	uint shift = 16;
+	for (int i = 0; i < 6; ++i)
+	{
+		index = uint(round(stepInc * (block[i] - max)));
+		index += uint(index > 0) - (7 * uint(index == 7));
+
+		bc4_pack.x |= (index << shift);
+		shift += 3;
+	}
+	bc4_pack.y |= (index >> 1);
+
+	shift = 2;
+	for (int j = 6; j < 16; ++j)
+	{
+		index = uint(round((block[j] - max) * stepInc));
+		index += uint(index > 0) - (7 * uint(index == 7));
+
+		bc4_pack.y |= (index << shift);
+		shift += 3;
+	}
+}
+
+void CompressBC4(out uint2 compressed, in float block[16])
+{
+	float minimum;
+	float maximum;
+	GetBlockMinMax(block, minimum, maximum);
+
+	// Pack our min and max uv values
+	uint minPacked = uint(round(minimum * 255.0f));
+	uint maxPacked = uint(round(maximum * 255.0f));
+
+	uint2 res = uint2((minPacked << 8) | maxPacked, 0);
+
+	if (minPacked < maxPacked)
+		GetIndices(block, minimum, maximum, res);
+
+	compressed = uint2(res.x, res.y);
+}

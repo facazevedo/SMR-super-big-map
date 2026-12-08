@@ -1,0 +1,343 @@
+#ifndef __COLOR_MANAGEMENT_H
+#define __COLOR_MANAGEMENT_H
+
+// Keep in sync with EColorSpace in hrColorGrading.cpp
+#define COLOR_SPACE_REC_709   0
+#define COLOR_SPACE_REC_2020  1
+#define COLOR_SPACE_DCI_P3    2
+#define COLOR_SPACE_ADOBE_RGB 3
+
+// Keep in sync with EColorGamma in hrColorGrading.cpp
+#define COLOR_GAMMA_LINEAR 0
+#define COLOR_GAMMA_SRGB   1
+#define COLOR_GAMMA_ST2084 2
+#define COLOR_GAMMA_HLG    3
+#define COLOR_GAMMA_FLOG   4
+#define COLOR_GAMMA_SLOG3  5
+
+#define COLOR_GAMMA_PQ COLOR_GAMMA_ST2084
+
+#define DEF_GAMMA_OVERLOADS(FunctionName) \
+	float3 FunctionName(float3 color) \
+	{ \
+		return float3( \
+			FunctionName(color.r), \
+			FunctionName(color.g), \
+			FunctionName(color.b) \
+		); \
+	} \
+	float4 FunctionName(float4 color) \
+	{ \
+		return float4(FunctionName(color.rgb), color.a); \
+	}\
+	float4 FunctionName##All(float4 color) \
+	{ \
+		return float4(FunctionName(color.rgb), FunctionName(color.a)); \
+	}
+
+
+// --------------------------------------------------------------------------------------
+// sRGB (IEC 61966-2-1:1999) encode/decode.
+// -------------------------------------------------------------------------------------- 
+
+float LinearTosRGB(float x)
+{
+	return x <= 0.0031308f ?
+		12.92f * x :
+		1.055f * pow(x, 0.41666f) - 0.0549999475f; // The sRGB curve's bias is 0.055, but due to 32bit floating point imprecisions this will result in 1.0f being converted to 0.(9) which casted to uint8 is 254, thus we use 0.0549999475f.
+}
+
+float sRGBToLinear(float x)
+{
+	return x <= 0.04045f ?
+		x * 0.0773993808f : // 1.0/12.92
+		pow((x + 0.055f) / 1.055f, 2.4f);
+}
+
+DEF_GAMMA_OVERLOADS(LinearTosRGB)
+DEF_GAMMA_OVERLOADS(sRGBToLinear)
+
+// --------------------------------------------------------------------------------------
+// Direct Rec.709/BT.709, and ITU 709 <-> Rec.2020/BT.2020 color space conversions.
+// Courtesy of: https://github.com/microsoft/DirectX-Graphics-Samples
+// -------------------------------------------------------------------------------------- 
+
+float3 Rec709ToRec2020(float3 rec709)
+{
+	const float3x3 mat = float3x3(
+		0.627402f, 0.329292f, 0.043306f,
+		0.069095f, 0.919544f, 0.011360f,
+		0.016394f, 0.088028f, 0.895578f
+	);
+
+	return TRANSFORM3(rec709, mat);
+}
+
+float4 Rec709ToRec2020(float4 rec709)
+{
+	return float4(Rec709ToRec2020(rec709.rgb), rec709.a);
+}
+
+float3 Rec2020ToRec709(float3 rec2020)
+{
+	const float3x3 mat = float3x3(
+		 1.660496f, -0.587656f, -0.072840f,
+		-0.124547f,  1.132895f, -0.008348f,
+		-0.018154f, -0.100597f,  1.118751f
+	);
+
+	return TRANSFORM3(rec2020, mat);
+}
+
+float4 Rec2020ToRec709(float4 rec2020)
+{
+	return float4(Rec2020ToRec709(rec2020.rgb), rec2020.a);
+}
+
+#define BT709ToBT2020 Rec709ToRec2020
+#define BT2020ToBT709 Rec2020ToRec709
+
+#define ITU709ToBT2020 Rec709ToRec2020
+#define BT2020ToITU709 Rec2020ToRec709
+
+#define ITU709ToRec2020 Rec709ToRec2020
+#define Rec2020ToITU709 Rec2020ToRec709
+
+// --------------------------------------------------------------------------------------
+// PQ (Perceptual Quantiser; ST.2084) encode/decode.
+// Courtesy of: "High Dynamic Range color grading and display in Frostbite" from GDC17 by Alex Fry
+// -------------------------------------------------------------------------------------- 
+
+#define PQ_CONSTANT_N   (2610.0f / 4096.0f / 4.0f)
+#define PQ_CONSTANT_M   (2523.0f / 4096.0f * 128.0f)
+#define PQ_CONSTANT_C1  (3424.0f / 4096.0f)
+#define PQ_CONSTANT_C2  (2413.0f / 4096.0f * 32.0f)
+#define PQ_CONSTANT_C3  (2392.0f / 4096.0f * 32.0f)
+#define PQ_CONSTANT_LUM 10000.0f // Peak luminance in nits
+
+float LinearToPQ(float colorLinear, const float whiteLevelNits = PROJ_WHITE_LEVEL_NITS)
+{
+	const float colorToPow = pow(colorLinear * (whiteLevelNits / PQ_CONSTANT_LUM), PQ_CONSTANT_N);
+	const float numerator = PQ_CONSTANT_C1 + PQ_CONSTANT_C2 * colorToPow;
+	const float denominator = 1.0f + PQ_CONSTANT_C3 * colorToPow;
+	const float colorPQ = pow(numerator / denominator, PQ_CONSTANT_M);
+
+	return colorPQ;
+}
+
+float3 LinearToPQ(float3 colorLinear, const float whiteLevelNits = PROJ_WHITE_LEVEL_NITS)
+{
+	return float3(
+		LinearToPQ(colorLinear.r, whiteLevelNits),
+		LinearToPQ(colorLinear.g, whiteLevelNits),
+		LinearToPQ(colorLinear.b, whiteLevelNits)
+	);
+}
+
+float4 LinearToPQ(float4 colorLinear, const float whiteLevelNits = PROJ_WHITE_LEVEL_NITS)
+{
+	return float4(LinearToPQ(colorLinear.rgb, whiteLevelNits), colorLinear.a);
+}
+
+float PQToLinear(float colorPQ, const float whiteLevelNits = PROJ_WHITE_LEVEL_NITS)
+{
+	const float colorToPow = pow(colorPQ, 1.0f / PQ_CONSTANT_M);
+	const float numerator = max(colorToPow - PQ_CONSTANT_C1, 0.0f);
+	const float denominator = PQ_CONSTANT_C2 - (PQ_CONSTANT_C3 * colorToPow);
+	const float colorLinear = pow(numerator / denominator, 1.0f / PQ_CONSTANT_N);
+
+	return colorLinear * (PQ_CONSTANT_LUM / whiteLevelNits);
+}
+
+float3 PQToLinear(float3 colorPQ, const float whiteLevelNits = PROJ_WHITE_LEVEL_NITS)
+{
+	return float3(
+		PQToLinear(colorPQ.r, whiteLevelNits),
+		PQToLinear(colorPQ.g, whiteLevelNits),
+		PQToLinear(colorPQ.b, whiteLevelNits)
+	);
+}
+
+float4 PQToLinear(float4 colorPQ, const float whiteLevelNits = PROJ_WHITE_LEVEL_NITS)
+{
+	return float4(PQToLinear(colorPQ.rgb, whiteLevelNits), colorPQ.a);
+}
+
+#define LinearToST2084 LinearToPQ
+#define ST2084ToLinear PQToLinear
+
+// --------------------------------------------------------------------------------------
+// HLG (Hybrid Log-Gamma) encode/decode.
+// Refer to: Section 6.1 of ITU-R BT.2390-10
+// -------------------------------------------------------------------------------------- 
+
+#define HLG_OETF_A 0.17883277f
+#define HLG_OETF_B 0.28466892f // 1.0f - 4.0f * HLG_OETF_A
+#define HLG_OETF_C 0.55991073f // 0.5f - HLG_OETF_A * log(4.0f * HLG_OETF_C)
+
+float LinearToHLG(float colorLinear)
+{
+	if (colorLinear <= 1.0f)
+		return sqrt(colorLinear / 4.0f);
+	else
+		return HLG_OETF_A * log(colorLinear - HLG_OETF_B) + HLG_OETF_C;
+}
+
+float HLGToLinear(float colorHLG)
+{
+	if (colorHLG <= 0.5)
+		return pow(colorHLG, 2.0f) * 4.0f;
+	else
+		return exp((colorHLG - HLG_OETF_C) / HLG_OETF_A) + HLG_OETF_B;
+}
+
+DEF_GAMMA_OVERLOADS(LinearToHLG)
+DEF_GAMMA_OVERLOADS(HLGToLinear)
+
+// --------------------------------------------------------------------------------------
+// S-Gammut3 encode/decode.
+// -------------------------------------------------------------------------------------- 
+
+float LinearToSLog3(float value)
+{
+	value *= 0.9f;
+	if (value >= 0.01125000f)
+		value = 420.0f + log10((value + 0.01f) / (0.18f + 0.01f)) * 261.5f;
+	else
+		value = value * (171.2102946929f - 95.0f) / 0.01125000f + 95.0f;
+	return value / 1023.0f;
+}
+
+float SLog3ToLinear(float value)
+{
+	value *= 1023.0f;
+	if (value >= 171.2102946929f)
+		value = pow(10.0f, (value - 420.0f) / 261.5f) * (0.18f + 0.01f) - 0.01f;
+	else
+		value = (value - 95.0f) * 0.01125000f / (171.2102946929f - 95.0f);
+	return value / 0.9;
+}
+
+DEF_GAMMA_OVERLOADS(LinearToSLog3)
+DEF_GAMMA_OVERLOADS(SLog3ToLinear)
+
+// --------------------------------------------------------------------------------------
+// FujiFilm F-Log encode/decode.
+// -------------------------------------------------------------------------------------- 
+
+#define FLOG_A    0.555556f
+#define FLOG_B    0.009468f
+#define FLOG_C    0.344676f
+#define FLOG_D    0.790453f
+#define FLOG_E    8.735631f
+#define FLOG_F    0.092864f
+#define FLOG_CUT1 0.00089f
+#define FLOG_CUT2 0.100537775223865f
+
+float LinearToFLog(float value)
+{
+	value *= 0.9f;
+	if (value >= FLOG_CUT1)
+		value = FLOG_C * log10(FLOG_A * value + FLOG_B) + FLOG_D;
+	else
+		value = FLOG_E * value + FLOG_F;
+	return value;
+}
+
+float FLogToLinear(float value)
+{
+	if (value >= FLOG_CUT2)
+		value = pow(10.0f, ((value - FLOG_D) / FLOG_C)) / FLOG_A - FLOG_B / FLOG_A;
+	else
+		value = (value - FLOG_F) / FLOG_E;
+	return value / 0.9f;
+}
+
+DEF_GAMMA_OVERLOADS(LinearToFLog)
+DEF_GAMMA_OVERLOADS(FLogToLinear)
+
+#undef DEF_GAMMA_OVERLOADS
+
+#if !defined(COLOR_SPACE)
+#	define COLOR_SPACE COLOR_SPACE_REC_709
+#endif
+
+#if !defined(COLOR_GAMMA)
+#	define COLOR_GAMMA COLOR_GAMMA_LINEAR
+#endif
+
+float3 GammaToLinear(float3 color)
+{
+#if COLOR_GAMMA == COLOR_GAMMA_LINEAR
+	return color;
+#elif COLOR_GAMMA == COLOR_GAMMA_SRGB
+	return sRGBToLinear(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_PQ
+	return PQToLinear(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_HLG
+	return HLGToLinear(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_FLOG
+	return FLogToLinear(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_SLOG3
+	return SLog3ToLinear(color);
+#else
+#	error Color gamma not implemented! 
+#endif
+}
+
+float3 LinearToGamma(float3 color)
+{
+#if COLOR_GAMMA == COLOR_GAMMA_LINEAR
+	return color;
+#elif COLOR_GAMMA == COLOR_GAMMA_SRGB
+	return LinearTosRGB(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_PQ
+	return LinearToPQ(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_HLG
+	return LinearToHLG(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_FLOG
+	return LinearToFLog(color);
+#elif COLOR_GAMMA == COLOR_GAMMA_SLOG3
+	return LinearToSLog3(color);
+#else
+#	error Color gamma not implemented! 
+#endif
+}
+
+float3 GammaToLinear(float3 color, uint colorGamma)
+{
+	switch (colorGamma)
+	{
+	case COLOR_GAMMA_SRGB: return sRGBToLinear(color);
+	case COLOR_GAMMA_PQ: return PQToLinear(color);
+	case COLOR_GAMMA_HLG: return HLGToLinear(color);
+	case COLOR_GAMMA_FLOG: return FLogToLinear(color);
+	case COLOR_GAMMA_SLOG3: return SLog3ToLinear(color);
+	default: return color;
+	}
+}
+
+float3 LinearToGamma(float3 color, uint colorGamma)
+{
+	switch (colorGamma)
+	{
+	case COLOR_GAMMA_SRGB: return LinearTosRGB(color);
+	case COLOR_GAMMA_PQ: return LinearToPQ(color);
+	case COLOR_GAMMA_HLG: return LinearToHLG(color);
+	case COLOR_GAMMA_FLOG: return LinearToFLog(color);
+	case COLOR_GAMMA_SLOG3: return LinearToSLog3(color);
+	default: return color;
+	}
+}
+
+uint GetColorGradingLUTColorSpace(uint colorimetry)
+{
+	return colorimetry >> 16u;
+}
+
+uint GetColorGradingLUTColorGamma(uint colorimetry)
+{
+	return colorimetry & 0xFFFFu;
+}
+
+#endif // __COLOR_MANAGEMENT_H

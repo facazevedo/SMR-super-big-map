@@ -2,7 +2,7 @@ local function read(path)
   local f=assert(io.open(path,'r'));local s=f:read('*a');f:close();return s
 end
 local validation=read('Code/sbm_decoration_validation.lua')
-local first=assert(validation:find('function Validator.SeatingEvidence(map,bounds_only)',1,true))
+local first=assert(validation:find('local function RetainsNativePosition(map, obj)',1,true))
 local last=assert(validation:find('\n-- Keep a small supported stack rigid',first,true))
 local seating=read('Code/sbm_decoration_seating.lua')
 local run_first=assert(seating:find('local function RunSurface(map)',1,true))

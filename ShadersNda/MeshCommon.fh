@@ -1,0 +1,736 @@
+#ifndef __MESH_COMMON_FH
+#define __MESH_COMMON_FH
+
+#include "DynShaders.fh"
+#include "Wind.fh"
+#include "VertexAttr.h"
+#include "VolumetricLightingCommon.fh"
+#include "Noise.fh"
+
+#if defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD) || defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+	#include "AtmosphereCommon.fh"
+
+	DefineTexture2D(VS, ExtinctionLUT_VS, regExtinctionLUT_VS, FLOAT3_FMT);
+	DefineTexture3D(VS, ScatteringLUT_VS, regScatteringLUT_VS, FLOAT3_FMT);
+#endif
+
+#if defined(regPerObjData_VS)
+	DefineRawBuffer(VS, PerObjDataBufferVS, regPerObjData_VS);
+#endif
+
+#if defined(regPerObjData)
+	DefineRawBuffer(PS, PerObjDataBuffer, regPerObjData);
+#endif
+
+struct TMeshInterpolators
+{
+#if defined(VA_NORMAL) || defined(TANGENT_SPACE)
+	TNormalGeometryData normal_geometry_data;
+#endif
+
+#if MAX_TC > 0 || defined(DEBUG_ENABLED)
+	TTexCoordData tex_coord_data;
+#endif
+
+#if defined(__ATMOSPHERE_MESH_COMMON_FH)
+	TAerialPerspective aerial_perspective;
+#endif
+
+#ifdef MOTION_DATA
+	float3 motion_data;
+#endif
+
+#if defined(DEPOSITION)
+	float4 tc_depos;
+#endif
+
+	float3 obj_pos;
+
+#if defined(TERRAIN_DISTORTED_MESH)
+	#if defined(USE_TERRAIN_NORMALS)
+		float4 terrain_normal_obj_pos;
+		#define OBJ_POS        interps.terrain_normal_obj_pos.w
+		#define TERRAIN_NORMAL interps.terrain_normal_obj_pos.xyz
+	#else
+		float terrain_obj_pos;
+		#define OBJ_POS        interps.terrain_obj_pos
+	#endif
+#endif
+
+#ifdef DISCARDABLE
+	float3 dissolve_pos;
+#endif
+#ifdef VFCOLOR_AO
+	float AO;
+#endif
+#ifdef VFCOLOR_NIGHTEMISSIVE
+	float NightEmissive;
+#endif
+#ifdef VFCOLOR_TRANSPARENCY
+	float Transparency;
+#endif
+#ifdef DEBUG_ENABLED
+	float4 DebugMode_Interp;
+#endif
+};
+
+struct VertexData {
+	float4 wpos;
+	float4 vert_pos;
+	float4 model_pos;
+	float3 nnv;
+};
+
+void GetVertexWpos(out float4 wpos, out float4 model_pos, float4 pos, bool use_motion, float2 warp_weights, float2 wind_weights, InstanceDataStruct id_vs)
+{
+	model_pos = Transform(pos, id_vs.World);
+	#if defined(MOTION_TRANSFORM)
+		if (use_motion)
+			model_pos = Transform(model_pos, id_vs.WorldToMotion);
+	#endif
+	wpos = model_pos;
+	float preDistortZ = wpos.z;
+	#ifdef TERRAIN_DISTORTED_MESH
+		if (DYNAMIC_CONDITION(TERRAIN_DISTORTED_MESH, id_vs.Flags & dlm_TerrainDistorted)) {
+				wpos.z += GetTerrainHeight(wpos.xy, PointClampVS);
+		}
+	#endif
+
+	#if IS_VERTEX_NOISE(Grass) || IS_VERTEX_NOISE(Tree)
+		WindMaterialData wd;
+		wd.modelOrigin = id_vs.WindModelOrigin;
+		wd.modelOrigin.z += wpos.z - preDistortZ;
+		wd.modelSize = id_vs.WindModelSize;
+		wd.maxAxisLength = id_vs.WindMaxAxisLength;
+		wd.modelAxis = MatrixRow(id_vs.World, 2); // world up
+		#if defined(MOTION_TRANSFORM)
+			if (use_motion)
+				wd.modelAxis = Transform(wd.modelAxis, id_vs.WorldToMotion);
+		#endif
+		wd.modelAxis = normalize(wd.modelAxis);
+
+		wd.maxRadialLength = 1.0;
+		wd.windScaleModifier = 1.0;
+
+		if (DYNAMIC_IS_VERTEX_NOISE(Tree, id_vs.GetVertexNoise())) {
+			#if IS_VERTEX_NOISE(Tree)
+				wd.maxRadialLength = id_vs.WindMaxRadialLength;
+				wd.windScaleModifier = id_vs.WindScaleModifier;
+			#endif
+		}
+		wd.modifierMask = id_vs.WindModifierMask;
+
+		if (DYNAMIC_IS_VERTEX_NOISE(Tree, id_vs.GetVertexNoise())) {
+			wpos.xyz += GetVegetationWindOffset(wpos.xyz, wind_weights, wd, use_motion);
+		} else if (DYNAMIC_IS_VERTEX_NOISE(Grass, id_vs.GetVertexNoise())) {
+			wpos.xyz += GetGrassWindOffset(wpos.xyz, wd, use_motion);
+		}
+	#endif
+
+	if (DYNAMIC_IS_VERTEX_NOISE(Warp, id_vs.GetVertexNoise()))
+		wpos.xyz = ApplyWarp(wpos.xyz, warp_weights.xxy);
+}
+
+VertexData GetVertexData(StdVertex IN, InstanceDataStruct id_vs, out TMeshInterpolators interps)
+{
+	VertexData v = (VertexData)0;
+	interps = (TMeshInterpolators)0;
+
+	float2 warp_weights = float2(0.5f, 1.0f);
+	float deposition_alpha = 1.0f;
+	float2 wind_weights = float2(-1, -1);
+
+	#if defined(VFCOLOR_AO)
+		interps.AO = IN.ao;
+	#endif
+	#if defined(VFCOLOR_NIGHTEMISSIVE)
+		interps.NightEmissive = IN.night_emissive;
+	#endif
+	#if defined(VFCOLOR_WARPWEIGHTS)
+		warp_weights = IN.warp_weights;
+	#endif
+	#if defined(VFCOLOR_DEPOSITION)
+		deposition_alpha = IN.deposition;
+	#endif
+	#if defined(VFCOLOR_TRANSPARENCY)
+		interps.Transparency = IN.transparency;
+	#endif
+	#if defined(VFCOLOR_WINDBRANCHID)
+		wind_weights.x = IN.wind_branch_id;
+	#endif
+	#if defined(VFCOLOR_WINDBRANCHDISTANCE)
+		wind_weights.y = IN.wind_branch_distance;
+	#endif
+
+#ifdef DEBUG_ENABLED
+	if (MeshDebugMode == MeshDebugModeVFColor)
+	{
+		switch((EVertexColorUsage)MeshDebugParam0) {
+			case vcuAO:
+				interps.DebugMode_Interp.xyzw = broadcast4(IN.ao);
+				break;
+			case vcuNightEmissive:
+				interps.DebugMode_Interp.xyzw = broadcast4(IN.night_emissive);
+				break;
+			case vcuWarpWeightX:
+			case vcuWarpWeightY:
+				interps.DebugMode_Interp.xyzw = float4(IN.warp_weights, IN.warp_weights);
+				break;
+			case vcuDeposition:
+				interps.DebugMode_Interp.xyzw = broadcast4(IN.deposition);
+				break;
+			case vcuTransparency:
+				interps.DebugMode_Interp.xyzw = broadcast4(IN.transparency);
+				break;
+			case vcuWindBranchID:
+				interps.DebugMode_Interp.xyzw = broadcast4(IN.wind_branch_id);
+				break;
+			case vcuWindBranchDistance:
+				interps.DebugMode_Interp.xyzw = broadcast4(IN.wind_branch_distance);
+				break;
+			case vcuNone:
+			default:
+				interps.DebugMode_Interp.xyzw = broadcast4(0.0f);
+				break;
+		}
+	}
+#endif
+
+	GetVertexWpos(v.wpos, v.model_pos, IN.pos, false, warp_weights, wind_weights, id_vs);
+
+	interps.obj_pos = IN.pos.xyz;
+	#if defined(MOTION_DATA)
+		float4 motionWpos, motionModelPos;
+		GetVertexWpos(motionWpos, motionModelPos, IN.prev_pos, true, warp_weights, wind_weights, id_vs);
+		FillMotionData(motionWpos, interps.motion_data);
+	#endif
+
+	#ifdef TERRAIN_DISTORTED_MESH
+		if (DYNAMIC_CONDITION(TERRAIN_DISTORTED_MESH, id_vs.Flags & dlm_TerrainDistorted)) {
+			OBJ_POS = IN.pos.z;
+			#if (defined(VA_NORMAL) || defined(TANGENT_SPACE)) && defined(USE_TERRAIN_NORMALS)
+				TERRAIN_NORMAL = GetTerrainNormal(v.model_pos.xy, LinearClampVS);
+			#endif
+		}
+	#endif
+
+	#ifdef DISCARDABLE
+		interps.dissolve_pos = IN.unskinned_pos;
+	#endif
+
+	v.nnv = v.wpos.xyz - EyePosWorld;
+	v.vert_pos = TRANSFORM( v.wpos, ViewProjection );
+
+	#if defined(__ATMOSPHERE_MESH_COMMON_FH)
+		interps.aerial_perspective = GetAerialPerspective(
+			TEXTURE_ARG(ExtinctionLUT_VS), TEXTURE_ARG(ScatteringLUT_VS), LinearClampVS, v.vert_pos, normalize(v.nnv)
+		);
+	#endif
+
+	#if defined(VA_NORMAL) || defined(TANGENT_SPACE)
+		FillNormalGeometryData(IN, id_vs, interps.normal_geometry_data);
+	#endif
+	
+	#if defined(DEPOSITION)
+		interps.tc_depos.xyz = v.wpos.xyz;
+		interps.tc_depos.w = deposition_alpha;
+	#endif
+
+	#if MAX_TC > 0
+		interps.tex_coord_data.TC1 = IN.tc1;
+		#if MAX_TC > 1
+			interps.tex_coord_data.TC2 = IN.tc2;
+		#endif
+
+		#if defined(UV_MODIFICATION)
+			interps.tex_coord_data.TC1 = GetModifiedTexCoord(interps.tex_coord_data.TC1, id_vs.UVModificationParams);
+			#if MAX_TC > 1
+				interps.tex_coord_data.TC2 = GetModifiedTexCoord(interps.tex_coord_data.TC2, id_vs.UVModificationParams);
+			#endif		
+		#endif
+		
+		#ifdef TEXANIM
+			float scroll = id_vs.MiscParams.x;
+			interps.tex_coord_data.tc.x += scroll;
+		#endif
+	#endif
+
+	return v;
+}
+
+struct InterpData {
+	float3 wpos;
+	float2 frag_pos;
+	bool frag_front_facing;
+#if defined(DEBUG_ENABLED)
+	uint frag_primitive_id;
+#endif
+};
+
+#if (defined(PASS_DEFER) || defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD)) && !defined(PASS_DECAL)
+	#include "TemperatureVisualization.fh"
+#endif
+
+float safe_smoothstep(float edge0, float edge1, float x)
+{
+#if defined(HLSL)
+	#pragma warning(disable : 4000)
+#endif
+	float width = edge1 - edge0;
+	if(abs(width) < 0.0001f) return step(edge0, x);
+	return smoothstep(edge0, edge1, x);
+#if defined(HLSL)
+	#pragma warning(enable : 4000)
+#endif
+}
+
+bool IsDithered(float2 frag_pos, float2 jitter_offset, float opacity)
+{
+#if defined(DISCARDABLE) && defined(USE_DITHER)
+	if (opacity < 1.0f)
+	{
+		RESOURCE_TYPE(TEXTURE_2D, FLOAT4_FMT) ditherTexture = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, FLOAT4_FMT) >(DitherTexture);
+		int2 ditherSize = tex2DSize(ditherTexture).xy;
+		float dither = tex2DLod(ditherTexture, frag_pos * 0.25 - jitter_offset / ditherSize, 0, PointRepeatPS).w;
+		if (opacity < dither) 
+			return true;
+	}
+#endif
+	return false;
+}
+
+MaterialData GetMaterialData(InterpData id, in TMeshInterpolators interps, const InstanceDataStruct id_ps, DECL_SAMPLER(SAMPLER, MaterialSampler))
+{
+	#ifdef DISCARDABLE
+		UNROLL_LOOP
+		for (int i = 0; i < PROJ_CLIP_PLANES_PER_OBJECT; ++i)
+			clip(ApplyClipPlane(id_ps.ClipPlanes[i], id.wpos.xyz));
+	#endif
+
+	float4 ColorModifier = UnpackColorModifier(id_ps.ColorModifier);
+	if (IsDithered(id.frag_pos, JitterOffset, ColorModifier.w))
+		DISCARD;
+
+	#ifdef DISCARDABLE
+		float dissolve_noise = 1.0f; // Used at the end of this function to modify the emissie and base_color
+		BRANCH
+		if (id_ps.DissolveAT > 0.0f)
+		{
+			dissolve_noise = SampleDissolveNoise(interps.dissolve_pos * DissolveParams.NoiseScale);
+			if (dissolve_noise <= id_ps.DissolveAT)
+				DISCARD;
+		}
+	#endif
+
+	MaterialData material_data;
+	InitializeMaterialData(material_data);
+
+	#if MAX_TC > 0 && defined(TEXANIM)
+		interps.tc1.x = frac(interps.tc1.x);
+	#endif
+
+	INIT_BLEND_MATERIAL_WEIGHTS(interps.tex_coord_data, id_ps)
+
+	#if defined(BASECOLOR_MAP)
+		if (DYNAMIC_CONDITION(BASECOLOR_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.BaseColorMap))) {
+			material_data.base_color = SAMPLE_MTL_MAP(id_ps, interps.tex_coord_data, BaseColor, MaterialSampler);
+		}
+	#endif
+
+	#ifdef VFCOLOR_TRANSPARENCY
+		material_data.base_color.w *= interps.Transparency;
+	#endif
+
+	#ifdef ALPHA_TEST
+		if (material_data.base_color.w < NonInstanceData.AlphaTestValue) 
+			DISCARD;
+	#endif
+
+	#if defined(PRECISE_SELECTION) && !defined(DECAL) && !defined(PASS_DEPTH_ONLY)
+		material_data.precise_selection_id = id_ps.GetPreciseSelectionID();
+	#endif
+
+	material_data.blend_type = id_ps.GetBlendType();
+	material_data.is_translucent = (id_ps.Flags & dlm_Translucency) != 0;
+	SetThickness(material_data, 0.05f);
+
+	#if defined(HLSL) && (defined(ALPHA_TEST) || defined(DISCARDABLE))
+		#pragma warning(enable : 4000)
+	#endif
+
+	#if (defined(NORMAL_MAP) && defined(TANGENT_SPACE)) && !defined(DONT_USE_TANGENTS)
+		float3 input_normal = float3(0, 0, 1);
+		#if defined(NORMAL_MAP)
+			if (DYNAMIC_CONDITION(NORMAL_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.NormalMap))) {
+				input_normal = SAMPLE_MTL_NORMALMAP(id_ps, interps.tex_coord_data, Normal, MaterialSampler);
+			}
+		#endif
+		#if defined(DEBUG_ENABLED)
+			if (MeshDebugMode == MeshDebugModeTangentSpace)
+				input_normal = float3(1.0f, 0.5f, 0.0f);
+		#endif
+		FillMaterialNormals(input_normal, interps.normal_geometry_data, material_data);
+	#elif defined(VA_NORMAL) || defined(TANGENT_SPACE)
+		FillMaterialNormals(interps.normal_geometry_data, material_data);
+	#endif
+
+	#if defined(DISCARDABLE)
+		const bool is_discardable = true;
+	#else
+		const bool is_discardable = false;
+	#endif
+
+	if (is_discardable || DYNAMIC_CONDITION(TWO_SIDED_SHADING, id_ps.Flags & dlm_TwoSidedShading)) {
+		if (!id.frag_front_facing)
+		{
+			material_data.geometry_normal = -material_data.geometry_normal;
+			if ((id_ps.Flags & dlm_DisableTwoSidedNormals) == 0)
+				material_data.normal = -material_data.normal;
+		}
+	}
+
+	#if defined(TERRAIN_DISTORTED_MESH) && defined(USE_TERRAIN_NORMALS)
+		if (DYNAMIC_CONDITION(TERRAIN_DISTORTED_MESH, id_ps.Flags & dlm_TerrainDistorted)) {
+			if (id_ps.Flags & dlm_TerrainDistortedBlendNormals)
+				material_data.normal = lerp(TERRAIN_NORMAL, material_data.normal, saturate(TerrainDistortedMinNormalRange + max(0, OBJ_POS) / TerrainDistortedMaxNormalRange));
+		}
+	#endif
+	float ao_pack = 1.0f;
+	#if defined(AO_MAP)
+		if (DYNAMIC_CONDITION(AO_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.AOMap))) {
+			ao_pack = SAMPLE_MTL_MAP(id_ps, interps.tex_coord_data, AO, MaterialSampler).x;
+		}
+	#endif
+	#if defined(VFCOLOR_AO)
+		ao_pack = min(ao_pack, interps.AO);
+	#endif
+
+	material_data.self_ao = ao_pack;
+
+	#if defined(SI_MAP)
+		if (DYNAMIC_CONDITION(SI_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.SIMap))) {
+			material_data.emissive = SAMPLE_MTL_MAP(id_ps, interps.tex_coord_data, SI, MaterialSampler).x;
+			material_data.emissive *= UnpackEmissiveModulation(id_ps);
+		}
+	#endif
+
+	#if defined(RM_MAP)
+		if (DYNAMIC_CONDITION(RM_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.RMMap))) {
+			float2 tex_rm = SAMPLE_MTL_MAP(id_ps, interps.tex_coord_data, RM, MaterialSampler).xz;
+			material_data.roughness = tex_rm.x;
+			SetMetallic(material_data, tex_rm.y);
+			SetTranslucency(material_data, tex_rm.y * ao_pack);
+			SetThickness(material_data, tex_rm.y * MAX_REFRACTION_THICKNESS);
+		}
+	#endif
+
+	#if defined(COLORIZATION_MAP) && !defined(CAPTURE_COLORIZATION)
+		if (DYNAMIC_CONDITION(COLORIZATION_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.ColorizationMap))) {
+			float4 colorMapData = SAMPLE_MTL_COLORIZATION_MAP(id_ps, interps.tex_coord_data, Colorization, MaterialSampler);
+			Colorize(material_data, colorMapData, id_ps.ColorizationPalette, id_ps.Flags);
+		}
+	#endif
+
+	float4 special_tex = float4(material_data.special, 0, 0, 1);
+	#if defined(SPECIAL_MAP)
+		if (DYNAMIC_CONDITION(SPECIAL_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.SpecialMap))) {
+			special_tex = SAMPLE_MTL_MAP(id_ps, interps.tex_coord_data, Special, MaterialSampler);
+			material_data.special = special_tex.x;
+		}
+	#endif
+
+	#if defined(SECONDARY_COLORIZATION)
+		if (DYNAMIC_CONDITION(SECONDARY_COLORIZATION, id_ps.Flags & dlm_SecondaryColorization)) {
+			Colorize(material_data, special_tex, SecondaryColorizationPalette, 0);
+		}
+	#endif
+
+	#if defined(DISPLACEMENT_MAP)
+		if (DYNAMIC_CONDITION(DISPLACEMENT_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.DisplacementMap))) {
+			/*
+			float3 normal, tangent, bitangent;
+			CalcTangentSpace(interps.normal_geometry_data, normal, tangent, bitangent);
+			float3 toEye = normalize(EyePosWorld - id.wpos);
+			float3 delta = float3(dot(toEye, tangent), dot(toEye, bitangent), dot(toEye, normal));
+			float2 tc = GetMaterialMapTCByIndex(interps.tex_coord_data, NonInstanceData.GetTexCoordIndices(), mapDisplacement);
+			Texture2D<float4> texDisplacement = GetBindlessUniformTexture(NonInstanceData.MaterialTextures.DisplacementMap);
+			uint2 texSize = tex2DSize(texDisplacement).xy;
+			float2 deltaPix = delta.xy / texSize;
+			int stepDim = abs(deltaPix.x) >= abs(deltaPix.y) ? 0 : 1;
+			float stepT = 1 / (abs(delta[stepDim]) * texSize[stepDim]);
+			float t = 0;
+			float2 tcDisp = tc;
+			float texDisp = 0;
+			const float maxT = 1000; //max(texSize.x, texSize.y);
+			if (delta.z > 0.0001) {
+				while (true) {
+					float2 tcCur = tc + t * delta.xy * stepT;
+					float texZ = tex2DLod(texDisplacement, tcCur, 0, LinearRepeatPS).w;
+					float curZ = t * delta.z * stepT * 100;
+					if (curZ >= 1 || curZ >= texZ || t >= maxT) {
+						tcDisp = tcCur;
+						texDisp = texZ;
+						break;
+					}
+					t += 1;
+				}
+			}
+			material_data.depth_displacement = texDisp;
+
+			//material_data.depth_displacement = tex2DLod(texDisplacement, tc, 0, LinearRepeatPS).w;
+			*/
+
+			if (DepthDisplacementScale > 0) {
+				float tex_displacement = SAMPLE_MTL_MAP(id_ps, interps.tex_coord_data, Displacement, MaterialSampler).a;
+				tex_displacement *= id_ps.DepthDisplacementHeight * DepthDisplacementScale;
+				material_data.depth_displacement = tex_displacement;
+			}
+		}
+	#endif
+
+	material_data.base_color.xyz *= ColorModifier.xyz;
+
+	float2 rm = UnpackRoughnessMetallicModifier(id_ps);
+	material_data.roughness = saturate(material_data.roughness + rm.x);
+	float metallic = GetMetallic(material_data);
+	metallic = saturate(metallic + rm.y);
+	SetMetallic(material_data, metallic);
+	
+	if(id_ps.SatGammaModifier != 0x80808080)
+	{
+		float4 modifiers = UnpackSatGammaModifier(id_ps.SatGammaModifier);
+		material_data.base_color.xyz = saturate(lerp(broadcast3(LumLinear(material_data.base_color.xyz)), material_data.base_color.xyz, modifiers.w + 1));
+		material_data.base_color.xyz = pow(material_data.base_color.xyz, broadcast3(1.0f) - modifiers.xyz);
+	}
+
+	#if defined(DEPOSITION)
+		if (DYNAMIC_CONDITION(DEPOSITION, id_ps.Flags & dlm_Deposition))
+		{
+			MaterialData depositionMaterialData;
+			InitializeMaterialData(depositionMaterialData);
+			depositionMaterialData.base_color = float4(0,0,0,1);
+			depositionMaterialData.normal = float3(0,0,1);
+			depositionMaterialData.roughness = 0.0f;
+			depositionMaterialData.emissive = float(0);
+			float3 depositionDirection = float3(0,0,1); // controlled from axis lua property.
+			bool isChunkDeposition = (id_ps.DepositionParams2 & (1u << 24u)) != 0;
+			BRANCH
+			if (isChunkDeposition)
+			{
+				uint chunk = FetchTerrainChunkIndex(int2((interps.tc_depos.xy / TerrainScale) / TerrainNodeSize));
+				float node_size = ChunkInfo[chunk].GetSize() * TerrainScale;
+				float2 node_pos = ChunkInfo[chunk].pos * TerrainScale;
+				float2 uv = REMAP_CLAMP(node_pos,
+										node_pos + node_size,
+										interps.tc_depos.xy);
+				TChunkInfo chunkInfo = ChunkInfo[chunk];
+
+				float3 chunk_normal = DecodeNormal2(tex2D(GetBindlessTexture(chunkInfo.NormalMap), uv, AnisotropicClampPS).xy);
+		
+				depositionMaterialData.normal = chunk_normal;
+				depositionMaterialData.base_color.xyz = tex2D(GetBindlessTexture(chunkInfo.BaseColorMap), uv, AnisotropicClampPS).xyz;
+				depositionMaterialData.roughness = tex2D(GetBindlessTexture(chunkInfo.RoughnessMap), uv, AnisotropicClampPS).x;
+				SetMetallic(depositionMaterialData, tex2D(GetBindlessTexture(chunkInfo.RoughnessMap), uv, AnisotropicClampPS).y);
+				depositionMaterialData.emissive = tex2D(GetBindlessTexture(chunkInfo.EmissiveMap), uv, AnisotropicClampPS).x;
+			} else {
+				float axis_x = ((id_ps.DepositionParams0      ) & 0xFFu) / 127.0f - 1.0f;
+				float axis_y = ((id_ps.DepositionParams0 >> 8u) & 0xFFu) / 127.0f - 1.0f;
+				depositionDirection = float3(axis_x, axis_y, 0.0f);
+				float length_square = dot(depositionDirection.xy, depositionDirection.xy);
+				depositionDirection.z = sqrt(1.0f - length_square);
+				float axis_length = sqrt(length_square);
+				float3 depos_tangent = length_square > 1e-6f ? float3(axis_y / axis_length, -axis_x / axis_length, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+				float3 depos_binormal = cross(depositionDirection, depos_tangent);
+				
+				uint terrainType = ((id_ps.DepositionParams2 >> 16u) & 0xFFu);
+				float3 scaled_tc_depos = interps.tc_depos.xyz * rcp(TerrainTypeInfo[terrainType].GetSize() * (id_ps.DepositionParams1 >> 24u) * 0.1f);
+				float2 tc_depos = float2(dot(scaled_tc_depos, depos_tangent), dot(scaled_tc_depos, depos_binormal));
+
+				MaterialTexSet deposMats = TerrainTypeInfo[terrainType].material_maps;
+				depositionMaterialData.base_color = tex2D(GetBindlessTexture(deposMats.BaseColorMap), tc_depos, MaterialSampler);
+				depositionMaterialData.normal = FetchCompressedNormalmap(GetBindlessTexture(deposMats.NormalMap), tc_depos, MaterialSampler);
+				depositionMaterialData.roughness = tex2D(GetBindlessTexture(deposMats.RMMap), tc_depos, MaterialSampler).x;
+				SetMetallic(depositionMaterialData, tex2D(GetBindlessTexture(deposMats.RMMap), tc_depos, MaterialSampler).z);
+
+				float4 colorization = tex2D(GetBindlessTexture(deposMats.ColorizationMap), tc_depos, LinearRepeatPS);
+				Colorize(depositionMaterialData, colorization, TerrainTypeInfo[terrainType].palette, 0);
+			}
+
+			float noise_out = 1.0f;
+			float noise_gamma = (id_ps.DepositionParams2 & 0xFFu ) / 128.0f; // 0 - 2
+			if(noise_gamma > 0.001f)
+			{
+				float noise_freq = ((id_ps.DepositionParams2 >> 8) & 0xFFu) / 64.0f;
+				float3 noise_in = float3(interps.tc_depos.x * noise_freq, interps.tc_depos.y * noise_freq, 1);
+				noise_out = (simplex_noise(noise_in.xy) + 1) / 2;
+				noise_out = pow(noise_out, noise_gamma);
+			}
+
+			float depos_facing = saturate(dot(material_data.normal, depositionDirection));
+			float fade_start = ((id_ps.DepositionParams1      ) & 0xFFu) / 100.0f;
+			float fade_end   = ((id_ps.DepositionParams1 >> 8u) & 0xFFu) / 100.0f;
+			float layer_blend = safe_smoothstep(fade_start, fade_end, depos_facing);
+			float fade_curve  = ((id_ps.DepositionParams1 >> 16u) & 0xFFu) / 10.0f;
+			layer_blend = pow(layer_blend, fade_curve);
+
+			float alpha_start = ((id_ps.DepositionParams0 >> 16u) & 0xFFu) / 100.0f;
+			float alpha_end   = ((id_ps.DepositionParams0 >> 24u)        ) / 100.0f;
+			layer_blend *= lerp(depositionMaterialData.base_color.w, 1, safe_smoothstep(alpha_start, alpha_end, depos_facing));
+			layer_blend *= noise_out;
+			layer_blend *= interps.tc_depos.w;
+			material_data.emissive = lerp(material_data.emissive, depositionMaterialData.emissive, layer_blend);
+			material_data.base_color.xyz = lerp(material_data.base_color.xyz, depositionMaterialData.base_color.xyz, layer_blend);
+			material_data.roughness = lerp(material_data.roughness, depositionMaterialData.roughness, layer_blend);
+			metallic = GetMetallic(material_data);
+			metallic = lerp(metallic, GetMetallic(depositionMaterialData), layer_blend);
+			SetMetallic(material_data, metallic);
+			material_data.normal =	lerp(material_data.normal, MixNormal(material_data.normal, depositionMaterialData.normal), layer_blend);
+			material_data.base_color.w += depositionMaterialData.base_color.w;
+		}
+	#endif
+	#ifdef VFCOLOR_NIGHTEMISSIVE
+		float is_night = min(1.0f, (EmissiveBoost - 1.0f) / 40.0f); // EmissiveBoost <=> [1-100]
+		float night_em = interps.NightEmissive * is_night;
+		material_data.emissive = max(material_data.emissive, night_em);
+	#endif
+
+	#if defined(SPECIAL_MAP) && defined(DUST)
+		if (DYNAMIC_CONDITION(SPECIAL_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.SpecialMap)) && DYNAMIC_CONDITION(DUST, id_ps.Flags & dlm_Dust)) {
+			uint idx = uint(id_ps.DustParams.x);
+			float dust_strength = id_ps.DustParams.y;
+			float layer_blend = Roughstep(0, 1, material_data.special * 2.0f * dust_strength);
+
+			float2 smTC = GetMaterialMapTCByIndex(interps.tex_coord_data, NonInstanceData.GetTexCoordIndices(), mapSpecial);
+			float3 dust_basecolor = tex2D(GetBindlessTexture(TerrainTypeInfo[idx].material_maps.BaseColorMap), smTC, MaterialSampler).xyz;
+			float3 dust_normal = FetchCompressedNormalmap(GetBindlessTexture(TerrainTypeInfo[idx].material_maps.NormalMap), smTC, MaterialSampler);
+			float2 dust_rm = tex2D(GetBindlessTexture(TerrainTypeInfo[idx].material_maps.RMMap), smTC, MaterialSampler).xy;
+
+			material_data.base_color = lerp(material_data.base_color, float4(dust_basecolor, 1.0f), layer_blend);
+			material_data.roughness = lerp(material_data.roughness, dust_rm.x, layer_blend);
+			metallic = GetMetallic(material_data);
+			metallic = lerp(metallic, dust_rm.y, layer_blend / 4);
+			SetMetallic(material_data, metallic);
+			material_data.emissive = lerp(material_data.emissive, 0.0f, layer_blend);
+		}
+	#endif
+
+	#if defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD)
+		if(id_ps.GetViewDependentOpacity() != 0) 
+		{
+			float3 ws_view_to_center = normalize(id.wpos - EyePosWorld);
+			float vdo_normalized = (float)id_ps.GetViewDependentOpacity() / 255.0f;
+			material_data.base_color.w *= lerp(1.0f, abs(dot(material_data.normal, ws_view_to_center)), vdo_normalized);
+		}
+	#endif
+
+	material_data.is_disable_contact_shadows = (id_ps.Flags & dlm_DisableContactShadows) != 0;
+	material_data.is_sss = (id_ps.Flags & dlm_SSS) != 0;
+	material_data.is_three_point_lighted = (id_ps.Flags & (dlm_ThreePointLighting | dlm_SSS | dlm_Translucency)) == dlm_ThreePointLighting;
+	material_data.is_translucent = GetTranslucency(material_data) > 0.0f;
+
+	#if defined(MOTION_DATA)
+		material_data.motion_vector = GetMotionVector(id.frag_pos, RTSize, interps.motion_data);
+	#endif
+
+	#if (defined(PASS_DEFER) || defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD)) && !defined(PASS_DECAL)
+		BRANCH
+		if (IsFrostEnabled())
+		{
+			if (!DYNAMIC_CONDITION(SPECIAL_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.SpecialMap)))
+			{
+				if (DYNAMIC_CONDITION(AO_MAP, !IsEmptyBindlessHandle(NonInstanceData.MaterialTextures.AOMap)))
+				{
+					material_data.special = 1.0f - material_data.self_ao;
+				}
+				else
+				{
+					const TTemperatureVisualizationParams params = NonInstanceData.GetTemperatureVisualizationParams();
+					const float3 noise_pos = params.GetIsWorldSpace() ? id.wpos : interps.obj_pos + MatrixRow(id_ps.World, 3);
+					material_data.special = CalcFrostNoise(noise_pos, params);
+				}
+			}
+			material_data.special *= UnpackHeat(id_ps);
+			#if defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD)
+				const float heat = SampleHeatGrid(id.wpos);
+				const float frostStrength = Freeze(material_data.special, heat);
+				ApplyTemperatureVisualization(frostStrength, material_data);
+			#endif
+		}
+	#endif
+
+	#if defined(CAPTURE_COLORIZATION)
+		#if defined(COLORIZATION_MAP)
+			float3 captured_colorization = SAMPLE_MTL_COLORIZATION_MAP(id_ps, interps.tex_coord_data, Colorization, MaterialSampler).xyz;
+			material_data.geometry_normal.xy = captured_colorization.xy;
+			material_data.special = captured_colorization.z;
+		#else
+			material_data.geometry_normal.xy = float2(0.0f, 0.0f);
+			material_data.special = 0.0f;
+		#endif
+	#endif
+
+	#if defined(DISCARDABLE)
+		if (id_ps.DissolveAT > 0.0f && DissolveParams.EdgeSoftness > 0.0f)
+		{
+			material_data.dissolve_edge = 1.0f - saturate((dissolve_noise - id_ps.DissolveAT) / DissolveParams.EdgeSoftness);
+			material_data.base_color.xyz = lerp(material_data.base_color.xyz, DissolveParams.EdgeColor, material_data.dissolve_edge);
+			material_data.emissive = max(material_data.emissive, DissolveParams.EdgeStrength * material_data.dissolve_edge);
+		}
+	#endif
+
+	#if defined(DEBUG_ENABLED)
+		if (MeshDebugMode == MeshDebugModeSpecial)
+			material_data.base_color = float4(material_data.special, 0.0f, 0.0f, 1.0f);
+		else if (MeshDebugMode == MeshDebugModeVFColor)
+			material_data.base_color.xyz = interps.DebugMode_Interp.xyz;
+		else if (MeshDebugMode == MeshDebugModeTriangles)
+			material_data.base_color.xyz = GetTriangleDebugColor(id.frag_primitive_id);
+	#endif
+
+	MeshDebugOverrideMaterialData(id_ps, interps.tex_coord_data, material_data);
+
+	return material_data;
+}
+
+#ifdef RENDER_STATE
+	FRONT_FACE = CW; // Overwritten by C based on Mirrored!
+
+#if defined(PASS_DEFER) || defined(PASS_LIGHT_VOLUMES) || defined(PASS_SOLID_FORWARD) || defined(PASS_SOLID_POST_LIGHTING)
+	DEPTH = True;
+	DEPTH_WRITE = True;
+	DEPTH_FUNC = D_FUNC;
+#else
+	DEPTH = True;
+	DEPTH_WRITE = False;
+	DEPTH_FUNC = D_FUNC;
+#endif
+
+#if defined(PASS_LIGHT_VOLUMES) || defined(DISCARDABLE) || (defined(TWO_SIDED_SHADING) && (!defined(ALPHA_BLENDING) || defined(OIT_BLEND_MODE)))
+	CULL = None;
+#else
+	CULL = Back;
+#endif
+
+#if defined(PASS_DEFER) || defined(PASS_SOLID_FORWARD) || defined(PASS_SOLID_POST_LIGHTING)
+	STENCIL = True;
+	STENCIL_READ_MASK = 0;
+	STENCIL_WRITE_MASK = 0x0F;
+	STENCIL_FUNC = Always;
+	STENCIL_PASS = Replace;
+	STENCIL_FAIL = Keep;
+	STENCIL_DFAIL = Keep;
+#else
+	STENCIL = False;
+#endif
+
+#if defined(PASS_DEFER)
+	SLOTS_LAYOUT = DeferredObject;
+#elif defined(PASS_DEPTH_ONLY) || defined(PASS_LIGHT_VOLUMES)
+	SLOTS_LAYOUT = DepthOnlyObject;
+#elif defined(PASS_FORWARD) || defined(PASS_SOLID_FORWARD) || defined(PASS_POST_LIGHTING) || defined(PASS_SOLID_POST_LIGHTING)
+	SLOTS_LAYOUT = ForwardObject;
+#endif
+
+#endif // RENDER_STATE
+
+#endif // __MESH_COMMON_FH

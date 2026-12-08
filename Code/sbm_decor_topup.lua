@@ -84,9 +84,10 @@ end
 
 -- Only objects returned by this pass's new PlacePrefab call belong here.
 -- Continue cleanup after a native failure and verify destruction explicitly.
-function DecorTopUp.DiscardCreated(objects)
+function DecorTopUp.DiscardCreated(objects, map)
 	local valid,done=Global("IsValid"),Global("DoneObject")
 	if type(valid)~="function" or type(done)~="function" then return false,"decor cleanup API unavailable" end
+	local edits = map and map.SBMAxisScaleEdits
 	local errors={}
 	for _,obj in ipairs(objects) do
 		local ok,alive=pcall(valid,obj)
@@ -96,6 +97,7 @@ function DecorTopUp.DiscardCreated(objects)
 			if not removed then errors[#errors+1]=tostring(why) end
 			local checked,still_alive=pcall(valid,obj)
 			if not checked or still_alive then errors[#errors+1]="created decor survived cleanup" end
+			if edits and checked and not still_alive then edits[obj] = nil end
 		end
 	end
 	return #errors==0,table.concat(errors,"; ")
@@ -133,16 +135,25 @@ end
 -- resolve it at the destination. Lifting that scatter with the group's centre
 -- creates new floating stones on slopes.
 -- No diagnostic geometry scan is needed for this placement rule.
-function DecorTopUp.StretchedPosition(map, obj, center, scale)
+function DecorTopUp.StretchedPosition(map, obj, center, scale, scale_y, scale_z)
 	local pos = ObjectPosition(obj)
 	local x, y = PointXY(pos)
 	local nx = math.floor(center:x() + (x - center:x()) * scale + 0.5)
-	local ny = math.floor(center:y() + (y - center:y()) * scale + 0.5)
+	local ny = math.floor(center:y() + (y - center:y()) * (scale_y or scale) + 0.5)
 	local point_fn = Global("point")
-	local nz = obj:IsValidZ() and math.floor(center:z() + (pos:z() - center:z()) * scale + 0.5)
+	local nz = obj:IsValidZ() and math.floor(center:z() + (pos:z() - center:z()) * (scale_z or scale) + 0.5)
 		or Global("terrain").GetHeight(map, point_fn(nx, ny))
 	return point_fn(nx, ny, nz)
 end
+
+local function StretchNewProp(map, obj, center, stretch)
+	local pos = DecorTopUp.StretchedPosition(map, obj, center, stretch.x, stretch.y, stretch.z)
+	if ObjectScalesWithTerrain(obj) then
+		obj:SetScale(SuperBigMap.AxisScale.UniformPercent(obj:GetScale(), stretch.largest))
+	end
+	obj:SetPos(pos)
+end
+DecorTopUp.StretchNewProp = StretchNewProp
 
 -- vanilla: local max_rotation = 360*60
 local MAX_ROTATION = 360 * 60
@@ -221,7 +232,7 @@ local function map_stretch(map)
 	local mapdata = map.mapdata
 	local fw = tonumber(map.SuperBigMapDesiredWidthTiles) or (type(mapdata) == "table" and tonumber(mapdata.Width))
 	local fh = tonumber(map.SuperBigMapDesiredHeightTiles) or (type(mapdata) == "table" and tonumber(mapdata.Height)) or fw
-	if not sw or not sh or not fw or not fh or sw <= 0 or sh <= 0 or fw <= sw then return nil end
+	if not sw or not sh or not fw or not fh or sw <= 0 or sh <= 0 or (fw <= sw and fh <= sh) then return nil end
 	return (fw + 0.0) / sw, (fh + 0.0) / sh
 end
 
@@ -316,7 +327,7 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 	DecorTopUp.LastStats = stats
 	local active_stamp
 	local function cleanup_or_fail(objects)
-		local cleaned,why=DecorTopUp.DiscardCreated(objects)
+		local cleaned,why=DecorTopUp.DiscardCreated(objects, map)
 		if not cleaned then
 			stats.error="decor stamp cleanup failed: "..tostring(why)
 			-- Native debug builds can disable error()/assert(). Still abort this
@@ -341,6 +352,12 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 			stats.reason = "disabled"
 			return
 		end
+		-- Every stamped group is planned and verified against CPU meshes; without the mesh loader
+		-- ("bbox" seating route) the map keeps the decorations vanilla generated.
+		if map.SuperBigMapSeatingRoute == "bbox" then
+			stats.reason = "no mesh data"
+			return
+		end
 
 		local scale_x, scale_y = map_stretch(map)
 		if not scale_x then
@@ -349,6 +366,11 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 		end
 		local area_factor = scale_x * scale_y
 		local length_scale = math.sqrt(area_factor)
+		local axes = SuperBigMap.AxisScale
+		local stretch = axes and axes.MapStretch(map, scale_x, scale_y)
+		local radius_scale = stretch and math.max(scale_x, scale_y) or length_scale
+		local prop_scale = stretch and stretch.largest or length_scale
+		stats.topup_scale_factor = prop_scale
 		-- This Lua divides two integers as integers; keep the report in floating point.
 		stats.area_factor = math.floor(area_factor * 1000 + 0.5) / 1000.0
 		local started_ms = SafeCall(Global("GetPreciseTicks")) or 0
@@ -459,7 +481,7 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 			local used = tostring(marker.DecorTestPrefab or "") ~= ""
 			if used then used_sites = used_sites + 1 end
 			sites[#sites + 1] = { marker = marker, x = x, y = y, used = used,
-				radius = (tonumber(marker.DecorRadius) or 0) * length_scale }
+				radius = (tonumber(marker.DecorRadius) or 0) * radius_scale }
 		end)
 		stats.sites_prestretched, stats.sites_relocated = sites_prestretched, sites_relocated
 		-- Stable order regardless of container iteration order, so the private stream lands on
@@ -489,7 +511,7 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 			local prefab = name ~= "" and prefab_markers[name] or nil
 			if type(prefab) == "table" then stats.markers_resolved = (stats.markers_resolved or 0) + 1
 			else stats.markers_unresolved = (stats.markers_unresolved or 0) + 1 end
-			local radius = (type(prefab) == "table" and tonumber(prefab.max_radius) or 0) * type_tile * length_scale
+			local radius = (type(prefab) == "table" and tonumber(prefab.max_radius) or 0) * type_tile * radius_scale
 			if radius <= 0 then return end
 			local zone = tonumber(marker.zone)
 			local circle = { x = x, y = y, r = radius }
@@ -611,7 +633,7 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 			if type(prefab) ~= "table" then return "no_match" end
 			local name = prefab_markers[prefab]
 			if type(name) ~= "string" then return "no_match" end
-			local prefab_radius = (tonumber(prefab.max_radius) or 0) * type_tile * length_scale
+			local prefab_radius = (tonumber(prefab.max_radius) or 0) * type_tile * prop_scale
 			local max_offset = math.max(0, math.floor(site_radius - prefab_radius))
 			local dx, dy = rotate_radius(stream.rand(max_offset), stream.rand(MAX_ROTATION), point20, true)
 			local cx, cy = sx + (tonumber(dx) or 0), sy + (tonumber(dy) or 0)
@@ -657,8 +679,8 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 				if type(ox) == "number" and type(oy) == "number" then
 					-- Validate the exact coordinates SetPos will receive, including rounding
 					-- across the half-open upper band/map boundary.
-					local nx = math.floor(cx + (ox - cx) * length_scale + 0.5)
-					local ny = math.floor(cy + (oy - cy) * length_scale + 0.5)
+					local nx = math.floor(cx + (ox - cx) * (stretch and stretch.x or length_scale) + 0.5)
+					local ny = math.floor(cy + (oy - cy) * (stretch and stretch.y or length_scale) + 0.5)
 					local outside = map_w and (nx < 0 or ny < 0 or nx >= map_w or ny >= map_h)
 					-- The centre was already refused inside the band; the similarity about that centre
 					-- can still push a single object of an edge-of-band group across the boundary.
@@ -713,14 +735,22 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 			local ticks = Global("GetPreciseTicks")
 			local started = ticks()
 			local plan
-			if certified_rigid_prefabs[name] and not terrain_seated_prefabs[name]
+			if stretch then
+				-- These objects belong exclusively to the uncommitted stamp. Inspect
+				-- them at their final shape and spacing, with no second scale in the planner.
+				for _, obj in ipairs(survivors) do
+					if type(set_game_flags) == "function" and gof ~= 0 then set_game_flags(obj, gof) end
+					StretchNewProp(map, obj, center, stretch)
+				end
+				plan = validation and validation.PlanDecorPlacement(map, survivors, center, 1)
+			elseif certified_rigid_prefabs[name] and not terrain_seated_prefabs[name]
 				and not cfg_bool("DECORATION_VALIDATION_ENABLED", false) then
 				plan={ok=true,placements={},groups=1,certified_rigid=true}
 				for _,obj in ipairs(survivors) do if obj.class~="PrefabMarker" then
 					local np=DecorTopUp.StretchedPosition(map,obj,center,length_scale)
 					local x,y,z=np:xyz();local sc=obj:GetScale()
 					plan.placements[obj]={obj=obj,position={x,y,z},scale=ObjectScalesWithTerrain(obj)
-						and math.min(500,math.max(1,math.floor(sc*length_scale+.5))) or sc}
+						and math.min(SuperBigMap.Engine.MaxObjectScale(),math.max(1,math.floor(sc*length_scale+.5))) or sc}
 				end end
 			else
 				plan = validation and validation.PlanDecorPlacement(map, survivors, center, length_scale)
@@ -748,8 +778,9 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 					local np, sc
 					if entry then np, sc = point_fn(table.unpack(entry.position)), entry.scale
 					elseif obj.class == "PrefabMarker" then
-						np = DecorTopUp.StretchedPosition(map, obj, center, length_scale)
-						sc = ObjectScalesWithTerrain(obj) and math.min(500, math.max(1, math.floor(obj:GetScale()*length_scale+.5))) or obj:GetScale()
+						local factor = stretch and 1 or length_scale
+						np = DecorTopUp.StretchedPosition(map, obj, center, factor)
+						sc = ObjectScalesWithTerrain(obj) and math.min(SuperBigMap.Engine.MaxObjectScale(), math.max(1, math.floor(obj:GetScale()*factor+.5))) or obj:GetScale()
 					else return false, "cosmetic object missing from support plan" end
 					obj:SetPos(np);obj:SetScale(sc)
 					if obj:GetPos() ~= np or obj:GetScale() ~= sc then return false, "decor placement differs from plan" end
@@ -985,7 +1016,7 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 		DecorTopUp.LastObjects = placed_list
 	end)
 	if active_stamp then
-		local cleaned,why=DecorTopUp.DiscardCreated(active_stamp)
+		local cleaned,why=DecorTopUp.DiscardCreated(active_stamp, map)
 		if not cleaned then stats.error=(stats.error and stats.error.."; " or "").."decor stamp cleanup failed: "..tostring(why) end
 	end
 	if not ok then
@@ -1017,8 +1048,9 @@ function DecorTopUp.Run(map, pass_edits_already_suspended)
 					if type(sleep) ~= "function" then break end
 					sleep(500)
 				end
-				pcall(message, nil, "Super Big Map: map generation failed", stats.error
-					.. "\n\nThis map is not valid. Please start a new game.")
+				local L = SuperBigMap.Localization
+				pcall(message, nil, L and L.Text("generation_failed_title") or "Super Big Map: map generation failed",
+					stats.error .. "\n\n" .. (L and L.Text("map_invalid") or "This map is not valid. Please start a new game."))
 			end)
 		end
 		return false, stats

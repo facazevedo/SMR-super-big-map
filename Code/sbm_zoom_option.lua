@@ -1,7 +1,7 @@
--- Super Big Map -- "Max Zoom Level" in-game option (Options / Display).
+-- Super Big Map -- "Max Zoom Level" in-game option (Options / Mods / Super Big Map).
 --
--- Adds a slider to the vanilla Options / Display menu that controls how far the
--- camera can zoom out. The value is PER-SAVEGAME: it is stored with storage =
+-- Adds a slider to the mod's page under Options / Mods (sbm_mod_options.lua) that controls how
+-- far the camera can zoom out. The value is PER-SAVEGAME: it is stored with storage =
 -- "session", which the engine keeps in GameVar("g_SessionOptions") -- a table
 -- serialized into the savegame and restored on load (confirmed in the local game
 -- files: CommonLua/OptionsObject.lua L13 declares the GameVar; MergeOptionsFromTables
@@ -18,6 +18,12 @@
 -- up to 1200%. It drives the camera through the mod's ZoomPlus far-zoom override
 -- (sbm_zoomplus_integration). The lifecycle installs both only for a game explicitly
 -- started with EXPAND MAP, so vanilla sessions never gain this property or camera patch.
+--
+-- Outside an expanded colony (main menu, vanilla games) the same page shows the account's
+-- Max Zoom Level instead (ACCOUNT_OPTION_ID, sbm_mod_options.lua): the zoom a NEW expanded
+-- colony starts with. StartExpandedColony copies it into the new colony's g_SessionOptions at
+-- START; from then on the savegame's own value always wins. A savegame that never stored a
+-- value (an older colony left at the default) keeps 900%, as before.
 
 local SuperBigMap = rawget(_G, "SuperBigMap")
 if type(SuperBigMap) ~= "table" then
@@ -29,6 +35,8 @@ local Global = Engine.Global
 local SafeCall = Engine.SafeCall
 
 local OPTION_ID = "SuperBigMapMaxZoom"
+-- Stored with the account: the zoom new expanded colonies start with.
+local ACCOUNT_OPTION_ID = "SuperBigMapMaxZoomNewColonies"
 
 local function cfg()
 	return SuperBigMap.Config or {}
@@ -85,20 +93,54 @@ function ZoomOption.IsInstalled()
 end
 
 ZoomOption.OPTION_ID = OPTION_ID
+ZoomOption.ACCOUNT_OPTION_ID = ACCOUNT_OPTION_ID
 
--- The per-save percent from g_SessionOptions (serialized in the savegame), clamped to
--- the slider range. Falls back to the default when unset (new game / not yet changed).
-function ZoomOption.GetPercent()
-	local def = DefaultPercent()
-	local g = Global("g_SessionOptions")
-	local v = type(g) == "table" and g[OPTION_ID] or nil
-	if type(v) ~= "number" then
-		return def
-	end
+-- Slider range and default, in percent: min, max, step, default.
+function ZoomOption.Range()
+	return MinPercent(), MaxPercent(), StepPercent(), DefaultPercent()
+end
+
+local function Clamp(v)
 	local lo, hi = MinPercent(), MaxPercent()
 	if v < lo then return lo end
 	if v > hi then return hi end
 	return v
+end
+
+-- The per-save percent from g_SessionOptions (serialized in the savegame), clamped to
+-- the slider range. Falls back to the default when unset (a colony that never stored one).
+function ZoomOption.GetPercent()
+	local g = Global("g_SessionOptions")
+	local v = type(g) == "table" and g[OPTION_ID] or nil
+	if type(v) ~= "number" then
+		return DefaultPercent()
+	end
+	return Clamp(v)
+end
+
+-- The account's Max Zoom Level for new expanded colonies, clamped; the default when unset.
+-- Mod code cannot see AccountStorage, so it is read through the engine's accessor.
+function ZoomOption.AccountPercent()
+	local mod_options = SuperBigMap.ModOptions
+	local v
+	if type(mod_options) == "table" and type(mod_options.AccountValue) == "function" then
+		v = mod_options.AccountValue(ACCOUNT_OPTION_ID)
+	end
+	if type(v) ~= "number" then return DefaultPercent() end
+	return Clamp(math.floor(v + 0.5))
+end
+
+-- START of a new expanded colony: it begins at the account's Max Zoom Level. Written into
+-- the new colony's session options (saved with it), so later changes stay per-savegame.
+function ZoomOption.StartExpandedColony()
+	if not Enabled() then return end
+	local options = Global("g_SessionOptions")
+	if type(options) == "table" then options[OPTION_ID] = ZoomOption.AccountPercent() end
+end
+
+-- The account row is shown wherever the per-save row is not (main menu, vanilla games).
+function ZoomOption.AccountRowHidden()
+	return not Enabled() or ZoomOption.IsInstalled()
 end
 
 -- Camera far-zoom multiplier (>= 1.0). 100% -> 1.0 (vanilla; ZoomPlus stays off).
@@ -116,14 +158,44 @@ end
 -- Rollover help text, with the CURRENT value baked in so the right-side rollover box
 -- shows where the bar is. Re-evaluated live as the slider moves (see the rollover
 -- watcher below), so the number tracks the drag in real time.
-function ZoomOption.BuildHelpText(pct)
+-- scope "account": the main-menu row, whose value new expanded colonies start with.
+function ZoomOption.BuildHelpText(pct, scope)
 	pct = (type(pct) == "number") and math.floor(pct + 0.5) or DefaultPercent()
-	return as_text(string.format(
-		"Current zoom level: %d%%\n\nDefault Zoom Level (10x10 grid): %d%%\n\nRecommended Zoom level for a 20x20 grid: %d%%\n\nZoom settings are saved separately for each savegame.",
-		pct, MinPercent(), DefaultPercent()))
+	local L = SuperBigMap.Localization
+	local function line(key, english, value)
+		if type(L) == "table" and type(L.Text) == "function" then return L.Text(key, { value = value }) end
+		return value and string.format(english, value) or english
+	end
+	return as_text(table.concat({
+		line("zoom_current", "Current zoom level: %d%%", pct),
+		line("zoom_default", "Default Zoom Level (10x10 grid): %d%%", MinPercent()),
+		line("zoom_recommended", "Recommended Zoom level for a 20x20 grid: %d%%", DefaultPercent()),
+		scope == "account"
+			and line("zoom_new_colonies", "New expanded colonies start at this zoom level. A savegame always keeps its own.")
+			or line("zoom_saved", "Zoom settings are saved separately for each savegame."),
+	}, string.rep(string.char(10), 2)))
 end
 
--- Append the slider to the in-game Options / Display list. Idempotent (skips if an
+-- The engine keeps options objects outside the Options dialog (OptionsObj from
+-- GetObjectDetailsName or the new-game hints toggle), and OptionsObject:GetProperties caches
+-- each instance's property list in props_cache. The in-game Options dialog reuses OptionsObj,
+-- so after the row is added or removed every live object must rebuild that list and hold this
+-- savegame's value, or the page shows a stale list. Like OptionsCreateAndLoad, an unset value
+-- is the default: with none the slider sits at its minimum and an edit to 100% writes nothing.
+local function RefreshOptionsObjects(present)
+	local value = nil
+	if present then value = ZoomOption.GetPercent() end
+	for _, name in ipairs({ "OptionsObj", "OptionsObjOriginal" }) do
+		local obj = Global(name)
+		if type(obj) == "table" then
+			rawset(obj, "props_cache", false)
+			rawset(obj, OPTION_ID, value)
+		end
+	end
+end
+ZoomOption.RefreshOptionsObjects = RefreshOptionsObjects
+
+-- Append the slider to the mod's Options / Mods page. Idempotent (skips if an
 -- option with this id is already present, e.g. after a mod hot-reload).
 function ZoomOption.AppendOption()
 	if not Enabled() then return false end
@@ -134,7 +206,10 @@ function ZoomOption.AppendOption()
 	for i = 1, #opt.properties do
 		local p = opt.properties[i]
 		if type(p) == "table" and p.id == OPTION_ID then
-			return true -- already added
+			-- Already added (a mod hot-reload, or a savegame loaded over another expanded one):
+			-- still give the live options objects this savegame's value.
+			RefreshOptionsObjects(true)
+			return true
 		end
 	end
 
@@ -143,10 +218,13 @@ function ZoomOption.AppendOption()
 		return (type(Untranslated) == "function") and Untranslated(text) or text
 	end
 
+	local L = SuperBigMap.Localization
+	local mod_options = SuperBigMap.ModOptions
 	opt.properties[#opt.properties + 1] = {
-		name = label("Max Zoom Level"),
+		name = type(L) == "table" and L.T("max_zoom") or label("Max Zoom Level"),
 		id = OPTION_ID,
-		category = "Display",
+		-- Options / Mods / Super Big Map (sbm_mod_options.lua).
+		category = type(mod_options) == "table" and mod_options.PAGE_ID or "SuperBigMap",
 		storage = "session",          -- per-savegame (GameVar g_SessionOptions), NOT global
 		editor = "number",
 		slider = true,
@@ -155,7 +233,7 @@ function ZoomOption.AppendOption()
 		step = StepPercent(),
 		snap_offset = StepPercent(),
 		default = DefaultPercent(),
-		SortKey = 5000,               -- after the stock Display options
+		SortKey = 10,                 -- first on the mod's page, above the scaling checkbox
 		-- Per-save setting: only meaningful inside a game, so hide it with no game loaded
 		-- (the same guard the engine uses for in-game game-rule options).
 		no_edit = function() return not rawget(_G, "Game") end,
@@ -170,6 +248,7 @@ function ZoomOption.AppendOption()
 			return ZoomOption.BuildHelpText(pct)
 		end,
 	}
+	RefreshOptionsObjects(true)
 	return true
 end
 
@@ -220,12 +299,15 @@ end
 function ZoomOption.RestoreVanillaBehavior()
 	local opt = Global("OptionsObject")
 	if type(opt) ~= "table" or type(opt.properties) ~= "table" then return end
+	local removed = false
 	for i = #opt.properties, 1, -1 do
 		local p = opt.properties[i]
 		if type(p) == "table" and p.id == OPTION_ID then
 			table.remove(opt.properties, i)
+			removed = true
 		end
 	end
+	if removed then RefreshOptionsObjects(false) end
 end
 
 -- ---------------------------------------------------------------------------------------
@@ -237,20 +319,22 @@ end
 -- "CreateRolloverWindow" message so it only runs while OUR row's rollover is open.
 -- ---------------------------------------------------------------------------------------
 
--- Is this the rollover control for the Max Zoom Level option row?
-local function IsZoomRolloverControl(control)
+-- The Max Zoom Level row this rollover control belongs to: OPTION_ID (the savegame's) or
+-- ACCOUNT_OPTION_ID (new colonies'), or nil.
+local function ZoomRolloverId(control)
 	if type(control) ~= "table" or type(control.GetContext) ~= "function" then
-		return false
+		return nil
 	end
 	local ok, ctx = pcall(control.GetContext, control)
-	if not ok or type(ctx) ~= "table" then return false end
+	if not ok or type(ctx) ~= "table" then return nil end
 	local pm = ctx.prop_meta
-	return type(pm) == "table" and pm.id == OPTION_ID
+	local id = type(pm) == "table" and pm.id
+	if id == OPTION_ID or id == ACCOUNT_OPTION_ID then return id end
 end
 
 -- The value currently bound to the row (the live drag value, before Apply): read from the
--- row's property object, falling back to the edited OptionsObj, then the saved value.
-local function LiveEditedPercent(control)
+-- row's property object, falling back to the edited OptionsObj, then the stored value.
+local function LiveEditedPercent(control, id)
 	local resolve = Global("ResolvePropObj")
 	local obj
 	if type(resolve) == "function" and type(control.GetContext) == "function" then
@@ -262,14 +346,17 @@ local function LiveEditedPercent(control)
 	end
 	obj = obj or Global("OptionsObj")
 	if obj and type(obj.GetProperty) == "function" then
-		local ok, v = pcall(obj.GetProperty, obj, OPTION_ID)
+		local ok, v = pcall(obj.GetProperty, obj, id)
 		if ok and type(v) == "number" then return v end
 	end
+	if id == ACCOUNT_OPTION_ID then return ZoomOption.AccountPercent() end
 	return ZoomOption.GetPercent()
 end
 
 function ZoomOption.StartRolloverWatcher(win, control)
-	if not Enabled() or not ExpansionSessionActive() or not IsZoomRolloverControl(control) then return end
+	local id = Enabled() and ZoomRolloverId(control)
+	if not id or id == OPTION_ID and not ExpansionSessionActive() then return end
+	local scope = id == ACCOUNT_OPTION_ID and "account" or nil
 	local create_thread = Global("CreateRealTimeThread")
 	local sleep = Global("Sleep")
 	if type(create_thread) ~= "function" or type(sleep) ~= "function" then return end
@@ -280,11 +367,11 @@ function ZoomOption.StartRolloverWatcher(win, control)
 			-- Stop as soon as this rollover is no longer the active one (mouse left the row).
 			if Global("RolloverWin") ~= win or Global("RolloverControl") ~= control then break end
 			if type(win) ~= "table" or win.window_state == "destroying" then break end
-			local pct = LiveEditedPercent(control)
+			local pct = LiveEditedPercent(control, id)
 			if pct ~= last then
 				last = pct
 				if type(control.SetRolloverText) == "function" then
-					pcall(control.SetRolloverText, control, ZoomOption.BuildHelpText(pct))
+					pcall(control.SetRolloverText, control, ZoomOption.BuildHelpText(pct, scope))
 				end
 				if type(update_rollover) == "function" then
 					pcall(update_rollover, win)

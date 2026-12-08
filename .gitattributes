@@ -1,0 +1,2 @@
+# Language tables keep LF line ends on every checkout (tests/compatibility/localization_test.lua).
+Localization/*.csv text eol=lf

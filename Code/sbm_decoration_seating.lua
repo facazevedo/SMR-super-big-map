@@ -294,6 +294,19 @@ function Seating.MaximumVisibleDrop(components,height)
 	return distance<math.huge and math.floor(distance) or nil
 end
 
+-- The record for a map seated without meshes: RockGrounding already seated its rocks during the
+-- stretch from their bounding boxes and engine collision rays.
+local function BoundingBoxReport(map,layer)
+	local stats=map.SuperBigMapRockGroundingStats or {}
+	return {route="bbox",layer=layer,corrected=0,rejected=0,records={},rejections={},kept_in_place=0,kept={},
+		grounded=stats.lowered or 0,grounding_failures=stats.failures or 0,ms=0}
+end
+
+-- False for a map generated on the bounding-box route (Geometry.ChooseSeatingRoute).
+function Seating.MeshRoute(map)
+	return not (type(map)=="table" and map.SuperBigMapSeatingRoute=="bbox")
+end
+
 local function RestoreSurface(row,report)
 	local errors={};local obj=row.obj
 	if row.axis then
@@ -724,6 +737,13 @@ end
 
 function Seating.Run(map,pending_entrances)
 	if SBM.Engine.MapDataEnvironment(map.mapdata)~="Surface" then return nil end
+	if not Seating.MeshRoute(map) then
+		local copy=SBM.TerrainCopy
+		if copy and copy.ReleaseNativeHeightReference then copy.ReleaseNativeHeightReference(map) end
+		local report=BoundingBoxReport(map,"Surface")
+		map.SuperBigMapDecorationSeating=report
+		return report
+	end
 	-- Vanilla-authored compositions are judged against the stretch's native height reference.
 	-- Without it every such rock would silently fall back to full terrain contact.
 	local copy=SBM.TerrainCopy
@@ -862,6 +882,11 @@ end
 
 function Seating.RunUnderground(map)
 	if SBM.Engine.MapDataEnvironment(map.mapdata)~="Underground" then return nil end
+	if not Seating.MeshRoute(map) then
+		local report=BoundingBoxReport(map,"Underground")
+		map.SuperBigMapUndergroundDecorationSeating=report
+		return report
+	end
 	local validator=SBM.DecorationValidation
 	if validator and validator.WithCorrectionEvidence then
 		return validator.WithCorrectionEvidence(map,"Underground",RunUnderground)

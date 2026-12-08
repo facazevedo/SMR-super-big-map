@@ -1,0 +1,320 @@
+#ifndef __SHADING_FH
+#define __SHADING_FH
+
+struct ShadingData {
+#if defined(regAtmosphereParams)
+	float3 planet_pos;
+#endif
+	float3 R;
+	float NoV;
+};
+
+float3 GetPlanetPos(float3 wpos);
+
+ShadingData GetShadingData(FragmentData fragment_data, float3 normal)
+{
+	ShadingData shading;
+#if defined(regAtmosphereParams)
+	shading.planet_pos = GetPlanetPos(fragment_data.wpos);
+#endif
+	shading.R = reflect(fragment_data.view, normal);
+	shading.NoV = -dot(normal, fragment_data.view);
+	return shading;
+}
+
+#if defined(__BINDLESS_FH)
+float2 SampleBrdf(float NoV, float roughness)
+{
+	RESOURCE_TYPE(TEXTURE_2D, FLOAT2_FMT) brdfTexture = GetBindlessUniformResourceRaw< RESOURCE_TYPE(TEXTURE_2D, FLOAT2_FMT) >(BrdfTexture);
+	return tex2D(brdfTexture, float2(NoV, roughness), LinearClampPS);
+}
+#endif // defined(__BINDLESS_FH)
+
+void ComputeIBLSpecular(out float3 specular, MaterialData data, float NoV, float3 RV, float is_exterior);
+void ComputeIBLDiffuse(out float3 diffuse, MaterialData data, float is_exterior);
+
+void ComputeEnvSpecular(out float3 env_specular, MaterialData material_data, float NoV, float3 RV, float is_exterior)
+{
+	ComputeIBLSpecular(env_specular, material_data, NoV, RV, is_exterior);
+	DEBUG(env_specular, env_specular);
+}
+
+void ComputeEnvDiffuse(out float3 env_diffuse, MaterialData material_data, float is_exterior)
+{
+	ComputeIBLDiffuse(env_diffuse, material_data, is_exterior);
+	DEBUG(env_diffuse, env_diffuse);
+}
+
+void ComputeEnvLight(out float3 diffuse, out float3 specular, MaterialData material_data, float NoV, float3 RV, float is_exterior)
+{
+	ComputeEnvSpecular(specular, material_data, NoV, RV, is_exterior);
+	ComputeEnvDiffuse(diffuse, material_data, is_exterior);
+}
+
+void ComputeEnvLight(out float3 diffuse, out float3 specular, MaterialData material_data, float NoV, float3 RV)
+{
+	ComputeEnvLight(diffuse, specular, material_data, NoV, RV, 1.0f);
+}
+
+float3 getDiffuseColor(float3 basecolor, float metallic)
+{
+	return basecolor * ( 1.0 - metallic);
+}
+
+float3 getSpecularColor(float3 basecolor, float metallic)
+{
+	float3 dielectric_f0 = float3(0.04, 0.04, 0.04);
+	return lerp(dielectric_f0, basecolor, metallic);
+}
+
+//Cook-Torrance microfacet specular shading
+// f_s(l, v) = D(h)*F(v,h)*G(l, v, h) / (4*NoL*NoV)
+// actual function params are changed in order to reuse already calculated dots/values
+
+// use GGX / Trowbridge-Reitz, same as Disney and Unreal 4, FB and painter
+float D_GGX(float NoH, float roughness)
+{
+	float alpha = roughness * roughness; // disney reparametrization  
+	float tmp = alpha / max(1e-8,(NoH*NoH*(alpha*alpha-1.0)+1.0));
+	return tmp * tmp / PI;
+}
+
+// Schlick with Smith-like choice of k and Disney reduced "hotness" for analytic light sources only
+// Vis function is the G term divided by 4*NoL*NoV from the microfacet model
+float Vis_SchlickSmith(float NoL, float NoV, float roughness)
+{
+	float alpha = (roughness+1)*0.5;
+	float k = max(alpha*alpha*0.5, 1e-5);
+	float vis_L = 1.0 / ( NoL*( 1.0 - k) +  k ); //  = G1L = G(L,k) / NoL
+	float vis_V = 1.0 / ( NoV*( 1.0 - k) +  k ); //  = G1V = G(V,k) / NoV
+	return vis_L * vis_V / 4.0;  //  = G / (4 * NoL * NoV)
+}
+
+float Vis_SchlickSmith_IS(float NoL, float NoV, float roughness)
+{
+	float k = max(roughness * roughness * 0.5, 1e-5);
+	float vis_L = 1.0 / ( NoL * (1.0 - k) +  k ); //  = G1L = G(L,k) / NoL
+	float vis_V = 1.0 / ( NoV * (1.0 - k) +  k ); //  = G1V = G(V,k) / NoV
+	return vis_L * vis_V / 4.0;  //  = G / (4 * NoL * NoV)
+}
+
+float Vis_SmithJointApprox(float Roughness, float NoV, float NoL)
+{
+	float a = Square(Roughness);
+	float Vis_SmithV = NoL * (NoV * (1 - a) + a);
+	float Vis_SmithL = NoV * (NoL * (1 - a) + a);
+	return 0.5 * rcp(Vis_SmithV + Vis_SmithL);
+}
+
+float3 F_Schlick(float VoH, float3 F0)
+{
+	VoH = saturate(VoH);
+	return F0 + (float3(1.0, 1.0, 1.0) - F0) * pow(1 - VoH, 5);
+
+	// Fresnel Schlick with Spherical Gaussian approximation (UE4)
+	//float sphg = pow(2.0, (-5.55473*VoH - 6.98316) * VoH);
+	//return F0 + (float3(1.0, 1.0, 1.0) - F0) * sphg;	
+}
+
+// PI in denominator is skipped as it is applied to light intensity
+float3 Diffuse_BRDF(float3 diffuse_color)
+{
+	return diffuse_color;
+}
+
+float3 Specular_BRDF(float NoH, float VoH, float NoL, float NoV, float roughness, float3 spec_color)
+{
+	return D_GGX(NoH, roughness) * F_Schlick(VoH, spec_color) * Vis_SchlickSmith(NoL, NoV, roughness);
+}
+
+float radicalInverse_VdC(uint bits) {
+	bits = (bits << 16u) | (bits >> 16u);
+	bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+	bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+	bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+	bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+	return float(bits) * 2.3283064365386963e-10; // / 0x100000000
+}
+
+float2 hammersley2D(uint i, uint N) {
+	return float2(float(i)/float(N), radicalInverse_VdC(i));
+}
+
+float pdfGGX(float NoH, float VoH, float Roughness)
+{
+	return D_GGX(NoH, Roughness) * NoH / (4.0*VoH);
+}
+
+float3 importanceSampleGGX(float2 Xi, float3 Tp, float3 Bp, float3 N, float roughness)
+{
+	float a = roughness*roughness;
+
+	float cosT = sqrt((1.0 - Xi.y) / (1.0 + (a * a - 1.0) * Xi.y));
+	cosT = min(cosT, 1.0f);
+	float sinT = sqrt(1.0-cosT*cosT);
+	float phi = 2.0*PI*Xi.x;
+	return (sinT*cos(phi)) * Tp + (sinT*sin(phi)) * Bp + cosT * N;
+}
+
+float3 importanceSampleDiffuse(float2 Xi, float3 Tp, float3 Bp, float3 N)
+{
+	float r = sqrt(Xi.y);
+	float phi = 2.0*PI*Xi.x;
+	float h = sqrt(max (0.0f ,1.0f - Xi.y ));
+	return  normalize((r * cos( phi )) * Tp + r * sin( phi ) * Bp + h * N);
+}
+
+#define MAX_LOD 10
+#define NUM_SAMPLES uint(64)
+#define INV_LOG2  1.4426950408889634073599246810019
+float computeLOD(float3 Ln, float p)
+{
+	// Computes the inverse of the solid angle of the (differential) pixel in the cube map pointed at by Ln
+	float sinT = sqrt(1.0-Ln.y*Ln.y);
+	return max(0.0, (MAX_LOD-1.5) - 0.5*(log(float(NUM_SAMPLES)) + log( p * sinT )) * INV_LOG2);
+}
+
+float3 getDiffuseIrradiance(float3 dir, float is_exterior)
+{
+	// Before touching the next line read:
+	// http://mantis.haemimontgames.com/view.php?id=184482
+	// https://p.siedev.net/forums/thread/146416/
+	int site = int((1.0f - is_exterior) * SH_NumCoefs);
+
+	float3 irrad = 
+		EnvDiffuseSH[site + SHc1L22].xyz * (dir.x * dir.x - dir.y * dir.y) 
+		+ EnvDiffuseSH[site + SHc3L20].xyz * dir.z * dir.z 
+		+ EnvDiffuseSH[site + SHc4L00_c5L20].xyz
+		+ EnvDiffuseSH[site + SH2c1L2_2].xyz * dir.x * dir.y 
+		+ EnvDiffuseSH[site + SH_2c1L21].xyz * dir.x * dir.z 
+		+ EnvDiffuseSH[site + SH_2c1L2_1].xyz * dir.y * dir.z
+		+ EnvDiffuseSH[site + SH_c2L11].xyz * dir.x 
+		+ EnvDiffuseSH[site + SH_c2L1_1].xyz * dir.y 
+		+ EnvDiffuseSH[site + SHc2L10].xyz * dir.z;
+
+	return max(float3(0.0f, 0.0f, 0.0f), irrad);
+}
+
+void ComputeIBLDiffuse(out float3 env_diffuse, MaterialData material_data, float is_exterior)
+{
+	float3 env_diffuse_irrad = getDiffuseIrradiance(material_data.normal, is_exterior);
+	env_diffuse = material_data.diffuse_color * env_diffuse_irrad;
+	DEBUG(env_diffuse_irrad, env_diffuse_irrad);
+}
+
+#if defined(regEnvSpecular) && defined(regMarkedEnvSpecular)
+DefineTextureCube(PS, EnvSpecular, regEnvSpecular, FLOAT3_FMT);
+DefineTextureCube(PS, MarkedEnvSpecular, regMarkedEnvSpecular, FLOAT3_FMT);
+
+void ComputeIBLSpecular(out float3 env_specular, MaterialData material_data, float NoV, float3 RV, float is_exterior)
+{
+	BRANCH
+	if (is_exterior > 0.5f)
+	{
+		float max_lod = float(tex2DSize(EnvSpecular, 0).z - 1u);
+		env_specular = texCubeLod(EnvSpecular, RV, material_data.roughness * max_lod, TrilinearClampPS).xyz;
+	}else{
+		float max_lod = float(tex2DSize(MarkedEnvSpecular, 0).z - 1u);
+		env_specular = texCubeLod(MarkedEnvSpecular, RV, material_data.roughness * max_lod, TrilinearClampPS).xyz;
+	}
+
+	float2 brdf = SampleBrdf(NoV, material_data.roughness);
+	env_specular = env_specular * (material_data.specular_color * brdf.x + brdf.y);
+	DEBUG(brdf, brdf);
+}
+#endif // defined(regEnvSpecular) && defined(regMarkedEnvSpecular)
+
+#if defined(regEnvMap) && defined(regMarkedEnvMap)
+DefineTextureCube(PS, MarkedEnvMap, regMarkedEnvMap, FLOAT3_FMT);
+DefineTextureCube(PS, EnvMap, regEnvMap, FLOAT3_FMT);
+
+float3 SampleEnvMap(float3 Ln, float lodS, float is_exterior)
+{
+	if (is_exterior > 0.5f)
+		return texCubeLod(EnvMap, Ln, lodS, TrilinearClampPS).xyz;
+	else
+		return texCubeLod(MarkedEnvMap, Ln, lodS, TrilinearClampPS).xyz;
+}
+#endif // defined(regEnvMap) && defined(regMarkedEnvMap)
+
+void ComputeDiskLight(inout float3 diffuse, inout float3 specular, DiskLightParams diskLight, MaterialData data, float3 V, float3 R, float3 lightLuminance, float light_shadow)
+{
+	float3 D = -diskLight.DirWorld.xyz;
+	float  r = sin(diskLight.AngularRadius); // Disk radius
+	float  d = cos(diskLight.AngularRadius); // Distance to disk
+									  // Closest point to a disk ( since the radius is small , this is a good approximation )
+	float DdotR = dot(D, R);
+	float3 S = R - DdotR * D;
+	float3 L = DdotR < d ? normalize(d * D + normalize(S) * r) : R;
+	
+	const float lightDiffuseModifier = diskLight.Modifiers.GetDiffuse() / float(0xFFFFu);
+	const float lightSpecularModifier = diskLight.Modifiers.GetSpecular() / float(0xFFFFu);
+
+	// Diffuse and specular evaluation
+	float3 N = data.normal;
+	float  NdotD = dot(N, D);
+	float illuminance_diffuse = lightDiffuseModifier * light_shadow * saturate(NdotD + data.diffuse_wrap) / Square(1 + data.diffuse_wrap);
+	float illuminance_specular = lightSpecularModifier * light_shadow * saturate(NdotD);
+	
+	float3 H = normalize(V + L);
+	float NoH = saturate(dot(N, H));
+	float VoH = saturate(dot(V, H));
+	float NoL = saturate(dot(N, L));
+	float NoV = saturate(dot(N, V));
+	data.roughness = max(data.roughness, 0.04); // The exact value is up for debate
+	float3 light_diffuse = illuminance_diffuse * lightLuminance * Diffuse_BRDF(data.diffuse_color);
+	float3 light_specular = illuminance_specular * lightLuminance * Specular_BRDF(NoH, VoH, NoL, NoV, data.roughness, data.specular_color);
+
+	light_specular = LimitLuminance(light_specular, diskLight.PeakLuminance);
+
+	specular += light_specular;
+	diffuse  += light_diffuse;
+	DEBUG(sun_specular, light_specular);
+	DEBUG(sun_diffuse, light_diffuse);
+}
+
+float3 GetTransmittance(float3 posOnPlanet, float3 direction, bool intersectPlanet);
+
+void ComputeDiskLight(inout FragmentData fragment_data, DiskLightParams diskLight, MaterialData data, ShadingData shading, float light_shadow)
+{
+	float3 sunLuminance = diskLight.Intensity * UnpackBGRA(diskLight.DiffuseColor).rgb;
+#if defined(regAtmosphereParams)
+	sunLuminance *= GetTransmittance(
+		shading.planet_pos, -diskLight.DirWorld, false
+	);
+#endif // defined(regAtmosphereParams)
+	ComputeDiskLight(fragment_data.diffuse, fragment_data.specular, diskLight, data, -fragment_data.view, shading.R, sunLuminance, light_shadow);
+}
+
+void ComputeDiskLights(inout FragmentData fragment_data, MaterialData material_data, ShadingData shading, float sun_shadow)
+{
+	for (uint l = 0; l < NumSceneLights; ++l) 
+		ComputeDiskLight(fragment_data, SceneLights[l], material_data, shading, l == 0 ? sun_shadow : 1.0);
+}
+
+float computeSpecOcclusion(float NoV, float AO, float roughness)
+{
+	return saturate(pow(abs(NoV + AO), exp2(-16.0f * roughness - 1.0f)) - 1.0f + AO);
+}
+
+float3 StandardShading(float3 N, float3 V, float3 L, MaterialData data, float2 energy_factors)
+{
+	// Standad PBR Shading
+	// Lambert Diffuse
+	float3 light_diffuse = Diffuse_BRDF(data.diffuse_color) / PI;
+
+	// Specular
+	float3 H = normalize(V + L);
+	float NoL = saturate(dot(N, L));
+	float NoV = saturate(abs(dot(N, V)) + 1e-5);
+	float NoH = saturate(dot(N, H));
+	float VoH = saturate(dot(V, H));
+
+	float roughness = data.roughness; // todo min roughness clamp?
+	float3 light_specular = Specular_BRDF(NoH, VoH, NoL, NoV, roughness, data.specular_color);
+	
+	return energy_factors[0] * light_diffuse + energy_factors[1] * light_specular;
+}
+
+#endif // __SHADING_FH
+

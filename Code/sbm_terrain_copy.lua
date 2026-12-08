@@ -88,9 +88,10 @@ local function OptimizationFailure(unit, reason, map)
 				if not (ok_ls and ls) then break end
 				if type(sleep) == "function" then sleep(500) else break end
 			end
-			pcall(create_box, nil, "Super Big Map: map generation failed",
+			local L = SuperBigMap.Localization
+			pcall(create_box, nil, L and L.Text("generation_failed_title") or "Super Big Map: map generation failed",
 				tostring(unit) .. "\n\n" .. tostring(reason)
-					.. "\n\nThis map is not valid. Please start a new game.")
+					.. "\n\n" .. (L and L.Text("map_invalid") or "This map is not valid. Please start a new game."))
 		end)
 	end
 end
@@ -3548,6 +3549,65 @@ local function NewRocketBlendEdgeGuard(width, height, core, outer, transition, c
 end
 -- ROCKET_BLEND_EDGE_GUARD_END
 
+-- Independent X, Y, Z scaling keeps each original decoration at its stretched pose: the same place and
+-- the same height above the ground, scaled from vanilla, with no later re-seating. The outer resource
+-- pass reshapes ground after that pose was set (resource access sites and landing pads), so carry each
+-- original decoration in the reshaped regions with its ground: capture the ground under it before the
+-- new heights are installed, and afterwards move it up or down by the change. Terrain-following
+-- objects (no explicit Z) already move with the ground. Regions are height-grid cells. Returns nil when
+-- this colony re-seats its decorations instead (uniform scaling).
+local function CaptureDecorationGround(map, regions, terrain_api, tile)
+	if not map.SuperBigMapRetainNativeDecorationPositions or type(regions) ~= "table" or #regions == 0 then
+		return nil
+	end
+	local box_fn = Global("box")
+	local get_height = type(terrain_api) == "table" and terrain_api.GetHeight or nil
+	if type(box_fn) ~= "function" or type(get_height) ~= "function" or type(map.MapForEach) ~= "function"
+		or type(tile) ~= "number" or tile <= 0 then
+		return nil
+	end
+	local candidates, seen = {}, {}
+	for _, region in ipairs(regions) do
+		local area = box_fn(region.x0 * tile - tile, region.y0 * tile - tile,
+			region.x1 * tile + tile, region.y1 * tile + tile)
+		pcall(map.MapForEach, map, area, "CObject", function(obj)
+			if not seen[obj] then
+				seen[obj] = true
+				candidates[#candidates + 1] = obj
+			end
+		end)
+	end
+	local records = {}
+	for _, obj in ipairs(candidates) do
+		if obj.SuperBigMapDecorEnginePass ~= true and ObjectScalesWithTerrain(obj)
+			and type(obj.IsValidZ) == "function" and SafeCall(obj.IsValidZ, obj) == true then
+			local pos = ObjectPosition(obj)
+			local x, y = PointXY(pos)
+			local ok_h, h = pcall(get_height, map, x, y)
+			if type(x) == "number" and ok_h and type(h) == "number" then
+				records[#records + 1] = {obj = obj, x = x, y = y, z = pos:z(), ground = h}
+			end
+		end
+	end
+	return records
+end
+
+local function CarryDecorationsWithGround(map, records, terrain_api)
+	local carried, failures = 0, 0
+	local point_fn, is_valid = Global("point"), Global("IsValid")
+	for _, record in ipairs(records or {}) do
+		local obj = record.obj
+		if type(is_valid) ~= "function" or SafeCall(is_valid, obj) == true then
+			local ok_h, h = pcall(terrain_api.GetHeight, map, record.x, record.y)
+			if ok_h and type(h) == "number" and h ~= record.ground then
+				local ok_set = pcall(obj.SetPos, obj, point_fn(record.x, record.y, record.z + (h - record.ground)))
+				if ok_set then carried = carried + 1 else failures = failures + 1 end
+			end
+		end
+	end
+	return carried, failures
+end
+
 local function PrepareOuterResourceTerrain(map)
 	local math, type, ipairs, pairs, table = math, type, ipairs, pairs, table
 	if not cfg_bool("PREPARE_OUTER_RESOURCE_TERRAIN", true) then
@@ -5123,8 +5183,13 @@ local dx, dy = x - patch.cx, y - patch.cy
 		OptimizationFailure("outer resource terrain native raster", tostring(apply_error), map)
 	end
 	local set_ok, set_error = false, "no terrain changes"
+	local decorations_carried, carry_failures = 0, 0
 	if ok_apply and modified_cells > 0 then
+		local ground = CaptureDecorationGround(map, dirty_height_regions, terrain_api, height_tile)
 		set_ok, set_error = pcall(terrain_api.SetHeightGrid, map, grid)
+		if set_ok and ground then
+			decorations_carried, carry_failures = CarryDecorationsWithGround(map, ground, terrain_api)
+		end
 	elseif ok_apply then
 		set_ok = true
 	end
@@ -5150,6 +5215,8 @@ local dx, dy = x - patch.cx, y - patch.cy
 		native_raster_cells = native_raster_cells,
 		native_mask_samples = native_mask_samples,
 		native_sample_step = native_sample_step,
+		decorations_carried_with_ground = decorations_carried,
+		decoration_carry_failures = carry_failures,
 		dirty_region_certificate_version = 1,
 		dirty_height_regions = dirty_height_regions,
 		dirty_region_count = #dirty_height_regions,
@@ -6847,7 +6914,8 @@ local function AnnotateDecorRelief(map, terrain_source_map)
 	local relief_terrain_available = type(terrain_api) == "table"
 		and type(terrain_api.GetHeight) == "function"
 	local relief_terrain_map = terrain_source_map or map
-	local grounding = SuperBigMap.RockGrounding
+	local axes = SuperBigMap.AxisScale
+	local grounding = not (axes and axes.IndependentDecorationsEnabled()) and SuperBigMap.RockGrounding
 	if grounding and grounding.BeginCapture(map, relief_terrain_map)==false then grounding=nil end
 	local validation = SuperBigMap.DecorationValidation
 	-- Avoid dispatching a disabled diagnostic for every source decoration. The
@@ -7331,6 +7399,23 @@ end
 -- cosmetic-decoration loop. Transform them explicitly while their vanilla source coordinates are
 -- still captured, updating GridObject registration around each move so every expanded visual wall
 -- and gameplay footprint continues to describe the same obstruction.
+-- Census of the original decorations the stretch places, per source entity (map field
+-- SuperBigMapStretchDecorCensus, created by ScaleDecorationsToFull): every one of them must still be on
+-- the expanded map afterwards (checked by the live regression suite). Plain counts; the entity is read
+-- before any per-axis variant replaces it. Objects without an entity are not visible decorations.
+local function DecorCensusEntity(obj)
+	if not obj or type(obj.GetEntity) ~= "function" then return nil end
+	local ok, entity = pcall(obj.GetEntity, obj)
+	if ok and type(entity) == "string" and entity ~= "" then return entity end
+end
+
+local function DecorCensusAdd(census, entity, placed)
+	if not census or not entity then return end
+	local key = placed and "placed" or "inputs"
+	census[key][entity] = (census[key][entity] or 0) + 1
+	census[key .. "_total"] = (census[key .. "_total"] or 0) + 1
+end
+
 local function ScaleCapturedCaveInsToFull(map, scale_x, scale_y, full_tw, full_th, sw_tiles, sh_tiles)
 	local capture = cave_in_transform_capture_by_map[map]
 	local stats = {
@@ -7368,7 +7453,7 @@ local function ScaleCapturedCaveInsToFull(map, scale_x, scale_y, full_tw, full_t
 	end
 
 	local is_valid = Global("IsValid")
-	local MAX_SCALE = 500
+	local MAX_SCALE = Engine.MaxObjectScale()
 	for _, record in ipairs(capture.list) do
 		if record.class == "CaveInRubble" then
 			stats.cave_in_rubble = stats.cave_in_rubble + 1
@@ -7378,9 +7463,12 @@ local function ScaleCapturedCaveInsToFull(map, scale_x, scale_y, full_tw, full_t
 		local obj = record.object_ref
 		local live = obj ~= nil
 			and (type(is_valid) ~= "function" or SafeCall(is_valid, obj) == true)
+		local census = map.SuperBigMapStretchDecorCensus
 		if not live then
 			stats.missing_objects = stats.missing_objects + 1
 		else
+			local census_entity = DecorCensusEntity(obj)
+			DecorCensusAdd(census, census_entity, false)
 			local source = record.source or {}
 			local source_x, source_y = tonumber(source.x), tonumber(source.y)
 			local old_scale = tonumber(record.source_scale)
@@ -7472,6 +7560,7 @@ local function ScaleCapturedCaveInsToFull(map, scale_x, scale_y, full_tw, full_t
 				stats.first_error = stats.first_error or (tostring(record.class)
 					.. " " .. tostring(record.object) .. ": " .. tostring(transform_err))
 			else
+				DecorCensusAdd(census, census_entity, true)
 				stats.transformed = stats.transformed + 1
 				stats.source_shape_hexes = stats.source_shape_hexes
 					+ (tonumber(record.source_shape_hexes) or 0)
@@ -7516,7 +7605,7 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 		full_th = (type(mapdata) == "table" and type(mapdata.Height) == "number") and mapdata.Height or full_tw
 	end
 	if type(sw_tiles) ~= "number" or type(sh_tiles) ~= "number" or sw_tiles <= 0 or sh_tiles <= 0
-		or type(full_tw) ~= "number" or type(full_th) ~= "number" or full_tw <= sw_tiles then
+		or type(full_tw) ~= "number" or type(full_th) ~= "number" or (full_tw <= sw_tiles and full_th <= sh_tiles) then
 		return 0
 	end
 	-- Terrain was stretched UP by full/source; decorations move the same way AND grow by that factor
@@ -7539,8 +7628,9 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 		pcall(map.MapForEach, map, src_box, "CObject", function(o) objs[#objs + 1] = o end)
 	end
 
-	local MAX_SCALE = 500 -- engine object-scale ceiling (percent)
+	local MAX_SCALE = Engine.MaxObjectScale() -- engine object-scale ceiling (percent)
 	local full_wu = full_tw * hts
+	local full_hu = full_th * hts
 	local moved = 0
 	local relief_placed = 0
 	local terrain_snapped = 0
@@ -7594,6 +7684,9 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 	local pass_batch = type(map.SuspendPassEdits) == "function" and type(map.ResumePassEdits) == "function"
 	local owns_pass_batch = pass_batch and pass_edits_already_suspended ~= true
 	if owns_pass_batch then pcall(map.SuspendPassEdits, map, "SuperBigMapStretchDecor") end
+	-- Census of the originals placed here and by the dedicated rubble-wall transform below.
+	local census = {inputs = {}, placed = {}, inputs_total = 0, placed_total = 0}
+	map.SuperBigMapStretchDecorCensus = census
 	local cave_ok, cave_stats = ScaleCapturedCaveInsToFull(
 		map, scale_x, scale_y, full_tw, full_th, sw_tiles, sh_tiles)
 	if cave_ok ~= true then
@@ -7611,6 +7704,11 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 		and type(map.SuperBigMapZScaleDiv) == "number"
 		and map.SuperBigMapZScaleDiv > 0)
 		and ((map.SuperBigMapZScaleMul + 0.0) / map.SuperBigMapZScaleDiv) or scale_x
+	local axis_scale = SuperBigMap.AxisScale
+	map.SuperBigMapRetainNativeDecorationPositions = axis_scale and axis_scale.IndependentDecorationsEnabled() or false
+	local stretch = axis_scale and axis_scale.MapStretch(map, scale_x, scale_y)
+	map.SuperBigMapDecorationAxisStretch = stretch
+	if stretch then z_scale = stretch.z end
 	local audit_post_count = 0
 	for _, obj in ipairs(objs) do
 		if not obj then
@@ -7621,6 +7719,8 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 		elseif not preclassified and ShouldSkipObject(obj) then
 		elseif not preclassified and IsImportantSectorObject(obj) then
 		else
+			local census_entity = ObjectScalesWithTerrain(obj) and DecorCensusEntity(obj) or nil
+			DecorCensusAdd(census, census_entity, false)
 			pcall(function()
 				-- Passage bootstrap can create a committed final-domain passage before this pass.
 				-- Its attached indicator decal already follows that final parent, so transforming
@@ -7676,6 +7776,7 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 					local ok_set = pcall(obj.SetPos, obj, np)
 					if not ok_set then setpos_failures = setpos_failures + 1 end
 					moved = moved + 1
+					if ok_set then DecorCensusAdd(census, census_entity, true) end
 				end
 				if audit_on then
 					audit_post_count = audit_post_count + 1
@@ -7734,18 +7835,22 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 				-- (scan radius, hex footprint, prefab placement footprint, sound/particle
 				-- reach), so it keeps its vanilla scale, exactly as ScaleMarkersToFull already
 				-- does for the markers it owns. See ObjectClone.ClassScalesWithTerrain.
+				local source_scale, independent
 				if type(obj.GetScale) == "function" and type(obj.SetScale) == "function"
 					and ObjectScalesWithTerrain(obj) then
 					local s = type(obj.SuperBigMapNativeSourceScale) == "number"
 						and obj.SuperBigMapNativeSourceScale or SafeCall(obj.GetScale, obj)
 					if type(s) == "number" and s > 0 then
-						local ns = math.floor(s * scale_x + 0.5)
-						if ns > MAX_SCALE then ns = MAX_SCALE elseif ns < 1 then ns = 1 end
-						SafeCall(obj.SetScale, obj, ns)
+						source_scale = s
+						if stretch then
+							independent = axis_scale.ScaleGenerated(map, obj, s, scale_x, stretch)
+						else
+							SafeCall(obj.SetScale, obj, math.min(MAX_SCALE, math.max(1, math.floor(s * scale_x + 0.5))))
+						end
 					end
 				end
 				-- Recover decorative rock support before the existing authoritative passability rebuild.
-				local grounding = SuperBigMap.RockGrounding
+				local grounding = not map.SuperBigMapRetainNativeDecorationPositions and SuperBigMap.RockGrounding
 				if grounding then
 					local ground_ok, lowered, ground_err = pcall(grounding.Apply, map, obj, z_scale, scale_x)
 					if not ground_ok or lowered == nil then
@@ -7757,12 +7862,13 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 					local jx = rand_fn(2 * TOPUP_JITTER + 1) - TOPUP_JITTER
 					local jy = rand_fn(2 * TOPUP_JITTER + 1) - TOPUP_JITTER
 					local cx = math.max(0, math.min(full_wu - 1, nx + jx))
-					local cy = math.max(0, math.min(full_wu - 1, ny + jy))
+					local cy = math.max(0, math.min(full_hu - 1, ny + jy))
 					-- obj is already AT np, so the clone offset is just the jitter (clamped).
 					local clone = CloneObjectAtOffset(
 						map, obj, point_fn(cx - nx, cy - ny), true)
 					if clone then
 						topup_clones = topup_clones + 1
+						if map.SuperBigMapRetainNativeDecorationPositions then clone.SuperBigMapDecorEnginePass = true end
 						-- Snap the clone onto the surface at its jittered spot.
 						local cp = point_fn(cx, cy)
 						if type(cp.SetTerrainZ) == "function" then
@@ -7770,6 +7876,9 @@ local function ScaleDecorationsToFull(map, pass_edits_already_suspended)
 							if ok_cz and cpz then cp = cpz end
 						end
 						if type(clone.SetPos) == "function" then pcall(clone.SetPos, clone, cp) end
+						if stretch and source_scale then
+							axis_scale.ScaleTopUpClone(clone, obj, source_scale, stretch, independent)
+						end
 						if audit_on then
 							local clone_pos = ObjectPosition(clone)
 							local clone_snapshot = clone_pos

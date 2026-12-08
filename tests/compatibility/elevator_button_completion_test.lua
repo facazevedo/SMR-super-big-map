@@ -98,4 +98,73 @@ sbm.Config.PLACE_ELEVATOR_BUTTON_ENABLED = false
 handle(c, "Elevator")
 step(real_tasks); step(game_tasks)
 check(ordinary_calls() == 0, "disabled inspection aid must never complete construction")
+surface.mapdata, underground.mapdata = {Environment="Surface"}, {Environment="Underground"}
+sbm.Engine.MapDataEnvironment = function(data) return data.Environment end
+sbm.Config.PLACE_ELEVATOR_BUTTON_ENABLED = true
+local windows = {}
+globals.terminal = {desktop={ResolveId=function(_, id) return windows[id] end}}
+globals.box = function(...) return {...} end
+globals.XTextButton = {new=function(_, properties)
+  check(not windows[properties.Id], "duplicate gameplay control")
+  windows[properties.Id]=properties
+  function properties:SetVisible(visible) self.visible=visible end
+  return properties
+end}
+local mode, template
+globals.GetInGameInterface = function() return {SetMode=function(_, which, options)
+  mode,template=which,options.template
+end} end
+local controls = sbm.PlaceElevatorButton
+check(controls.Show() and windows.SBMPlaceElevator.visible, "expanded surface must show Place Elevator")
+check(not windows.SBMSwitchToUnderground and not windows.SBMRevealSurfaceSectors
+  and not windows.SBMRevealUndergroundAll, "disabled controls were created")
+sbm.Config.MAP_REVEAL_BUTTONS_ENABLED=true
+local function revealsVisible()
+  return windows.SBMRevealSurfaceSectors.visible and windows.SBMRevealUndergroundAll.visible
+end
+check(controls.Show() and revealsVisible() and not windows.SBMSwitchToUnderground,
+  "expanded surface must offer both reveal actions without the map switch")
+globals.MainMap, globals.UndergroundMap = surface, underground
+surface.slot, underground.slot = 1, 2
+globals.ChangeCurrentMapSlot = function(slot)
+  globals.CurrentMap = slot == underground.slot and underground or surface
+end
+local sector = {status="unexplored", Scan=function(self, status) self.status=status end}
+surface.City = {MapSectors={{sector}}}
+underground.SuperBigMapUndergroundStretchDone = true
+globals.hr = {EnableDarknessReveal=1}
+sbm.DepositRules = {RevealAllUndergroundEnrichmentsForTesting=function(map, force)
+  check(map==underground and force==true, "reveal underground enrichments on the target layer")
+  return true, {}
+end}
+check(sector.status=="unexplored" and globals.hr.EnableDarknessReveal==1 and #real_tasks==0,
+  "showing controls must not automatically reveal either map")
+windows.SBMRevealUndergroundAll.OnPress()
+step(real_tasks)
+check(globals.CurrentMap==underground and globals.hr.EnableDarknessReveal==0, "underground button switches and reveals")
+windows.SBMRevealSurfaceSectors.OnPress()
+step(real_tasks)
+check(globals.CurrentMap==surface and sector.status=="deep scanned", "surface button switches back and deep scans")
+windows.SBMPlaceElevator.OnPress()
+check(mode=="construction" and template=="Elevator", "button must open native elevator placement")
+globals.CurrentMap=underground
+check(controls.Show() and revealsVisible() and windows.SBMPlaceElevator.visible and not windows.SBMSwitchToUnderground,
+  "expanded underground must offer both reveals and Place Elevator")
+sbm.Config.MAP_REVEAL_BUTTONS_ENABLED=false
+sbm.Config.MAP_INSPECTION_BUTTONS_ENABLED=true
+check(controls.Show() and windows.SBMRevealSurfaceSectors.visible and windows.SBMRevealUndergroundAll.visible
+  and windows.SBMSwitchToUnderground.visible, "inspection controls can be enabled separately")
+sbm.Config.MAP_INSPECTION_BUTTONS_ENABLED=false
+check(controls.Show() and not windows.SBMRevealSurfaceSectors.visible and not windows.SBMRevealUndergroundAll.visible
+  and not windows.SBMSwitchToUnderground.visible and windows.SBMPlaceElevator.visible, "hide only inspection controls")
+sbm.Config.MAP_REVEAL_BUTTONS_ENABLED=true
+globals.CurrentMap={mapdata=surface.mapdata}
+controls.Show()
+check(not windows.SBMPlaceElevator.visible and not windows.SBMRevealSurfaceSectors.visible and not windows.SBMRevealUndergroundAll.visible,
+  "vanilla map must hide all three controls")
+globals.CurrentMap=surface
+globals.IsModEditorMap=function() return true end
+controls.Show()
+check(not windows.SBMPlaceElevator.visible and not windows.SBMRevealSurfaceSectors.visible and not windows.SBMRevealUndergroundAll.visible,
+  "editor map must hide all three controls")
 print("elevator button completion: " .. checks .. " checks passed")
