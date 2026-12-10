@@ -82,7 +82,7 @@ return PlaceObj('ModDef', {
 	'saved', 1791987190,
 	'code_hash', 6874932590822874242,
 	'pdx_id', 146312,
-	'pdx_version', "24",
+	'pdx_version', "25",
 	'steam_id', "3759751183",
 	'TagGameplay', true,
 })
