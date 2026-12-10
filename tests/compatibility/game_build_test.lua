@@ -6,6 +6,8 @@ local function check(ok, message) assert(ok, message); checks = checks + 1 end
 
 local NDA = { lua = 411442, assets = 35150 }
 local LEGACY = { lua = 405907, assets = 33225 }
+-- Steam's "1.1.1" branch: a later 1.1.x Lua revision on the same assets (the player's save, 2026-12-10).
+local STEAM_111 = { lua = 406343, assets = 33225 }
 
 -- The NDA sandbox hands mods Platform as a read-only proxy, not the engine table.
 local function read_only(t)
@@ -134,12 +136,13 @@ local function full(build, retail, release, ged)
 		end,
 		MountsByLabel = function(label) return labels[label] or 0 end,
 	}
-	local globals = { ResourceManager = resources(build == LEGACY),
+	local on_111 = build.assets == LEGACY.assets
+	local globals = { ResourceManager = resources(on_111),
 		g_ConsoleFENV = { ResourceManager = resources(true) } }
 	if retail then globals.g_ConsoleFENV = false end
 	if release then globals.g_ConsoleFENV = { ResourceManager = resources(false) } end
-	if build == LEGACY then
-		-- 405907 resolves sandbox-hidden engine functions through FuncResolver.
+	if on_111 then
+		-- 1.1.x resolves sandbox-hidden engine functions through FuncResolver.
 		globals.FuncResolver = function(name) return function() return hidden[name] end end
 	else
 		-- The NDA FuncResolver refuses hidden globals; recover the engine environment
@@ -222,11 +225,41 @@ do
 		and mounts[2].source == "Mod/SuperBigMap/ShaderCache/"
 		and mounts[1].flags:find("seethrough", 1, true), "legacy mounts its overlay with MountFolder")
 
+	-- 1.1.1.406343 (Steam's "1.1.1" branch) takes the same 1.1.1 route and payload, never the v1.2 one.
+	sbm, mounts = full(STEAM_111)
+	s = sbm.GameBuild.Status()
+	check(s.id == "legacy_1_1" and s.known and s.lua == 406343 and s.shader_route == "direct" and s.darkness_active,
+		"406343 status: " .. tostring(s.id) .. " " .. tostring(s.shader_route) .. " " .. tostring(s.shader_reason))
+	check(#mounts == 2 and mounts[1].source == "Mod/SuperBigMap/Shaders/"
+		and mounts[2].source == "Mod/SuperBigMap/ShaderCache/"
+		and mounts[1].flags:find("seethrough", 1, true), "406343 mounts the 1.1.1 overlay with MountFolder")
+	check(tostring(s.label):find("Lua 406343", 1, true), "406343 is labelled with its own revision: " .. tostring(s.label))
+
 	sbm, mounts = full({ lua = 420000, assets = 36000 })
 	s = sbm.GameBuild.Status()
 	check(s.id == "unknown" and #mounts == 0 and not s.darkness_active
 		and tostring(s.shader_reason):find("no shader payload", 1, true),
 		"an unknown build keeps vanilla darkness and mounts nothing")
+end
+
+-- 5a. The 1.1.1 payload follows its assets: never on the current game, never on other assets.
+do
+	for _, case in ipairs({
+		{ lua = 406343, assets = 33225, id = "legacy_1_1" }, { lua = 411441, assets = 33225, id = "legacy_1_1" },
+		{ lua = 406343, assets = 33226, id = "unknown" }, { lua = 405906, assets = 33225, id = "unknown" },
+		{ lua = 411442, assets = 33225, id = "unknown" }, { lua = 411514, assets = 35171, id = "unknown" },
+		{ lua = 411442, assets = 35150, id = "nda_server" },
+	}) do
+		local sbm, _, _, load = new_env(case)
+		load("Code/sbm_game_build.lua")
+		local b = sbm.GameBuild.Detect()
+		check(b.id == case.id, ("Lua %d assets %d -> %s (got %s)"):format(case.lua, case.assets, case.id, tostring(b.id)))
+		local ok, payload = sbm.GameBuild.ShaderPayload()
+		if case.id == "legacy_1_1" then
+			check(ok and payload.shaders == "Shaders" and payload.cache == "ShaderCache" and not payload.editor,
+				"1.1.x on assets 33225 gets the 1.1.1 payload, not the v1.2 one")
+		end
+	end
 end
 
 -- 5b. The 1.1.x family (Steam's "1.1.1" branch: 405907, 406343) versus the current game.

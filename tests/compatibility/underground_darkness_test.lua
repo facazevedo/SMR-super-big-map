@@ -298,7 +298,13 @@ local function refused(opts, needle, message)
 end
 refused({ exists = function(p) return not p:find("ApplyReflections", 1, true) end }, "ApplyReflections.fx", "missing source")
 refused({ no_resolver = true }, "MountFolder unavailable", "no resolver")
-refused({ lua_revision = 405908 }, "no shader payload for game build", "other Lua build")
+refused({ lua_revision = 405906 }, "no shader payload for game build", "Lua before 1.1.1")
+refused({ lua_revision = 411442 }, "no shader payload for game build", "current-game Lua on the 1.1.1 assets")
+do
+	-- A later 1.1.x revision on the same assets (Steam's "1.1.1" branch, 406343) mounts the 1.1.1 payload.
+	local s, c = load_module({ enabled = true, mod_path = "M/", exists = all_present, lua_revision = 406343 })
+	check(s.UndergroundDarkness.Mounted() and #c.mounts == 2, "1.1.1.406343 mounts the 1.1.1 payload")
+end
 refused({ assets_revision = 1 }, "no shader payload for game build", "other assets build")
 refused({ lua_revision = 411443, assets_revision = 35150 }, "no shader payload for game build", "unknown update")
 refused({ platform = { pc = false, xbox = true } }, "not the PC build", "console")

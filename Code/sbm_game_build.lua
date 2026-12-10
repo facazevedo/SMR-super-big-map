@@ -3,13 +3,16 @@
 -- One mod package runs on two validated builds:
 --   * nda_server  Steam app 3215050 branch nda_server, build 26787813 (Lua 411442, assets 35150).
 --                 Its mod sandbox hides MountFolder and ResourceManager.LoadToolResource.
---   * legacy_1_1  Surviving Mars Relaunched 1.1.1.405907 (Lua 405907, assets 33225), such as the
---                 standalone install under C:\Games.
+--   * legacy_1_1  Surviving Mars Relaunched 1.1.1 (assets 33225): 1.1.1.405907, such as the
+--                 standalone install under C:\Games, and later 1.1.x revisions with the same assets,
+--                 such as 1.1.1.406343 on Steam's "1.1.1" branch.
 -- The running build is identified by the engine's LuaRevision and AssetsRevision, never by a
 -- player setting. A build-specific asset (the shader sources and compiled-shader cache) is used
--- only on the exact build it was produced for. Everything else is decided by what the running
--- sandbox actually exposes, so an unknown build gets whatever its capabilities support and keeps
--- vanilla darkness.
+-- only on the assets it was produced for: the 1.1.1 payload overlays the game's own 33225 shader
+-- sources and its cache entries are keyed by shader name and defines, so it holds for every 1.1.x
+-- Lua revision on those assets (lua_min..lua_max), never for the current game. Everything else is
+-- decided by what the running sandbox actually exposes, so an unknown build gets whatever its
+-- capabilities support and keeps vanilla darkness.
 
 local SuperBigMap = rawget(_G, "SuperBigMap")
 if type(SuperBigMap) ~= "table" then
@@ -31,7 +34,7 @@ GameBuild.PROFILES = {
 		shaders = "ShadersNda", cache = "ShaderCacheNda", shader_mount = "mod_editor",
 	},
 	{
-		id = "legacy_1_1", lua = 405907, assets = 33225,
+		id = "legacy_1_1", lua = 405907, assets = 33225, lua_min = 405907, lua_max = 411441,
 		label = "1.1.1.405907 (Lua 405907, assets 33225)",
 		shaders = "Shaders", cache = "ShaderCache", shader_mount = "func_resolver",
 	},
@@ -54,8 +57,15 @@ function GameBuild.Detect()
 		debug_executable = DebugExecutable(),
 	}
 	for _, profile in ipairs(GameBuild.PROFILES) do
-		if profile.lua == lua and profile.assets == assets then
+		local lua_matches = profile.lua == lua
+			or type(lua) == "number" and type(profile.lua_min) == "number" and type(profile.lua_max) == "number"
+				and lua >= profile.lua_min and lua <= profile.lua_max
+		if lua_matches and profile.assets == assets then
 			for key, value in pairs(profile) do result[key] = value end
+			if profile.lua ~= lua then
+				result.label = "1.1.x (Lua " .. tostring(lua) .. ", assets " .. tostring(assets) .. ")"
+			end
+			result.lua = lua
 			result.known = true
 			break
 		end
