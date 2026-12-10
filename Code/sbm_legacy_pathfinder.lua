@@ -668,8 +668,49 @@ end
 -- (2026-10-02 "XL map Stutter save": "l_ConnectivityProcessResume: pConnectivity" on both
 -- maps). PersistPostLoad runs once the saved maps, and their persisted legacy flag, exist and
 -- before Msg("LoadGame"), so install there whenever a loaded map uses the legacy pathfinder.
+--
+-- A save whose colony was expanded before this flag existed (or by a release that never set it)
+-- restores SuperBigMapLegacyPathfinder=false for its 8192 terrain. A load builds its maps natively
+-- (EngineChangeMap above never sees it), and the native allocator leaves such a terrain without
+-- connectivity, so vanilla's OnMsg.LoadGame ConnectivityResume logs "l_ConnectivityProcessResume:
+-- pConnectivity" and the game flags Super Big Map (2026-12-10, a Sol 743 colony saved with 1212
+-- on 1.1.1.406343). On the 1.1.x family only, flag such a map by the same size rule as above,
+-- read from the loaded terrain: a surface's mapdata can still hold the preset's 6144 here, before
+-- SyncMapDataToGrids republishes the real size.
+local function NeedsLegacyPathfinder(map)
+	local data = map and map.mapdata
+	if type(data) ~= "table" or not data.GameLogic then return false end
+	local width, height = data.Width or 0, data.Height or 0
+	local terrain_api = rawget(_G, "terrain") or _G.terrain
+	if type(terrain_api) == "table" and type(terrain_api.HeightMapSize) == "function" then
+		local ok, w, h = pcall(terrain_api.HeightMapSize, map)
+		if ok and type(w) == "number" then
+			width, height = math.max(width, w), math.max(height, type(h) == "number" and h or w)
+		end
+	end
+	return width >= 8192 and height >= 8192
+end
+
+function Legacy.RepairLoadedFlags()
+	local game_build = SBM.GameBuild
+	if not (game_build and type(game_build.IsLegacyFamily) == "function" and game_build.IsLegacyFamily()) then
+		return 0
+	end
+	local repaired = 0
+	for _, map in ipairs(LoadedMaps or {}) do
+		if map.SuperBigMapLegacyPathfinder ~= true and NeedsLegacyPathfinder(map) then
+			map.SuperBigMapLegacyPathfinder = true
+			repaired = repaired + 1
+			local diagnostic = SBM.Diagnostics and SBM.Diagnostics.Compatibility
+			if diagnostic then diagnostic("legacy pathfinder flag restored on load", {slot = map.slot}) end
+		end
+	end
+	return repaired
+end
+
 if SBM.Engine and SBM.Engine.ChainOnMsg then
 	SBM.Engine.ChainOnMsg("PersistPostLoad", function()
+		Legacy.RepairLoadedFlags()
 		for _, map in ipairs(LoadedMaps or {}) do
 			if Legacy.IsMap(map) then
 				Legacy.ApplyModBehavior()

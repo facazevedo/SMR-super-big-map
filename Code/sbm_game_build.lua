@@ -70,6 +70,16 @@ function GameBuild.Id()
 	return GameBuild.Detect().id
 end
 
+-- The 1.1.x family that players keep on Steam's "1.1.1" branch (1.1.1.405907 and later 1.1.1
+-- revisions such as 406343), as opposed to the current game (Lua 411442 and later). Load-time
+-- repairs for saves of that family run only here, so the current game keeps its own behavior.
+GameBuild.CURRENT_GAME_FIRST_LUA = 411442
+
+function GameBuild.IsLegacyFamily()
+	local lua = Global("LuaRevision")
+	return type(lua) == "number" and lua < GameBuild.CURRENT_GAME_FIRST_LUA
+end
+
 -- The shader/cache payload for the running build, or false and the reason.
 function GameBuild.ShaderPayload()
 	local build = GameBuild.Detect()

@@ -64,8 +64,10 @@ class ReleaseGame(Game):
             import steam_install  # noqa: E402
             installed = steam_install.find_build()
             exe = installed.exe.with_name("Mars.exe")
-            if installed.branch != "nda_server" or not exe.is_file():
-                raise GameError("Steam must have the nda_server release executable installed")
+            # The current game shipped on Steam's public branch (2026-12-09); nda_server preceded it.
+            if installed.branch not in ("public", "nda_server") or not exe.is_file():
+                raise GameError("Steam must have the current game's release executable installed "
+                                f"(branch {installed.branch!r})")
             hook.write_text(hook_text(self.dir, loader=self.harness / "lua" / "boot_mod_projects.lua"),
                             encoding="utf-8")
             env = instances.boot_env(os.environ, guard_path=cli.MODS_GUARD_LUA, projects=projects,

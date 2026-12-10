@@ -229,6 +229,23 @@ do
 		"an unknown build keeps vanilla darkness and mounts nothing")
 end
 
+-- 5b. The 1.1.x family (Steam's "1.1.1" branch: 405907, 406343) versus the current game.
+do
+	for _, case in ipairs({
+		{ lua = 405907, assets = 33225, legacy = true }, { lua = 406343, assets = 33225, legacy = true },
+		{ lua = 411442, assets = 35150, legacy = false }, { lua = 411514, assets = 35171, legacy = false },
+	}) do
+		local sbm, _, _, load = new_env(case)
+		load("Code/sbm_game_build.lua")
+		check(sbm.GameBuild.IsLegacyFamily() == case.legacy,
+			"Lua " .. case.lua .. (case.legacy and " is" or " is not") .. " the 1.1.x family")
+	end
+	local sbm, globals, _, load = new_env(LEGACY)
+	load("Code/sbm_game_build.lua")
+	globals.LuaRevision = nil
+	check(sbm.GameBuild.IsLegacyFamily() == false, "an unreadable revision is not treated as 1.1.x")
+end
+
 -- 6. Registration: the detector loads after the engine helpers and before every consumer.
 local f = assert(io.open("metadata.lua", "rb")); local metadata = f:read("*a"); f:close()
 local function pos(name) return assert(metadata:find(name, 1, true), name .. " missing from metadata") end

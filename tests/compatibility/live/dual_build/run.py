@@ -125,7 +125,9 @@ class Runner:
     @contextlib.contextmanager
     def session(self, entry, name, mods=BASE_MODS, allowed_errors=None):
         """One game: started and boot-checked; on exit stopped and its log checked for Lua errors."""
-        specs = ([self.mod] if "SuperBigMap" in mods else []) + [TCL] + (PHOBOS_SPECS if "Fobos" in mods else [])
+        # A packed Workshop download has no metadata.lua to read the id from: name it.
+        mod_spec = self.mod if (self.mod / "metadata.lua").is_file() else f"SuperBigMap={self.mod}"
+        specs = ([mod_spec] if "SuperBigMap" in mods else []) + [TCL] + (PHOBOS_SPECS if "Fobos" in mods else [])
         instance = f"sbm-dual-{self.build}-{name}".replace(":", "-").replace(" ", "-").lower()
         game = (ReleaseGame if self.release else Game)(self.harness, self.build, instance, specs,
                                                         self.out / "work", self.log)
@@ -788,10 +790,11 @@ def main(argv=None):
     parser.add_argument("--parallel", action="store_true", help="run the builds side by side (functional only)")
     parser.add_argument("--out", default=str(ROOT / "_ralph/tmp/dual_build_live"))
     parser.add_argument("--mod", default=str(ROOT),
-                        help="Super Big Map folder to load (default: this worktree; e.g. the installed Mods copy)")
+                        help="Super Big Map folder to load (default: this worktree; e.g. the installed Mods copy, "
+                             "or a Workshop download folder holding the published ModContent.fpk)")
     args = parser.parse_args(argv)
-    if not (Path(args.mod) / "metadata.lua").is_file():
-        parser.error(f"--mod {args.mod} has no metadata.lua")
+    if not any((Path(args.mod) / name).is_file() for name in ("metadata.lua", "ModContent.fpk")):
+        parser.error(f"--mod {args.mod} has neither metadata.lua nor ModContent.fpk")
     builds = [b for b in args.builds.split(",") if b]
     release = args.exe == "release"
     jobs = [j for j in (args.jobs or ",".join(default_jobs(release))).split(",") if j]
