@@ -247,3 +247,12 @@ in game on the supported builds and follow the runtime testing order above.
 For save-format or generation changes, include an upgrade from the published
 Super Big Map release. Compare the same colony before and after loading, then
 save to a new slot and verify it again. Preserve the original release save.
+
+## Publishing to Steam Workshop and Paradox Mods
+
+After every upload, copy the uploaded mod's `metadata.lua` back into this repository and commit
+and push it: an upload updates the mod's metadata (Paradox writes `pdx_version`, the published
+Paradox version). The upload is made from the installed copy
+(`%APPDATA%\Surviving Mars Relaunched\Mods\super-big-map\metadata.lua`); when the upload route
+skips the engine's own save of the mod, first set `pdx_version` there to the version Paradox
+reports, then copy that file into the repository.
