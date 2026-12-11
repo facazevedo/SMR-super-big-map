@@ -219,6 +219,19 @@ local function IsModMap(map)
 		if type(world_w) == "number" and world_w > 0 and (world_w / mapdata.Width) > (height_tile + 1) then
 			return true
 		end
+		-- v1.1.x only: colonies started with an early Super Big Map carry none of the
+		-- markers above. The ratio check identifies their surface on load, but the load
+		-- then syncs mapdata.Width to the 8192 terrain and records the replaced preset
+		-- size in SuperBigMapOriginalMapDataWidth; from then on the ratio is vanilla and
+		-- the overview, bounds and sectors would treat the surface as a vanilla map. A
+		-- recorded preset smaller than the live terrain can only come from that sync.
+		local game_build = SuperBigMap.GameBuild
+		local original_w = mapdata.SuperBigMapOriginalMapDataWidth
+		if type(original_w) == "number" and original_w > 0
+			and game_build and type(game_build.IsLegacyFamily) == "function" and game_build.IsLegacyFamily()
+			and type(world_w) == "number" and (world_w / height_tile) > original_w + 1 then
+			return true
+		end
 	end
 	return false
 end
