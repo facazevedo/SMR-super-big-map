@@ -65,7 +65,8 @@ class ReleaseGame(Game):
             installed = steam_install.find_build()
             exe = installed.exe.with_name("Mars.exe")
             # The current game shipped on Steam's public branch (2026-12-09); nda_server preceded it.
-            if installed.branch not in ("public", "nda_server") or not exe.is_file():
+            # Steam's "1.1.1" branch (Lua 406343) is the legacy game some players still run.
+            if installed.branch not in ("public", "nda_server", "1.1.1") or not exe.is_file():
                 raise GameError("Steam must have the current game's release executable installed "
                                 f"(branch {installed.branch!r})")
             hook.write_text(hook_text(self.dir, loader=self.harness / "lua" / "boot_mod_projects.lua"),
