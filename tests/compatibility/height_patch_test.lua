@@ -103,6 +103,27 @@ check(HP.Visible() == false and select(2, HP.Supported()) == "Steam 1.2 only", "
 HP = load()
 check(globals.MapVarValues[HP.MAP_FLAG] == false, "the colony flag is a persisted MapVar")
 
+-- 1b. The mod sandbox (CommonLua/Modding/Mod.lua, LuaModEnv): a mod's _G is its own environment; an
+-- assignment goes through __newindex into the game's global table, while rawset(_G) only shadows the
+-- name inside the mod. The global wrappers must reach the game's table (live: BuildableGrid:Build
+-- still called the C InitBuildableGrid, so the patched height ceiling never applied).
+do
+	load()
+	local game = {}
+	local env = setmetatable({}, { __index = _G, __newindex = function(_, k, v) rawset(game, k, v) end })
+	rawset(env, "_G", env)
+	rawset(env, "rawget", function(t, k) -- the sandbox's safe_rawget: the environment falls through to globals
+		local v = rawget(t, k)
+		if v == nil and t == env then return rawget(_G, k) end
+		return v
+	end)
+	need(loadfile("Code/sbm_height_patch.lua", "t", env))()
+	for _, name in ipairs({ "InitBuildableGrid", "ProcessBuildableGrid", "TryResolveStaleUnbuildableHexesInFootprint" }) do
+		check(type(rawget(game, name)) == "function" and rawget(game, name) ~= globals[name] and rawget(env, name) == nil,
+			"the sandboxed mod wraps the game's own " .. name)
+	end
+end
+
 -- 2. Units: the surface stores world * 3/4 and reads stored * 4/3.
 check(HP.WorldCap() == 87380, "the patched ceiling is 4/3 of 65535")
 for _, v in ipairs({ 0, 1, 2, 3, 999, 33333, 65535 }) do

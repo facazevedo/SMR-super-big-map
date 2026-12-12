@@ -530,7 +530,12 @@ local function wrap_global(name, make)
 		original = current
 		state.originals[name] = original
 	end
-	rawset(_G, name, make(original))
+	-- A plain assignment: in the mod sandbox (LuaModEnv) _G is this mod's environment, whose
+	-- __newindex writes the game's global table. rawset(_G) would only shadow the name inside the
+	-- mod, unseen by the game's own callers (live: BuildableGrid:Build kept calling the C
+	-- InitBuildableGrid), so any such shadow is cleared first.
+	rawset(_G, name, nil)
+	_G[name] = make(original)
 	return true
 end
 

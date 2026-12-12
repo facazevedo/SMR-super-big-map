@@ -39,9 +39,37 @@ CreateRealTimeThread(function()
 		terrain.SetHeightCircle(map, control, P.inner, P.outer, P.cz)
 		local function ranges(t) return type(t) == "table" and {from = t.from, to = t.to} or tostring(t) end
 		r.ranges = {visible = ranges(map.mapdata.visible_height_range), playable = ranges(map.mapdata.playable_height_range)}
+		local function src(f)
+			if type(f) ~= "function" then return type(f) end
+			local ok_, info = pcall(debug.getinfo, f, "S")
+			return ok_ and info and (info.short_src .. ":" .. tostring(info.linedefined)) or "?"
+		end
+		local build = g_Classes.BuildableGrid.Build
+		r.build = src(build)
+		local mt = getmetatable(_G)
+		local real = mt and type(mt.__index) == "table" and mt.__index or _G
+		r.real_is_proxy = real ~= _G
+		r.init_real_before = src(rawget(real, "InitBuildableGrid"))
+		r.process_real = src(rawget(real, "ProcessBuildableGrid"))
+		r.open_menu_real = src(rawget(real, "OpenPreGameMainMenu"))
+		r.init_global = src(rawget(_G, "InitBuildableGrid"))
+		r.build_upvalues = {}
+		for i = 1, 60 do
+			local ok_, name, value = pcall(debug.getupvalue, build, i)
+			if not ok_ or not name then break end
+			r.build_upvalues[name] = src(value)
+		end
+		local seen, current = {}, rawget(real, "InitBuildableGrid")
+		rawset(real, "InitBuildableGrid", function(m, params, ...)
+			seen[#seen + 1] = {same_map = m == map, max = type(params) == "table" and params.map_max_height or "?"}
+			return current(m, params, ...)
+		end)
 		local t0 = GetPreciseTicks()
-		RebuildBuildableGrid(map)
+		local rebuilt_ok, rebuilt_err = pcall(RebuildBuildableGrid, map)
 		r.rebuild_ms = GetPreciseTicks() - t0
+		rawset(real, "InitBuildableGrid", current)
+		r.init_calls = seen
+		if not rebuilt_ok then error(rebuilt_err) end
 		r.get_z = map.buildable:GetZ(q, hr)
 		r.hex_max = HexMaxHeight(map, q, hr)
 		local function count(hq, hr0)

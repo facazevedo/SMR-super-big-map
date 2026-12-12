@@ -223,3 +223,10 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
   every vertex above 655.35 m: no ground that high was ever buildable (live: a 720 m plateau had no
   buildable hex, a 600 m control 87). The mod's InitBuildableGrid wrapper passes the patched
   ceiling (87380) on the bound surface when the default is in place; real ranges are kept.
+- Version 1269: the mod sandbox (CommonLua/Modding/Mod.lua, LuaModEnv) makes a mod's _G its own
+  environment; `rawset(_G, name, f)` only shadowed the name inside the mod, so the InitBuildableGrid,
+  ProcessBuildableGrid and TryResolveStaleUnbuildableHexesInFootprint wrappers never reached the
+  game's callers (live: BuildableGrid:Build called the C InitBuildableGrid with map_max_height 65535).
+  wrap_global clears any shadow and assigns `_G[name] = f`, which the sandbox's __newindex writes
+  into the game's globals. Other modules still install engine wrappers with rawset(_G) (lifecycle,
+  heat safety, loading UI): the same limitation applies to them (not changed here).
