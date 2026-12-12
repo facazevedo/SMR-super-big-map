@@ -190,3 +190,11 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
   derived grids capped at 65535).
 - Live check: flow.py (hp_high.lua) compares terrain.GetAreaHeight with the raw grid maximum and
   flattens one hex on the highest buildable ground with FlattenTerrainInBuildShape.
+- Live (version 1265, 15S67E, MarsDebug.exe and Mars.exe): GetAreaHeight and GetBoxAreaHeight max
+  86257 (raw max 64687); explicit-z flatten at the 858.88 m peak keeps 85888 at the center (ring
+  min 84128, was 84036 before); the seed has no buildable hex above 655 m, so the construction
+  (r9w) path is pinned by the profile tests only. Option off in the colony keeps the patch bound,
+  the main menu releases it; lock_flow and cancel_flow pass on Mars.exe; no Lua errors.
+- Found live: BuildableGrid.GetZ was the game's own on the class (ClassesBuilt after code mods load
+  replaced the wrapper installed at mod load), so Lua read stored z on the patched surface. 1265
+  reinstalls the buildable units when the patch binds.
