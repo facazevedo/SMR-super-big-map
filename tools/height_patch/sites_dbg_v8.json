@@ -174,18 +174,10 @@
   5375197172,
   5375197328,
   5375197471,
-  5375197567,
-  5371656087,
-  5371656098
+  5375197567
  ],
  "scale_loads_sat": [
-  5374201933,
-  5374202063,
-  5374768582,
-  5371655799,
-  5371655879,
-  5371656077,
-  5371656153
+  5374768582
  ],
  "scale_regs": [
   {
@@ -197,6 +189,13 @@
     "r12d"
    ],
    "scratch": "rax"
+  },
+  {
+   "ea": 5374202076,
+   "ptr": "r15",
+   "regs": [
+    "esi"
+   ]
   }
  ],
  "terrain_regs": [
@@ -391,6 +390,73 @@
    "expect": "mov word ptr [rsp + 0x20], r9w",
    "lines": [
     "mov dword ptr [rsp + 0x20], r9d",
+    "mov dword ptr [rsp + 0x24], 0x5a4d4253"
+   ]
+  },
+  {
+   "ea": 5371655327,
+   "expect": "movzx ebp, word ptr [rsp + 0xc8]",
+   "flags": true,
+   "lines": [
+    "mov ebp, dword ptr [rsp + 0xc8]",
+    "cmp rcx, qword ptr {TERRAIN}",
+    "jne @plain",
+    "lea rbp, [rbp + rbp*2 + 2]",
+    "shr rbp, 2",
+    "cmp rbp, 0xffff",
+    "jbe @done",
+    "mov ebp, 0xffff",
+    "jmp @done",
+    "plain:",
+    "movzx ebp, bp",
+    "done:"
+   ]
+  },
+  {
+   "ea": 5371655969,
+   "expect": "mov word ptr [rsp + 0x20], cx",
+   "lines": [
+    "pushfq",
+    "movzx ecx, cx",
+    "cmp rbx, qword ptr {LO}",
+    "jb @chk2",
+    "cmp rbx, qword ptr {HI}",
+    "jb @conv",
+    "chk2:",
+    "cmp rbx, qword ptr {LO2}",
+    "jb @raw",
+    "cmp rbx, qword ptr {HI2}",
+    "jae @raw",
+    "conv:",
+    "imul rcx, rcx, 699052",
+    "shr rcx, 19",
+    "raw:",
+    "popfq",
+    "mov dword ptr [rsp + 0x20], ecx",
+    "mov dword ptr [rsp + 0x24], 0x5a4d4253"
+   ]
+  },
+  {
+   "ea": 5371656254,
+   "expect": "mov word ptr [rsp + 0x20], cx",
+   "lines": [
+    "pushfq",
+    "movzx ecx, cx",
+    "cmp rbx, qword ptr {LO}",
+    "jb @chk2",
+    "cmp rbx, qword ptr {HI}",
+    "jb @conv",
+    "chk2:",
+    "cmp rbx, qword ptr {LO2}",
+    "jb @raw",
+    "cmp rbx, qword ptr {HI2}",
+    "jae @raw",
+    "conv:",
+    "imul rcx, rcx, 699052",
+    "shr rcx, 19",
+    "raw:",
+    "popfq",
+    "mov dword ptr [rsp + 0x20], ecx",
     "mov dword ptr [rsp + 0x24], 0x5a4d4253"
    ]
   }

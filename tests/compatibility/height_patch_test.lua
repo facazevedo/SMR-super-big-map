@@ -463,8 +463,34 @@ local function profile_code(path)
 end
 local dbg_code = profile_code("HeightPatch/sbm_height_patch_F496671F1E2FEE48.txt")
 local function count(s, pat) local n = 0 for _ in s:gmatch(pat) do n = n + 1 end return n end
-check(count(dbg_code, "c744242453424d5a") == 5, "the five flatten setter calls mark their 32-bit height")
+check(count(dbg_code, "c744242453424d5a") == 7, "the five flatten and two circle setter calls mark their 32-bit height")
 check(count(dbg_code, "817d5453424d5a") == 2, "both setter stores read the marked 32-bit height")
+
+-- SetHeightCircle / SmoothHeightCircle / ChangeHeightCircle core: its blend, raise/lower compares and
+-- target are 16-bit, so it works in stored units on the registered terrain: the 32-bit target is
+-- converted once (world -> stored, clamped), the loads and compares stay raw, and the values reach
+-- the setter exactly (debug: floor(stored * 4/3) marked, which the setter converts back to the
+-- same stored value; release: the inlined stores write them unconverted).
+for _, rva in ipairs({ "2CF49F", "2CF721", "2CF83E" }) do
+	check(dbg_sites[rva], "MarsDebug.exe profile runs the height circle in stored units at " .. rva)
+end
+for _, rva in ipairs({ "2CF677", "2CF6C7", "2CF78D", "2CF7D9", "2CF793", "2CF79F" }) do
+	check(not dbg_sites[rva], "MarsDebug.exe profile no longer saturates the height circle at " .. rva)
+end
+check(rel_sites["27BE8F"], "Mars.exe profile converts the height circle's 32-bit target")
+for _, rva in ipairs({ "27C066", "27C0B8", "27C17C", "27C1CC", "27C183", "27C190", "27C136", "27C26A" }) do
+	check(not rel_sites[rva], "Mars.exe profile keeps the height circle raw at " .. rva)
+end
+for s = 0, 65535, 97 do
+	local w = (s * 699052) >> 19
+	check((3 * w + 2) >> 2 == s, "a stored height survives the setter's round trip: " .. s)
+end
+-- HexMaxHeight (surface deposits' z): its first compare is 16-bit, so the first two loads stay raw
+-- and the larger is converted after it; the later compares are 32-bit on world values.
+check(dbg_sites["53D0DC"] and not dbg_sites["53D04D"] and not dbg_sites["53D0CF"],
+	"MarsDebug.exe profile converts HexMaxHeight's first pair after its 16-bit compare")
+check(rel_sites["4D7B6C"] and not rel_sites["4D7ADD"] and not rel_sites["4D7B5F"],
+	"Mars.exe profile converts HexMaxHeight's first pair after its 16-bit compare")
 
 -- The stored transform of a standard expansion (8192 from 6144 tiles) is the identity: the stored
 -- values are the source's, and the world transform is the XY ratio.

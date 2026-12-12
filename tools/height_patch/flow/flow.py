@@ -1,7 +1,7 @@
 """Live flow of the height patch option on Steam 1.2 MarsDebug.exe through smr-harness:
 option on -> new expanded colony (15S67E) -> patch bound during the stretch -> save -> load ->
-Apply -> heights above 655.35 m (whole-map elevation reading, construction flatten on the highest
-hex) -> option off in the colony keeps the patch bound (locked, version 1262) -> exit to the main
+Apply -> heights above 655.35 m (whole-map elevation reading, flatten at the highest vertex, a
+720 m SetHeightCircle plateau made buildable and built on) -> option off in the colony keeps the patch bound (locked, version 1262) -> exit to the main
 menu releases it. --retail: Steam's Mars.exe. --from-save: reuse the save of the previous run
 instead of creating a colony. Results in out/flow.json (out_retail/)."""
 import json, sys, time
@@ -108,6 +108,26 @@ try:
     if hexz and abs(hexz - hext) > 600:
         problems.append("BuildableGrid.GetZ is not in world units: z %s on ground at %s" % (hexz, hext))
     g.screenshot(OUT / "high.png")
+    # Building above 655.35 m: a 720 m plateau from SetHeightCircle, the buildable grid rebuilt, a
+    # construction flatten with a Stirling Generator's shape on it.
+    Z = 72000
+    res["plateau"] = flow(g, "hp_plateau.lua", "plateau", limit=600, x=6000, y=6000, inner=6000, outer=9000,
+                          z=Z, entity="StirlingGenerator")
+    log("plateau: %s" % json.dumps(res["plateau"], default=str))
+    pl = res["plateau"]
+    circle, flat = pl.get("circle") or {}, pl.get("flatten") or {}
+    if pl.get("error") or not pl.get("bound"):
+        problems.append("the plateau probe did not run on the patched surface: %s" % pl.get("error"))
+    else:
+        if not (abs(circle.get("min", 0) - Z) <= 50 and abs(circle.get("max", 0) - Z) <= 50):
+            problems.append("SetHeightCircle above 655.35 m did not reach %d: %s" % (Z, circle))
+        if abs((pl.get("get_z") or 0) - Z) > 150:
+            problems.append("the plateau hex is not buildable at its world height: GetZ %s" % pl.get("get_z"))
+        if abs((pl.get("hex_max") or 0) - Z) > 150:
+            problems.append("HexMaxHeight on the plateau is %s, not about %d" % (pl.get("hex_max"), Z))
+        if not (abs(flat.get("min", 0) - Z) <= 150 and abs(flat.get("max", 0) - Z) <= 150):
+            problems.append("the construction flatten above 655.35 m changed the plateau: %s" % flat)
+    g.screenshot(OUT / "plateau.png")
     res["option_off"] = flow(g, "hp_option.lua", "option_off", on=False)
     res["after_off"] = flow(g, "hp_state.lua", "after_off")
     log("after off: %s" % json.dumps(res["after_off"]))

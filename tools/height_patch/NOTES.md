@@ -198,3 +198,19 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
 - Found live: BuildableGrid.GetZ was the game's own on the class (ClassesBuilt after code mods load
   replaced the wrapper installed at mod load), so Lua read stored z on the patched surface. 1265
   reinstalls the buildable units when the patch binds.
+- Version 1266: the height circle core (debug 0x1402CF470, release 0x14027BE60; SetHeightCircle,
+  SmoothHeightCircle, ChangeHeightCircle and 0x1406402C0 call it) blends, compares and clamps in 16
+  bits, with a 16-bit target read from the callers' 32-bit 7th argument. On the registered terrain
+  it now runs in stored units: the target load (`movzx ebp/r15d, word ptr [rsp+0xC8]`) is replaced
+  by a 32-bit read converted world -> stored (clamp 0xFFFF; other terrains keep the low 16 bits);
+  the 4 saturated loads and 2 scaled compares are gone; release's two inlined stores write the
+  stored value unconverted; debug's two setter calls pass floor(stored * 4/3) marked, which the
+  setter converts back to the same stored value ((3w+2)>>2 round trip, exact for 0..65535).
+- HexMaxHeight (debug 0x14053CF80, release 0x1404D7A..; Deposit.lua's surface deposit z): its
+  first compare is 16-bit (`cmp si, r11w`), so the first two loads stay raw and esi (the larger)
+  is scaled after the cmovbe (scale_regs on the r15 heights pointer); its later compares are 32-bit.
+- Only GridGetTerrainHeight keeps a saturated load: its output grid is 16-bit and only the prefab
+  editor calls it (PrefabMarkerEdit.lua).
+- Live check: flow.py hp_plateau.lua raises a 720 m plateau with SetHeightCircle, rebuilds the
+  buildable grid, reads GetZ and HexMaxHeight on it and runs a construction flatten with a Stirling
+  Generator's build shape.
