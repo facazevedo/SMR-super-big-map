@@ -12,7 +12,8 @@
 --     everywhere else.
 --   * Local: the patch is bound to one terrain, the expanded surface's, and released when that
 --     colony closes.
---   * A save made with the patch asks on load whether to apply it (Apply / Cancel).
+--   * A save made with the patch asks on load whether to apply it: Apply binds it, Cancel returns
+--     to the main menu without playing the colony (owner 2026-12-12).
 --   * The option is chosen before a new colony starts: while a colony runs the row is greyed out
 --     and cannot change (owner 2026-12-12), and option changes never touch a running colony.
 --
@@ -397,6 +398,8 @@ function HeightPatch.Apply(map, reason)
 end
 
 -- Loading a colony saved with the patch: ask Apply / Cancel (the game stays paused meanwhile).
+-- Cancel leaves the colony for the main menu, the way the game's own exits do; where the patch
+-- cannot run at all the player is told the terrain will look flatter and the colony loads.
 function HeightPatch.PromptOnLoad()
 	local map = HeightPatch.PatchedSurface()
 	if not map or state.bound == map then return end
@@ -430,7 +433,16 @@ function HeightPatch.PromptOnLoad()
 				if not applied then notify_failure(apply_why) end
 			else
 				state.declined[map] = true
-				log("cancelled on load")
+				local open_menu = Global("OpenPreGameMainMenu")
+				if type(open_menu) == "function" then
+					log("cancelled on load: back to the main menu")
+					state.prompt_thread = nil
+					if type(resume) == "function" then pcall(resume, HeightPatch.PAUSE_REASON) end
+					local ok, err = pcall(open_menu)
+					if not ok then log("main menu after cancel failed: " .. tostring(err)) end
+					return
+				end
+				log("cancelled on load; no main menu here, the colony stays without the patch")
 			end
 		end
 		state.prompt_thread = nil

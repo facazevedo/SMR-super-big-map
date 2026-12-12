@@ -68,6 +68,7 @@ local function load(opts)
 			if opts.resolve_error then error(opts.resolve_error) end
 			return true, ...
 		end,
+		OpenPreGameMainMenu = not opts.no_menu and function() calls.menu = (calls.menu or 0) + 1 end or nil,
 		MapVar = function(name, default) globals.MapVarValues = globals.MapVarValues or {}; globals.MapVarValues[name] = default end,
 		Maps = {},
 	}
@@ -190,6 +191,24 @@ globals.CurrentMap = map
 HP.PromptOnLoad()
 check(#calls.questions == 1 and not HP.Bound() and #calls.exec == 0 and calls.resume[1] == HP.PAUSE_REASON,
 	"Cancel leaves the patch off and resumes")
+check(calls.menu == 1, "Cancel returns to the main menu instead of playing the colony unpatched (owner 2026-12-12)")
+check(calls.questions[1].text:find("Cancel returns to the main menu", 1, true) ~= nil, "the question says what Cancel does")
+
+HP = load({ answer = "ok" })
+map = surface(1)
+map[HP.MAP_FLAG] = true
+globals.MainMap = map
+globals.CurrentMap = map
+HP.PromptOnLoad()
+check(calls.menu == nil and HP.Bound(map), "Apply stays in the colony")
+
+HP = load({ answer = "cancel", no_menu = true })
+map = surface(1)
+map[HP.MAP_FLAG] = true
+globals.MainMap = map
+globals.CurrentMap = map
+HP.PromptOnLoad()
+check(not HP.Bound() and calls.resume[1] == HP.PAUSE_REASON, "without a main menu to return to, Cancel still resumes")
 
 HP = load()
 map = surface(1)

@@ -101,7 +101,7 @@ ID,Text,Translation
 735512840154,"The patch is active only on the surface of an expanded colony started with it.","补丁仅在使用它开始的扩展殖民地的地表上生效。"
 735512840155,"PC only, on the current Steam release (1.2).","仅限 PC，需当前 Steam 版本（1.2）。"
 735512840156,"Height Patch","高度补丁"
-735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height?","此殖民地保存时使用了均匀拉伸的高度补丁。是否应用补丁，使其地形以完整高度载入？"
+735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height? Cancel returns to the main menu.","此殖民地保存时使用了均匀拉伸的高度补丁。是否应用补丁，使其地形以完整高度载入？取消将返回主菜单。"
 735512840158,"This colony was saved with the height patch for uniform stretching, which is not available on this platform or game version. Its terrain will look flatter than it should.","此殖民地保存时使用了均匀拉伸的高度补丁，但该补丁在此平台或此游戏版本上不可用。其地形会显得比应有的更平坦。"
 735512840159,"The height patch could not be applied: <reason>","无法应用高度补丁：<reason>"
 735512840160,"The height patch could not be applied to this colony: <reason>. Its terrain uses the standard height stretch.","无法对此殖民地应用高度补丁：<reason>。其地形使用标准的高度拉伸。"

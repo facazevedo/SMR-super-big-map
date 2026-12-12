@@ -101,7 +101,7 @@ ID,Text,Translation
 735512840154,"The patch is active only on the surface of an expanded colony started with it.","El parche solo está activo en la superficie de una colonia ampliada iniciada con él."
 735512840155,"PC only, on the current Steam release (1.2).","Solo en PC, con la versión actual de Steam (1.2)."
 735512840156,"Height Patch","Parche de altura"
-735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height?","Esta colonia se guardó con el parche de altura para estiramiento uniforme. ¿Aplicar el parche para que su terreno se cargue con toda su altura?"
+735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height? Cancel returns to the main menu.","Esta colonia se guardó con el parche de altura para estiramiento uniforme. ¿Aplicar el parche para que su terreno se cargue con toda su altura? Cancelar vuelve al menú principal."
 735512840158,"This colony was saved with the height patch for uniform stretching, which is not available on this platform or game version. Its terrain will look flatter than it should.","Esta colonia se guardó con el parche de altura para estiramiento uniforme, que no está disponible en esta plataforma o versión del juego. Su terreno se verá más plano de lo que debería."
 735512840159,"The height patch could not be applied: <reason>","No se pudo aplicar el parche de altura: <reason>"
 735512840160,"The height patch could not be applied to this colony: <reason>. Its terrain uses the standard height stretch.","No se pudo aplicar el parche de altura a esta colonia: <reason>. Su terreno usa el estiramiento de altura estándar."

@@ -101,7 +101,7 @@ ID,Text,Translation
 735512840154,"The patch is active only on the surface of an expanded colony started with it.","Патч действует только на поверхности расширенной колонии, начатой с ним."
 735512840155,"PC only, on the current Steam release (1.2).","Только на ПК, в текущей версии Steam (1.2)."
 735512840156,"Height Patch","Патч высоты"
-735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height?","Эта колония сохранена с патчем высоты для равномерного растяжения. Применить патч, чтобы рельеф загрузился с полной высотой?"
+735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height? Cancel returns to the main menu.","Эта колония сохранена с патчем высоты для равномерного растяжения. Применить патч, чтобы рельеф загрузился с полной высотой? «Отмена» возвращает в главное меню."
 735512840158,"This colony was saved with the height patch for uniform stretching, which is not available on this platform or game version. Its terrain will look flatter than it should.","Эта колония сохранена с патчем высоты для равномерного растяжения, который недоступен на этой платформе или в этой версии игры. Её рельеф будет выглядеть более плоским, чем должен."
 735512840159,"The height patch could not be applied: <reason>","Не удалось применить патч высоты: <reason>"
 735512840160,"The height patch could not be applied to this colony: <reason>. Its terrain uses the standard height stretch.","Не удалось применить патч высоты к этой колонии: <reason>. Её рельеф использует стандартное растяжение высоты."

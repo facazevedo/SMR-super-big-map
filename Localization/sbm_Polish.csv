@@ -101,7 +101,7 @@ ID,Text,Translation
 735512840154,"The patch is active only on the surface of an expanded colony started with it.","Łatka działa tylko na powierzchni rozszerzonej kolonii rozpoczętej z nią."
 735512840155,"PC only, on the current Steam release (1.2).","Tylko na PC, w aktualnej wersji ze Steam (1.2)."
 735512840156,"Height Patch","Łatka wysokości"
-735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height?","Ta kolonia została zapisana z łatką wysokości dla równomiernego rozciągania. Zastosować łatkę, aby teren wczytał się z pełną wysokością?"
+735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height? Cancel returns to the main menu.","Ta kolonia została zapisana z łatką wysokości dla równomiernego rozciągania. Zastosować łatkę, aby teren wczytał się z pełną wysokością? Anuluj wraca do menu głównego."
 735512840158,"This colony was saved with the height patch for uniform stretching, which is not available on this platform or game version. Its terrain will look flatter than it should.","Ta kolonia została zapisana z łatką wysokości dla równomiernego rozciągania, która nie jest dostępna na tej platformie lub w tej wersji gry. Jej teren będzie wyglądał na bardziej płaski, niż powinien."
 735512840159,"The height patch could not be applied: <reason>","Nie udało się zastosować łatki wysokości: <reason>"
 735512840160,"The height patch could not be applied to this colony: <reason>. Its terrain uses the standard height stretch.","Nie udało się zastosować łatki wysokości do tej kolonii: <reason>. Jej teren używa standardowego rozciągania wysokości."
