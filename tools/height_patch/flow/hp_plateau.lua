@@ -1,6 +1,7 @@
 -- Building on ground above 655.35 m (version 1266), with the game's own calls: SetHeightCircle raises
 -- a plateau to P.z world units, RebuildBuildableGrid makes its hexes buildable there, and a
--- construction flatten (FlattenTerrainInBuildShape with a building's shape) runs on its middle hex.
+-- construction flatten (FlattenTerrainInBuildShape with the largest of P.entities' flatten shapes)
+-- levels a bump raised on its middle hex after the grid was built.
 -- Also reads BuildableGrid.GetZ and HexMaxHeight (surface deposits' z) on it. Results are in
 -- SBM_HP_FLOW[P.label].
 local SBM_HP_FLOW = rawget(_G, "SBM_HP_FLOW") or {}
@@ -59,6 +60,8 @@ CreateRealTimeThread(function()
 			if not ok_ or not name then break end
 			r.build_upvalues[name] = src(value)
 		end
+		-- This hook wraps the mod's wrapper, so init_calls shows what the game passes (65535 when the
+		-- map has no visible_height_range), before the mod raises it.
 		local seen, current = {}, rawget(real, "InitBuildableGrid")
 		rawset(real, "InitBuildableGrid", function(m, params, ...)
 			seen[#seen + 1] = {same_map = m == map, max = type(params) == "table" and params.map_max_height or "?"}
@@ -78,7 +81,8 @@ CreateRealTimeThread(function()
 				for dr = -6, 6 do
 					local z = map.buildable:GetZ(hq + dq, hr0 + dr)
 					total = total + 1
-					if z and z < 65534 then n = n + 1; zs[z] = (zs[z] or 0) + 1 end
+					-- GetZ reads world units on the patched surface (72000 is buildable); 65535 is UnbuildableZ.
+					if z and z ~= 65535 then n = n + 1; zs[tostring(z)] = (zs[tostring(z)] or 0) + 1 end
 				end
 			end
 			return {buildable = n, of = total, z = zs}
@@ -86,25 +90,26 @@ CreateRealTimeThread(function()
 		r.plateau_hexes = count(q, hr)
 		r.control_hexes = count(cq, cr)
 		r.control_get_z = map.buildable:GetZ(cq, cr)
+		-- The construction flatten: a building's flatten shape from its class (as ConstructionSite does),
+		-- over a bump raised on the plateau after the grid was built, so the flatten has work to do.
 		local shape_ok, shape
 		r.shapes = {}
 		for _, name in ipairs(P.entities) do
-			local template = rawget(_G, "BuildingTemplates") and BuildingTemplates[name]
-			local class = g_Classes[template and template.template_class or name]
-			local entity = template and template.entity or class and class.entity or name
-			local ok_, s_ = pcall(GetEntityBuildShape, entity)
+			local proto = BuildingTemplates[name] or g_Classes[name] -- ConstructionSite.lua's lookup
+			local ok_, s_ = pcall(function() return proto:GetFlattenShape() end)
 			r.shapes[name] = ok_ and type(s_) == "table" and #s_ or tostring(s_)
-			if ok_ and type(s_) == "table" and #s_ > 0 then
-				shape_ok, shape, r.entity = true, s_, entity
-				break
+			if ok_ and type(s_) == "table" and #s_ > (shape_ok and #shape or 0) then
+				shape_ok, shape, r.entity = true, s_, name -- the largest shape
 			end
 		end
 		r.shape = shape_ok and #shape or 0
+		terrain.SetHeightCircle(map, center, P.bump_inner, P.bump_outer, P.bump_z)
+		r.bump = ring({0, P.bump_inner // 2})
 		local obj = PlaceObjectIn("Shapeshifter", map)
 		obj:SetPos(center)
 		r.bbox = tostring(FlattenTerrainInBuildShape(shape_ok and shape or nil, obj))
 		DoneObject(obj)
-		r.flatten = ring({0, 300, 600, 900, 1200, 1500})
+		r.flatten = ring({0, P.bump_inner // 2, P.bump_inner})
 		r.get_z_after = map.buildable:GetZ(q, hr)
 	end)
 	if not ok then r.error = tostring(problem) end

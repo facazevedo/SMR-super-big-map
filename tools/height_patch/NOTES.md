@@ -212,8 +212,8 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
 - Only GridGetTerrainHeight keeps a saturated load: its output grid is 16-bit and only the prefab
   editor calls it (PrefabMarkerEdit.lua).
 - Live check: flow.py hp_plateau.lua raises a 720 m plateau with SetHeightCircle, rebuilds the
-  buildable grid, reads GetZ and HexMaxHeight on it and runs a construction flatten with a Stirling
-  Generator's build shape.
+  buildable grid, reads GetZ and HexMaxHeight on it, raises a 740 m bump on its middle hex and runs a construction
+  flatten with the largest flatten shape of four buildings (Fuel Factory, 7 hexes).
 - Version 1267: the SetHeightCircle Lua binding (debug 0x1406354B0, release 0x1405CC930) refuses a
   height above 0xFFFF before calling the core (`cmp ebx/edx, 0xffff; ja <error>`; found live: the
   plateau probe changed nothing). On the registered terrain (map in r12 / r13, terrain at +0xD8)
@@ -230,3 +230,9 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
   wrap_global clears any shadow and assigns `_G[name] = f`, which the sandbox's __newindex writes
   into the game's globals. Other modules still install engine wrappers with rawset(_G) (lifecycle,
   heat safety, loading UI): the same limitation applies to them (not changed here).
+- Live, version 1269 (2026-12-12, 15S67E, MarsDebug from the saved colony and Mars.exe on a new
+  colony, identical): SetHeightCircle reaches 72000 exactly; the 720 m plateau has 85 hexes
+  buildable at GetZ 72000 (the 600 m control: 86 at 60000); HexMaxHeight 72000; the Fuel
+  Factory's flatten levels the 740 m bump back to 72000 (min = max = 72000) and GetZ stays 72000;
+  the 859 m explicit flatten, option lock and Cancel flows pass as before. No Lua errors in the
+  game logs (retail: none at all).

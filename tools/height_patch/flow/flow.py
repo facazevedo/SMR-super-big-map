@@ -112,7 +112,8 @@ try:
     # buildable grid rebuilt, a construction flatten with a building's shape on it.
     Z = 72000
     res["plateau"] = flow(g, "hp_plateau.lua", "plateau", limit=600, x=6000, y=6000, inner=6000, outer=9000, cx=6000, cy=4800, cz=60000,
-                          z=Z, entities=["StirlingGenerator", "MoistureVaporator", "SolarPanelBig", "FuelFactory"])
+                          z=Z, bump_inner=1000, bump_outer=1400, bump_z=Z + 2000,
+                          entities=["StirlingGenerator", "MoistureVaporator", "SolarPanelBig", "FuelFactory"])
     log("plateau: %s" % json.dumps(res["plateau"], default=str))
     pl = res["plateau"]
     circle, flat = pl.get("circle") or {}, pl.get("flatten") or {}
@@ -125,8 +126,16 @@ try:
             problems.append("the plateau hex is not buildable at its world height: GetZ %s" % pl.get("get_z"))
         if abs((pl.get("hex_max") or 0) - Z) > 150:
             problems.append("HexMaxHeight on the plateau is %s, not about %d" % (pl.get("hex_max"), Z))
+        plateau_n = (pl.get("plateau_hexes") or {}).get("buildable", 0)
+        control_n = (pl.get("control_hexes") or {}).get("buildable", 0)
+        if plateau_n < 50 or plateau_n + 5 < control_n:
+            problems.append("the 720 m plateau has %d buildable hexes, the 600 m control %d" % (plateau_n, control_n))
+        if not pl.get("shape"):
+            problems.append("no building flatten shape was found: %s" % pl.get("shapes"))
+        if (pl.get("bump") or {}).get("center", 0) < Z + 1000:
+            problems.append("the bump before the flatten was not raised: %s" % pl.get("bump"))
         if not (abs(flat.get("min", 0) - Z) <= 150 and abs(flat.get("max", 0) - Z) <= 150):
-            problems.append("the construction flatten above 655.35 m changed the plateau: %s" % flat)
+            problems.append("the construction flatten above 655.35 m did not level the bump to the plateau: %s" % flat)
     g.screenshot(OUT / "plateau.png")
     res["option_off"] = flow(g, "hp_option.lua", "option_off", on=False)
     res["after_off"] = flow(g, "hp_state.lua", "after_off")
