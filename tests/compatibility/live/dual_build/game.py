@@ -152,8 +152,9 @@ class Game:
     def run_file(self, path):
         return self.cmd("run-file", path)
 
-    def wait(self, global_name, stages, limit=1200, on_poll=None):
-        """Poll a result table until its stage is one of stages; returns the table."""
+    def wait(self, global_name, stages, limit=1200, on_poll=None, fail=None):
+        """Poll a result table until its stage is one of stages; returns the table. fail(result)
+        returning a text stops the wait at once with that text (GameError)."""
         last, result, deadline = None, None, time.monotonic() + limit
         while time.monotonic() < deadline:
             if on_poll:
@@ -167,6 +168,9 @@ class Game:
                 time.sleep(4)
                 continue
             stage = result.get("stage") if isinstance(result, dict) else None
+            failure = fail(result) if fail else None
+            if failure:
+                raise GameError(failure)
             if stage != last:
                 last = stage
                 self.log(f"{self.instance}: {stage}")

@@ -4,6 +4,9 @@
 
 Checks out the release commit in a temporary worktree and starts the retained slowest site
 (57S168E) with it on game revision 405907, as players had it, with no DLC like every suite game.
+--build nda makes the same save on the Steam 1.2 build (players who ran the release there): Steam
+1.2 refuses saves from 405907 ("from an older version"), so its upgrade jobs need their own fixtures,
+stored as RELEASE@nda.
 Pauses after T1, saves, and records the colony with live/published_save_snapshot.lua. The save,
 its SHA-256, the folder it was written to and the snapshot go to published.json under RELEASE.
 The upgrade job loads that save with the candidate on each build (copying it, checksum verified,
@@ -39,6 +42,15 @@ ZOOM_APPLY = """(function()
 end)()"""
 
 
+GAME_LABELS = {"local": "405907", "nda": "Steam 1.2"}
+
+
+def fixture_key(release, zoom=None, build="local"):
+    """published.json key: RELEASE[-zoomPERCENT], with @nda for a save made on Steam 1.2."""
+    key = f"{release}-zoom{zoom}" if zoom else release
+    return key if build == "local" else f"{key}@{build}"
+
+
 def git(*args):
     return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True,
                           encoding="utf-8").stdout.strip()
@@ -49,6 +61,8 @@ def main(argv=None):
     parser.add_argument("release")
     parser.add_argument("commit")
     parser.add_argument("--zoom", type=int, help="Max Zoom Level percent the player applied before saving")
+    parser.add_argument("--build", choices=sorted(GAME_LABELS), default="local",
+                        help="game build the release ran on: local (405907) or nda (Steam 1.2)")
     parser.add_argument("--harness", default=str(ROOT.parent / "smr-harness"))
     parser.add_argument("--out", default=str(ROOT / "_ralph/tmp/published_fixture"))
     args = parser.parse_args(argv)
@@ -58,16 +72,17 @@ def main(argv=None):
     version = git("show", f"{commit}:metadata.lua")
     if f"'version', {args.release}," not in version:
         raise SystemExit(f"{args.commit} is not version {args.release}")
-    key = f"{args.release}-zoom{args.zoom}" if args.zoom else args.release
-    worktree = ROOT.parent / f"sbm-published-{key}"
+    key = fixture_key(args.release, args.zoom, args.build)
+    game_label = GAME_LABELS[args.build]
+    worktree = ROOT.parent / f"sbm-published-{key.replace('@', '-')}"
     if worktree.exists():
         raise SystemExit(f"{worktree} already exists")
     git("worktree", "add", "--detach", str(worktree), commit)
     site = SITES["sites"][0]["site"]
-    record = {"release": args.release, "key": key, "commit": commit[:7], "site": site, "game": "405907",
+    record = {"release": args.release, "key": key, "commit": commit[:7], "site": site, "game": game_label,
               "dlcs": [], "zoom": args.zoom}
     try:
-        game = Game(args.harness, "local", f"sbm-published-{key}", [worktree], out / "work", print)
+        game = Game(args.harness, args.build, f"sbm-published-{key}".replace("@", "-"), [worktree], out / "work", print)
         with game:
             boot = game.start()
             record["boot"] = boot
@@ -76,7 +91,7 @@ def main(argv=None):
                 problems.append(f"loaded mods {boot.get('mods')!r}")
             if problems:
                 raise SystemExit("; ".join(problems))
-            label = f"SBM published {key} {site} 405907 no DLC"
+            label = f"SBM published {key} {site} {game_label} no DLC"
             game.run("fresh_colony.lua", site_params(site, phobos=False, save=True, label=label))
             created = game.wait("SBM_DUAL_FRESH", ("done", "error"))
             record["created"] = created
@@ -94,7 +109,7 @@ def main(argv=None):
             # to the colony just started), so the player quits, starts the game, loads the save and
             # sets it. What the release's APPLY does with the slider moved: SaveToTables (the
             # savegame's g_SessionOptions) and Msg("OptionsApply").
-            game = Game(args.harness, "local", f"sbm-published-{key}-reload", [worktree], out / "work", print)
+            game = Game(args.harness, args.build, f"sbm-published-{key}-reload".replace("@", "-"), [worktree], out / "work", print)
             with game:
                 game.start()
                 game.run("load_save.lua", {"file": saved["file"]})
@@ -105,7 +120,7 @@ def main(argv=None):
                 record["zoom_applied"] = applied = game.state(ZOOM_APPLY % args.zoom)
                 if applied.get("session") != args.zoom or not applied.get("listed"):
                     raise SystemExit(f"the release did not take Max Zoom Level {args.zoom}: {applied!r}")
-                game.run("save_game.lua", {"label": f"SBM published {key} {site} 405907 no DLC"})
+                game.run("save_game.lua", {"label": f"SBM published {key} {site} {game_label} no DLC"})
                 saved = game.wait("SBM_DUAL_SAVE", ("done", "error"), 300)
                 if saved.get("error") or not saved.get("file"):
                     raise SystemExit(f"save failed: {saved!r}")
@@ -120,9 +135,10 @@ def main(argv=None):
         setting = (f", loaded in a fresh process, Max Zoom Level {args.zoom}% applied under Options / Display and saved"
                    if args.zoom else "")
         fixture = {
-            "source": f"Super Big Map {args.release} (release commit {commit[:7]}) on 405907 with no DLC, "
+            "source": f"Super Big Map {args.release} (release commit {commit[:7]}) on {game_label} with no DLC, "
                       f"exact {site}, paused after T1{setting}",
             "file": saved["file"], "sha256": sha256(path), "folder": str(folder), "snapshot": snapshot}
+        fixture["build"] = args.build
         if args.zoom:
             fixture["zoom"] = args.zoom
         fixtures["releases"][key] = fixture

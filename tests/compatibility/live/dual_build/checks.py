@@ -225,6 +225,29 @@ def reload_problems(label, saved, loaded, moon=None):
     return problems
 
 
+def older_game_problems(loaded, menu):
+    """Steam 1.2 loading a save from the older game (405907): the game refuses it with its own
+    message, the load ends with an error, and the game is back at a working main menu with Super
+    Big Map loaded and not active (old saves must never crash or hang the game)."""
+    problems = []
+    loaded = loaded if isinstance(loaded, dict) else {}
+    if not loaded.get("older_game_refused"):
+        problems.append(f"the game did not refuse the older game's save: {loaded!r}"[:600])
+    if loaded.get("stage") != "error":
+        problems.append(f"the refused load did not end with an error: stage {loaded.get('stage')!r}")
+    if not isinstance(menu, dict):
+        return problems + [f"no main menu state after the refused load: {menu!r}"]
+    if not menu.get("menu") or menu.get("gameplay") or menu.get("loading"):
+        problems.append(f"the game is not back at the main menu after the refused load: {menu!r}")
+    if not menu.get("mod"):
+        problems.append("Super Big Map is not loaded after the refused load")
+    if menu.get("active"):
+        problems.append("Super Big Map stayed active after the refused load")
+    if menu.get("modal") == "StdMessageDialog":
+        problems.append("a message is still showing after the refused load")
+    return problems
+
+
 def upgrade_problems(expected, first, resave, second, underground, original_ok):
     problems = []
     if first != expected:

@@ -19,7 +19,11 @@ qualification before the faster sites):
                     on the map, inside it (independent also matches each one's stretched pose)
     fresh-plain     stock-buffer save from Mars, fresh-process reload matches
     upgrade:<rel>   a save made by published release <rel> (published.json, newest first): unchanged
-                    on load, after re-save and reload, first underground visit, original untouched
+                    on load, after re-save and reload, first underground visit, original untouched.
+                    Each build loads saves made on that build (RELEASE@nda for Steam 1.2); 1213 and
+                    1214 cannot start an expanded colony on Steam 1.2, so there they are skipped
+    older-game-save Steam 1.2: the published 405907 save is refused by the game ("from an older
+                    version"); after OK the game is back at a working main menu, no Lua error
     darkness        expanded underground: complete darkness and marks on, darker than vanilla in
                     the same view, restored on switching back, marks off on the surface
     notice          restart notice buttons for the build; closing it changes nothing
@@ -76,6 +80,19 @@ BASE_MODS = ["SuperBigMap"]
 PHOBOS_MODS = BASE_MODS + ["Helio3", "Fobos"]
 CONTROL_MODS = ["Helio3", "Fobos"]
 SAVE_PATH = '(function() return ConvertToOSPath(GetPCSaveFolder()) end)()'
+# The main menu after a load ended; read from the game's globals like game.BOOT.
+MENU_STATE = r'''(function()
+ local G = debug.getregistry()[2]
+ local sbm
+ for _, m in ipairs(G.ModsLoaded) do if m.id == "SuperBigMap" then sbm = m end end
+ local S = sbm and rawget(sbm.env, "SuperBigMap")
+ local modal = G.terminal.desktop:GetModalWindow()
+ return {menu = G.GetPreGameMainMenu() ~= nil, gameplay = G.GameState.gameplay and true or false,
+  loading = G.GetLoadingScreenDialog and G.GetLoadingScreenDialog() and true or false,
+  map = G.CurrentMapName or false, mod = S ~= nil,
+  active = S and S.Lifecycle and S.Lifecycle.IsActive() or false,
+  modal = modal and modal.class or false}
+end)()'''
 
 
 # Jobs that need other mods (Phobos and Helium-3) run last, and only once every other job on the
@@ -87,10 +104,38 @@ AFTER_ALL_PASS = ("fresh-phobos",)
 DEBUG_ONLY = ("retail", "retail-reload")
 
 
+# A load waiting this long on a question nobody answers fails with the question's text.
+UNANSWERED_MS = 60000
+# Steam 1.2 refuses saves from the older game (405907): the older-game-save job loads this release's.
+OLDER_GAME_RELEASE = "1214"
+# Published releases that cannot start an expanded colony on Steam 1.2, so no player has such a save
+# made there: 1213 and 1214 both fail at START ("surface decoration correction failed: 11997 surface rocks have
+# unresolved support", make_published_save.py --build nda, 2026-12-12); Steam 1.2 support came with
+# 1259. Their only saves are 405907's, which Steam 1.2 itself refuses (older-game-save).
+NOT_ON_STEAM_1_2 = ("1213", "1214")
+
+
+def published_fixture(release, build):
+    """The upgrade fixture of a published release for a build: its 405907 save on the local build,
+    the one made on Steam 1.2 (published.json key RELEASE@nda) on the Steam build, which refuses
+    saves from 405907. None when the build has no fixture for the release."""
+    return PUBLISHED.get(release if build == "local" else f"{release}@{build}")
+
+
+def unanswered_question(result):
+    """A load result that waits on a dialog nobody answered for UNANSWERED_MS: its text."""
+    question = result.get("question") if isinstance(result, dict) else None
+    if isinstance(question, dict) and (question.get("waited") or 0) > UNANSWERED_MS:
+        return f"the load waits on an unanswered {question.get('class')}: {question.get('text')}"
+    return None
+
+
 def default_jobs(release=True):
     sites = [s["site"] for s in SITES["sites"]]
     # Newest release first; "1214-zoom500" is the 1214 release with a player setting (see published.json).
-    upgrades = [f"upgrade:{key}" for key in sorted(PUBLISHED, key=lambda k: (int(k.split("-")[0]), k), reverse=True)]
+    releases = [key for key in PUBLISHED if "@" not in key]
+    upgrades = [f"upgrade:{key}" for key in sorted(releases, key=lambda k: (int(k.split("-")[0]), k), reverse=True)]
+    upgrades.append("older-game-save")
     middle = ["darkness", "notice", "options", "options-expanded", "zoom-new-colony", "retail", "retail-reload", "console-fallback"]
     if release:
         middle = [job for job in middle if job not in DEBUG_ONLY]
@@ -175,9 +220,11 @@ class Runner:
         entry[key] = created
         return created
 
-    def load(self, game, file):
+    def load(self, game, file, older_game=False):
+        """older_game: answer Steam 1.2's refusal of a save from an older game version with OK."""
         game.run("load_save.lua", {"file": file})
-        return game.wait("SBM_DUAL_LOAD", ("done", "error"), 600, on_poll=lambda: game.run("load_anyway.lua"))
+        return game.wait("SBM_DUAL_LOAD", ("done", "error"), 600, fail=unanswered_question,
+                         on_poll=lambda: game.run("load_anyway.lua", {"older_game": older_game}))
 
     # Jobs -----------------------------------------------------------------------------------
 
@@ -319,8 +366,16 @@ class Runner:
 
     def job_upgrade(self, job, entry):
         release = job.split(":", 1)[1]
-        published = PUBLISHED[release]
+        published = published_fixture(release, self.build)
         entry["release"] = release
+        if published is None and self.build == "nda" and release.split("-")[0] in NOT_ON_STEAM_1_2:
+            entry["skipped"] = (f"release {release.split('-')[0]} cannot start an expanded colony on Steam 1.2, "
+                                "and Steam 1.2 refuses its 405907 saves (see older-game-save)")
+            return
+        if published is None:
+            entry["problems"].append(f"no {self.build} fixture for release {release}: make it with "
+                                     f"make_published_save.py {release} <commit> --build {self.build}")
+            return
         with self.session(entry, job) as game:
             source = self.place_published(published, game.state(SAVE_PATH))
             entry["published_save"] = str(source)
@@ -358,6 +413,31 @@ class Runner:
         if published.get("zoom"):
             entry["problems"] += checks.upgraded_zoom_problems(
                 published["zoom"], entry.get("zoom_first"), entry.get("zoom_second"))
+        self.check_errors(entry)
+
+    def job_older_game_save(self, job, entry):
+        """Steam 1.2 refuses a save from the older game (405907) with an OK message. Loading the
+        published release's save that players made there must end at a working main menu: no crash,
+        no hang, no Lua error, Super Big Map still loaded and not active."""
+        if self.build != "nda":
+            entry["skipped"] = "only the Steam build refuses saves from 405907"
+            return
+        published = PUBLISHED[OLDER_GAME_RELEASE]
+        with self.session(entry, job) as game:
+            source = self.place_published(published, game.state(SAVE_PATH))
+            entry["published_save"] = str(source)
+            loaded = entry["load"] = self.load(game, published["file"], older_game=True)
+            menu, deadline = None, time.monotonic() + 120
+            while time.monotonic() < deadline:
+                try:
+                    menu = game.state(MENU_STATE)
+                except (GameError, ValueError):
+                    menu = None
+                if isinstance(menu, dict) and menu.get("menu") and not menu.get("loading"):
+                    break
+                time.sleep(3)
+            entry["menu"] = menu
+        entry["problems"] += checks.older_game_problems(loaded, menu)
         self.check_errors(entry)
 
     def job_darkness(self, job, entry):
@@ -653,10 +733,11 @@ class Runner:
         with self.session(entry, job + "-reload") as game:
             folder = game.state(SAVE_PATH)
             saves = [("the new colony's save", saved["file"], self.NEW_COLONY_ZOOM)]
-            for release, percent in (("1214-zoom500", PUBLISHED.get("1214-zoom500", {}).get("zoom")),
+            for release, percent in (("1214-zoom500", (published_fixture("1214-zoom500", self.build) or {}).get("zoom")),
                                      ("1213", checks.ZOOM_DEFAULT)):
-                if release in PUBLISHED and percent:
-                    saves.append((f"the published {release} save", self.place_published(PUBLISHED[release], folder).name,
+                fixture = published_fixture(release, self.build)
+                if fixture and percent:
+                    saves.append((f"the published {release} save", self.place_published(fixture, folder).name,
                                   percent))
             try:
                 if not self.zoom_account(game, entry, "account_other", self.OTHER_ZOOM):
@@ -746,7 +827,8 @@ class Runner:
                    "independent": self.job_independent, "decorations": self.job_decorations,
                    "options-expanded": self.job_options_expanded, "zoom-new-colony": self.job_zoom_new_colony,
                    "darkness": self.job_darkness, "notice": self.job_notice, "options": self.job_options, "retail": self.job_retail,
-                   "retail-reload": self.job_retail_reload, "console-fallback": self.job_console_fallback}
+                   "retail-reload": self.job_retail_reload, "console-fallback": self.job_console_fallback,
+                   "older-game-save": self.job_older_game_save}
         for job in jobs:
             entry = {"job": job, "problems": [], "started": time.strftime("%Y-%m-%d %H:%M:%S")}
             self.report["jobs"].append(entry)

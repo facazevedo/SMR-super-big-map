@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1037,13 +1038,64 @@ class OrderAndFixtureTest(unittest.TestCase):
         # Independent X, Y, Z scaling is the slowest mode: it runs first, on the slowest site.
         self.assertEqual(jobs[0], "independent")
         self.assertEqual(jobs[1:3], ["t1:57S168E", "decorations"])
-        self.assertEqual(jobs[3:7], ["fresh-plain", "upgrade:1214-zoom500", "upgrade:1214", "upgrade:1213"])
-        self.assertEqual(jobs[7:13], ["darkness", "notice", "options", "options-expanded", "zoom-new-colony",
+        self.assertEqual(jobs[3:8], ["fresh-plain", "upgrade:1214-zoom500", "upgrade:1214", "upgrade:1213",
+                                     "older-game-save"])
+        self.assertEqual(jobs[8:14], ["darkness", "notice", "options", "options-expanded", "zoom-new-colony",
                                       "console-fallback"])
         # The release-executable order of 2026-12-06 (AGENTS.md).
-        self.assertEqual(jobs[13:18], ["t1:61N136W", "t1:17S11W", "t1:24S74W", "t1:45S120W", "t1:15S67E"])
+        self.assertEqual(jobs[14:19], ["t1:61N136W", "t1:17S11W", "t1:24S74W", "t1:45S120W", "t1:15S67E"])
         # Phobos (other mods) only after everything else.
-        self.assertEqual(jobs[18:], ["fresh-phobos"])
+        self.assertEqual(jobs[19:], ["fresh-phobos"])
+
+    def test_each_build_upgrades_from_its_own_saves(self):
+        # Steam 1.2 refuses saves from 405907 ("from an older version"): its upgrade jobs load saves
+        # the release made on Steam 1.2 (published.json key RELEASE@nda).
+        fixtures = {"1214": {"file": "local"}, "1214@nda": {"file": "nda"}, "1300": {"file": "local"}}
+        with unittest.mock.patch.dict(run.PUBLISHED, fixtures, clear=True):
+            self.assertEqual(run.published_fixture("1214", "local")["file"], "local")
+            self.assertEqual(run.published_fixture("1214", "nda")["file"], "nda")
+            self.assertIsNone(run.published_fixture("1213", "nda"))
+            self.assertEqual([j for j in run.default_jobs() if j.startswith("upgrade:")], ["upgrade:1300", "upgrade:1214"])
+            runner = run.Runner(Path("."), "nda", Path(tempfile.mkdtemp()), lambda m: None)
+            # A release that runs on Steam 1.2 needs its Steam 1.2 save: a missing one fails loudly.
+            entry = {"problems": []}
+            runner.job_upgrade("upgrade:1300", entry)
+            self.assertTrue(entry["problems"] and "--build nda" in entry["problems"][0], entry)
+            # 1213 and 1214 cannot start an expanded colony on Steam 1.2: skipped, with the reason.
+            for release in ("1214", "1214-zoom500", "1213"):
+                entry = {"problems": []}
+                with unittest.mock.patch.dict(run.PUBLISHED, {release: {"file": "local"}}, clear=True):
+                    runner.job_upgrade(f"upgrade:{release}", entry)
+                self.assertEqual(entry["problems"], [])
+                self.assertIn("Steam 1.2", entry["skipped"])
+
+    def test_a_load_fails_on_an_unanswered_question(self):
+        waited = {"stage": "loading", "question": {"class": "StdMessageDialog", "text": "older version | OK",
+                                                   "waited": run.UNANSWERED_MS + 1}}
+        self.assertIn("older version", run.unanswered_question(waited))
+        self.assertIsNone(run.unanswered_question(dict(waited, question=dict(waited["question"], waited=10))))
+        self.assertIsNone(run.unanswered_question({"stage": "loading"}))
+        g = game.Game(Path("."), "nda", "x", [], Path(tempfile.mkdtemp()), lambda m: None)
+        g.state = lambda expr, timeout=15: waited
+        with self.assertRaises(game.GameError) as caught:
+            g.wait("SBM_DUAL_LOAD", ("done", "error"), 30, fail=run.unanswered_question)
+        self.assertIn("unanswered StdMessageDialog", str(caught.exception))
+        source = (game.LUA / "load_anyway.lua").read_text(encoding="utf-8")
+        ok, err = lua_parses(game.render("load_anyway.lua", {"older_game": True}))
+        self.assertTrue(ok, err)
+        self.assertIn("older version", source)
+
+    def test_older_game_save_ends_at_a_working_main_menu(self):
+        loaded = {"stage": "error", "older_game_refused": "older version | OK"}
+        menu = {"menu": True, "gameplay": False, "loading": False, "mod": True, "active": False, "modal": False}
+        self.assertEqual(checks.older_game_problems(loaded, menu), [])
+        self.assertTrue(checks.older_game_problems(dict(loaded, older_game_refused=None), menu))
+        self.assertTrue(checks.older_game_problems(dict(loaded, stage="loading"), menu))
+        self.assertTrue(checks.older_game_problems(loaded, None))
+        for change in ({"menu": False}, {"gameplay": True}, {"loading": True}, {"mod": False}, {"active": True},
+                       {"modal": "StdMessageDialog"}):
+            self.assertTrue(checks.older_game_problems(loaded, dict(menu, **change)), change)
+        self.assertIn("older-game-save", run.default_jobs())
 
     def test_independent_scaling_option_is_always_turned_off_again(self):
         runner = run.Runner(Path("."), "local", Path(tempfile.mkdtemp()), lambda m: None)
