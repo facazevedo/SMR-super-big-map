@@ -214,3 +214,7 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
 - Live check: flow.py hp_plateau.lua raises a 720 m plateau with SetHeightCircle, rebuilds the
   buildable grid, reads GetZ and HexMaxHeight on it and runs a construction flatten with a Stirling
   Generator's build shape.
+- Version 1267: the SetHeightCircle Lua binding (debug 0x1406354B0, release 0x1405CC930) refuses a
+  height above 0xFFFF before calling the core (`cmp ebx/edx, 0xffff; ja <error>`; found live: the
+  plateau probe changed nothing). On the registered terrain (map in r12 / r13, terrain at +0xD8)
+  the compare is against 87380 instead. Smooth/ChangeHeightCircle have no such gate.

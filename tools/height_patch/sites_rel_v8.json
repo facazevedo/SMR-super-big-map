@@ -360,6 +360,20 @@
     "movzx r15d, r15w",
     "done:"
    ]
+  },
+  {
+   "ea": 5374790740,
+   "expect": "cmp edx, 0xffff",
+   "lines": [
+    "mov rax, qword ptr [r13 + 0xd8]",
+    "cmp rax, qword ptr {TERRAIN}",
+    "jne @plain",
+    "cmp edx, 87380",
+    "jmp @done",
+    "plain:",
+    "cmp edx, 0xffff",
+    "done:"
+   ]
   }
  ]
 }

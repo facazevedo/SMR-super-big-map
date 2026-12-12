@@ -481,6 +481,11 @@ check(rel_sites["27BE8F"], "Mars.exe profile converts the height circle's 32-bit
 for _, rva in ipairs({ "27C066", "27C0B8", "27C17C", "27C1CC", "27C183", "27C190", "27C136", "27C26A" }) do
 	check(not rel_sites[rva], "Mars.exe profile keeps the height circle raw at " .. rva)
 end
+-- terrain.SetHeightCircle refused heights above 0xFFFF before calling the core: on the registered
+-- terrain the limit is the patched ceiling (87380), elsewhere it stays 0xFFFF.
+check(dbg_sites["6357B6"] and rel_sites["5CCC54"], "SetHeightCircle accepts heights up to the patched ceiling")
+check(count(dbg_code, "81fb54550100") == 1 and count(profile_code("HeightPatch/sbm_height_patch_EBDD551DD22BECC3.txt"),
+	"81fa54550100") == 1, "the ceiling compare is 87380 in both executables")
 for s = 0, 65535, 97 do
 	local w = (s * 699052) >> 19
 	check((3 * w + 2) >> 2 == s, "a stored height survives the setter's round trip: " .. s)

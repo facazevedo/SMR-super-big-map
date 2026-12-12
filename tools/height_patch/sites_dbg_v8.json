@@ -459,6 +459,20 @@
     "mov dword ptr [rsp + 0x20], ecx",
     "mov dword ptr [rsp + 0x24], 0x5a4d4253"
    ]
+  },
+  {
+   "ea": 5375219638,
+   "expect": "cmp ebx, 0xffff",
+   "lines": [
+    "mov rax, qword ptr [r12 + 0xd8]",
+    "cmp rax, qword ptr {TERRAIN}",
+    "jne @plain",
+    "cmp ebx, 87380",
+    "jmp @done",
+    "plain:",
+    "cmp ebx, 0xffff",
+    "done:"
+   ]
   }
  ]
 }

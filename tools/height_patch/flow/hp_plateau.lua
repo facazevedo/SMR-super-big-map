@@ -38,7 +38,11 @@ CreateRealTimeThread(function()
 		r.rebuild_ms = GetPreciseTicks() - t0
 		r.get_z = map.buildable:GetZ(q, hr)
 		r.hex_max = HexMaxHeight(map, q, hr)
-		local shape_ok, shape = pcall(GetEntityBuildShape, P.entity)
+		local template = rawget(_G, "BuildingTemplates") and BuildingTemplates[P.entity]
+		local class = g_Classes[template and template.template_class or P.entity]
+		local entity = template and template.entity or class and class.entity or P.entity
+		r.entity = entity
+		local shape_ok, shape = pcall(GetEntityBuildShape, entity)
 		r.shape = shape_ok and type(shape) == "table" and #shape or tostring(shape)
 		local obj = PlaceObjectIn("Shapeshifter", map)
 		obj:SetPos(center)
