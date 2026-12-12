@@ -362,6 +362,9 @@ map.buildable = setmetatable({ z_grid = z_grid({ ["1,1"] = 52586, ["2,2"] = 6553
 	{ __index = Buildable })
 local other = setmetatable({ z_grid = z_grid({ ["1,1"] = 52586 }) }, { __index = Buildable })
 check(map.buildable:GetZ(1, 1) == 52586, "unbound, z values are the surface's own heights")
+-- The class rebuild after code mods load (ClassesBuilt) puts the game's own GetZ back on the class
+-- after the mod installed its wrapper (live, 1.2): binding installs it again.
+Buildable.GetZ = function(self, q, r) return self.z_grid:get(q, r) end
 globals.CurrentMap = map
 HP.Enable(map, "test")
 check(map.buildable:GetZ(1, 1) == 70114, "bound, GetZ answers the world height of a stored z (the 701 m pad)")
@@ -370,6 +373,13 @@ check(map.buildable:GetZ(4, 4) == 87377, "the highest stored z is 87377 world")
 check(map.buildable:GetZ(2, 2) == 65535 and map.buildable:GetZ(3, 3) == 65534,
 	"UnbuildableZ and InitBuildableGrid's marker are never converted")
 check(other:GetZ(1, 1) == 52586, "another map's grid (an underground) is never converted")
+HP.InstallBuildableUnits()
+check(map.buildable:GetZ(1, 1) == 70114, "installing again never wraps the wrapper (no double conversion)")
+check(HP.Disable("test") and HP.Enable(map, "test") and map.buildable:GetZ(1, 1) == 70114,
+	"binding again keeps a single conversion")
+check(read("Code/sbm_height_patch.lua"):find("state.last_error = nil\n\tHeightPatch.InstallBuildableUnits()", 1, true)
+	or read("Code/sbm_height_patch.lua"):find("state.last_error = nil\r\n\tHeightPatch.InstallBuildableUnits()", 1, true),
+	"binding a surface installs the buildable units")
 check(HP.StoredBuildable(map.buildable) and not HP.StoredBuildable(other), "only the bound surface's grid is stored units")
 
 local hex_grid = {}

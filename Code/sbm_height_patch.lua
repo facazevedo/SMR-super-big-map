@@ -298,6 +298,7 @@ function HeightPatch.Enable(map, reason)
 	end
 	state.bound = map
 	state.last_error = nil
+	HeightPatch.InstallBuildableUnits()
 	log("bound (" .. tostring(reason) .. "): " .. tostring(out))
 	local msg = Global("Msg")
 	if type(msg) == "function" then msg("SuperBigMapHeightPatchChanged", map, true) end
@@ -533,14 +534,22 @@ local function wrap_global(name, make)
 	return true
 end
 
+-- Wraps BuildableGrid.GetZ, ProcessBuildableGrid, InitBuildableGrid and the stale-hex resolver.
+-- Runs at load and again whenever the patch binds a surface: the class rebuild after code mods load
+-- (ClassesBuilt) puts the game's own GetZ back on the class, which left Lua reading stored z
+-- values on a patched surface (live, 1.2). A class method that is not one of the mod's wrappers is
+-- the game's current one and becomes the original; a wrapper is never wrapped again.
 function HeightPatch.InstallBuildableUnits()
 	local class = buildable_class()
-	if class then
-		state.original_get_z = state.original_get_z or class.GetZ
+	state.get_z_wrappers = state.get_z_wrappers or setmetatable({}, { __mode = "k" })
+	local wrappers = state.get_z_wrappers
+	if class and type(class.GetZ) == "function" and not wrappers[class.GetZ] then
+		state.original_get_z = class.GetZ
 		local original_get_z = state.original_get_z
-		if type(original_get_z) == "function" then
+		do
 			local unbuildable = HeightPatch.UNBUILDABLE_Z
-			class.GetZ = function(self, q, r)
+			local wrapper
+			wrapper = function(self, q, r)
 				local z = original_get_z(self, q, r)
 				local bound = state.bound
 				if bound ~= nil and type(z) == "number" and z < unbuildable - 1 and not state.raw_get_z
@@ -549,6 +558,8 @@ function HeightPatch.InstallBuildableUnits()
 				end
 				return z
 			end
+			wrappers[wrapper] = true
+			class.GetZ = wrapper
 		end
 	end
 	wrap_global("InitBuildableGrid", function(original)

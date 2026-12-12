@@ -2,7 +2,8 @@
 option on -> new expanded colony (15S67E) -> patch bound during the stretch -> save -> load ->
 Apply -> heights above 655.35 m (whole-map elevation reading, construction flatten on the highest
 hex) -> option off in the colony keeps the patch bound (locked, version 1262) -> exit to the main
-menu releases it. --retail: Steam's Mars.exe. Results in out/flow.json (out_retail/)."""
+menu releases it. --retail: Steam's Mars.exe. --from-save: reuse the save of the previous run
+instead of creating a colony. Results in out/flow.json (out_retail/)."""
 import json, sys, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
@@ -36,13 +37,18 @@ MENU = ("(function() local S; for _, m in ipairs(ModsLoaded or {}) do if m.id ==
         " return { menu = GetPreGameMainMenu() ~= nil,"
         " gameplay = GameState.gameplay and true or false, main_map = rawget(_G, 'MainMap') and true or false,"
         " bound = S and S.HeightPatch.Status().bound or false } end)()")
+FROM_SAVE = "--from-save" in sys.argv[1:]
+previous = json.loads((OUT / "flow.json").read_text()) if FROM_SAVE else {}
 res, problems = {}, []
 try:
     res["boot"] = g.start()
     res["option_on"] = flow(g, "hp_option.lua", "option_on", on=True)
     log("option on: %s" % json.dumps(res["option_on"]))
-    g.run("fresh_colony.lua", R.site_params("15S67E", phobos=False, save=True, label="hp"))
-    created = g.wait("SBM_DUAL_FRESH", ("done", "error"), 1500)
+    if FROM_SAVE:
+        created = {"t1": True, "saves": {"previous": {"file": previous["save"]}}}
+    else:
+        g.run("fresh_colony.lua", R.site_params("15S67E", phobos=False, save=True, label="hp"))
+        created = g.wait("SBM_DUAL_FRESH", ("done", "error"), 1500)
     res["created"] = {k: v for k, v in created.items() if k not in ("snapshot",)}
     res["failures"] = g.state("(function() local S; for _, m in ipairs(ModsLoaded) do if m.id == 'SuperBigMap' then S = rawget(m.env, 'SuperBigMap') end end "
                               "return {stretch = MainMap and MainMap.SuperBigMapSurfaceStretchFailed, optimization = S and S.State.optimization_failures, "
@@ -90,12 +96,17 @@ try:
     elif raw.get("max", 0) > 49151 and not (65535 < area.get("max", 0) <= 87380
                                             and area["max"] >= hi.get("expected_max_at_least", 0)):
         problems.append("the whole-map elevation reading is capped: %s" % area)
-    hexz = (hi.get("hex") or {}).get("z", 0)
+    target = hi.get("target") or 0
     before, after = hi.get("before") or {}, hi.get("after") or {}
-    if hexz <= 65535:
-        problems.append("no buildable hex above 655.35 m to flatten (z %s)" % hexz)
-    elif not (abs(after.get("center", 0) - hexz) <= 150 and after.get("min", 0) >= min(before.get("min", 0), hexz) - 150):
-        problems.append("the flatten above 655.35 m wrapped: hex %s before %s after %s" % (hexz, before, after))
+    if target <= 65535:
+        problems.append("no ground above 655.35 m to flatten (target %s)" % target)
+    elif not (abs(after.get("center", 0) - target) <= 150 and after.get("min", 0) >= min(before.get("min", 0), target) - 150):
+        problems.append("the flatten above 655.35 m wrapped (%s): target %s before %s after %s"
+                        % (hi.get("mode"), target, before, after))
+    hexz = (hi.get("hex") or {}).get("z", 0)
+    hext = (hi.get("hex") or {}).get("terrain", 0)
+    if hexz and abs(hexz - hext) > 600:
+        problems.append("BuildableGrid.GetZ is not in world units: z %s on ground at %s" % (hexz, hext))
     g.screenshot(OUT / "high.png")
     res["option_off"] = flow(g, "hp_option.lua", "option_off", on=False)
     res["after_off"] = flow(g, "hp_state.lua", "after_off")
