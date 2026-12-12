@@ -666,7 +666,7 @@ class RetailTest(unittest.TestCase):
         dark = {"current": True, "environment": "Underground", "expanded": True, "strength": 100,
                 "mark": checks.MARK_FLAG, "status": {"marking": True}}
         off = dict(dark, environment="Surface", strength=0, mark=0, status={"marking": False})
-        value = {"boot": {"revision": 411442, "mods": ["SuperBigMap", "TCLoff7"], "mod_errors": False, "build": status},
+        value = {"boot": {"revision": checks.EXPECTED_BUILD["nda"]["lua"], "mods": ["SuperBigMap", "TCLoff7"], "mod_errors": False, "build": status},
                  "after_start": {"build": status}, "fresh": created(False, saves={}),
                  "underground": dark, "set_vanilla": dict(off, environment="Underground", strength=90),
                  "set_restored": dark, "surface": off}
@@ -708,11 +708,11 @@ class RetailTest(unittest.TestCase):
         # The release Mars.exe cannot inspect ModEditor.Open's environment; the editor fallback
         # mounts the same payload and must count as working darkness.
         status = build_status("nda", debug_executable=False, shader_route="editor")
-        result = self.result(boot={"revision": 411442, "mods": ["SuperBigMap"], "build": status})
+        result = self.result(boot={"revision": checks.EXPECTED_BUILD["nda"]["lua"], "mods": ["SuperBigMap"], "build": status})
         self.assertFalse(any("darkness" in p for p in checks.retail_problems(result, {})))
         self.assertEqual(checks.build_problems("nda", build_status("nda", shader_route="editor")), [])
         ged = build_status("nda", debug_executable=False, shader_route="ged_unserialize", mesh_route="recovered")
-        result = self.result(boot={"revision": 411442, "mods": ["SuperBigMap"], "build": ged},
+        result = self.result(boot={"revision": checks.EXPECTED_BUILD["nda"]["lua"], "mods": ["SuperBigMap"], "build": ged},
                              after_start={"build": ged})
         self.assertEqual(checks.retail_problems(result, {}), [])
         self.assertTrue(checks.build_problems("nda", build_status("nda", shader_route="direct")))
@@ -724,11 +724,11 @@ class RetailTest(unittest.TestCase):
         self.assertTrue(any("mesh route" in p for p in checks.retail_problems(
             self.result(after_start={"build": no_mesh}), {})))
         debug = build_status("nda")
-        self.assertTrue(checks.retail_problems(self.result(boot={"revision": 411442, "mods": ["SuperBigMap"],
+        self.assertTrue(checks.retail_problems(self.result(boot={"revision": checks.EXPECTED_BUILD["nda"]["lua"], "mods": ["SuperBigMap"],
                                                                  "build": debug}), {}))
         no_shader = build_status("nda", debug_executable=False, shader_route="not mounted", darkness_active=False)
         self.assertTrue(any("darkness" in p for p in checks.retail_problems(
-            self.result(boot={"revision": 411442, "mods": ["SuperBigMap"], "build": no_shader}), {})))
+            self.result(boot={"revision": checks.EXPECTED_BUILD["nda"]["lua"], "mods": ["SuperBigMap"], "build": no_shader}), {})))
         failed = created(False, saves={}, t1=False, surface_error="CPU mesh resource unavailable")
         self.assertTrue(any("START" in p for p in checks.retail_problems(self.result(fresh=failed), {})))
         self.assertTrue(checks.retail_problems(self.result(fresh=None), {}))
@@ -770,6 +770,8 @@ class OptionsPageTest(unittest.TestCase):
             "option_rows": ["DISPLAY", "VIDEO", "MODS", "CREDITS"],
             "account_value": "unset", "new_colony_zoom": 900,
             "page": {"info_entry": "Info", "entries": ["Info"], "rows": [
+                {"id": checks.OVERVIEW_ROWS[0][0], "name": checks.OVERVIEW_ROWS[0][1], "enabled": True},
+                {"id": checks.OVERVIEW_ROWS[1][0], "name": checks.OVERVIEW_ROWS[1][1], "enabled": True},
                 {"id": checks.ACCOUNT_ZOOM_OPTION, "name": checks.ZOOM_LABEL, "checkbox": False, "checked": False,
                  "enabled": True, "value": 900, "slider": 900},
                 {"id": checks.SCALING_OPTION, "name": checks.SCALING_LABEL, "checkbox": True, "checked": False,
@@ -791,14 +793,14 @@ class OptionsPageTest(unittest.TestCase):
     def test_account_choice_is_shown(self):
         checked = self.probe(account_value=True)
         self.assertTrue(checks.options_problems(checked))
-        checked["page"]["rows"][1]["checked"] = True
+        checked["page"]["rows"][3]["checked"] = True
         self.assertTrue(checks.options_problems(checked))
         checked["clicks"] = [{"checked": False, "value": False}, {"checked": True, "value": True}]
         self.assertEqual(checks.options_problems(checked), [])
 
     def test_disabled_row_or_dead_clicks_fail(self):
         disabled = self.probe()
-        disabled["page"]["rows"][1]["enabled"] = False
+        disabled["page"]["rows"][3]["enabled"] = False
         self.assertTrue(checks.options_problems(disabled))
         self.assertTrue(checks.options_problems(self.probe(clicks=[{"checked": False, "value": False}] * 2)))
         self.assertTrue(checks.options_problems(self.probe(clicks=[])))
@@ -815,23 +817,23 @@ class OptionsPageTest(unittest.TestCase):
         # Outside a map the page shows the zoom new expanded colonies start with, as the account holds it.
         chosen = self.probe(new_colony_zoom=600)
         self.assertTrue(checks.options_problems(chosen))
-        chosen["page"]["rows"][0]["value"] = chosen["page"]["rows"][0]["slider"] = 600
+        chosen["page"]["rows"][2]["value"] = chosen["page"]["rows"][2]["slider"] = 600
         self.assertEqual(checks.options_problems(chosen), [])
         for broken in ("missing", "session", "second", "label", "disabled", "slider"):
             probe = self.probe()
             rows = probe["page"]["rows"]
             if broken == "missing":
-                del rows[0]
+                del rows[2]
             elif broken == "session":
                 rows.append({"id": checks.ZOOM_OPTION, "name": checks.ZOOM_LABEL, "enabled": True})
             elif broken == "second":
                 rows.reverse()
             elif broken == "label":
-                rows[0]["name"] = "Max Zoom"
+                rows[2]["name"] = "Max Zoom"
             elif broken == "disabled":
-                rows[0]["enabled"] = False
+                rows[2]["enabled"] = False
             else:
-                rows[0]["slider"] = 100
+                rows[2]["slider"] = 100
             self.assertTrue(checks.options_problems(probe), broken)
         self.assertTrue(checks.options_problems(self.probe(new_colony_zoom=None)))
 
@@ -861,7 +863,9 @@ class OptionsExpandedTest(unittest.TestCase):
                 "default_zoom_out": self.VANILLA * percent / 100, "zoom_plus": percent > 100}
 
     def probe(self, value, steps=()):
-        rows = [{"id": checks.ZOOM_OPTION, "enabled": True, "value": value, "slider": value},
+        rows = [{"id": checks.OVERVIEW_ROWS[0][0], "name": checks.OVERVIEW_ROWS[0][1], "enabled": True},
+                {"id": checks.OVERVIEW_ROWS[1][0], "name": checks.OVERVIEW_ROWS[1][1], "enabled": True},
+                {"id": checks.ZOOM_OPTION, "enabled": True, "value": value, "slider": value},
                 {"id": checks.SCALING_OPTION, "enabled": True, "value": False, "slider": False}]
         return {"stage": "done", "closed": True, "page": {"rows": rows}, "percent": value,
                 "display": ["Brightness", "UIScale"], "zoom_categories": [checks.MOD_PAGE],
@@ -900,7 +904,7 @@ class OptionsExpandedTest(unittest.TestCase):
         first["camera"]["zoom_out"] = 20000
         self.assertTrue(checks.options_expanded_problems(first, second))  # read in overview
         first, second = self.passing()
-        second["percent"] = second["page"]["rows"][0]["value"] = 900
+        second["percent"] = second["page"]["rows"][2]["value"] = 900
         self.assertTrue(checks.options_expanded_problems(first, second))  # lost on reload
         first, second = self.passing()
         second["camera"]["zoom_out"] = 5400
@@ -931,7 +935,7 @@ class OptionsExpandedTest(unittest.TestCase):
         for broken in ("lost", "display", "camera", "default", "changed"):
             first, second = self.probe(500), self.probe(500)
             if broken == "lost":
-                second["percent"] = second["page"]["rows"][0]["value"] = second["page"]["rows"][0]["slider"] = 900
+                second["percent"] = second["page"]["rows"][2]["value"] = second["page"]["rows"][2]["slider"] = 900
             elif broken == "display":
                 first["display"].append(checks.ZOOM_OPTION)
             elif broken == "camera":

@@ -12,7 +12,8 @@ STOCK_BUFFER = 96 * 1024 * 1024
 PHOBOS_BUFFER = 128 * 1024 * 1024
 MARK_FLAG = 1396853041
 EXPECTED_BUILD = {
-    "nda": {"id": "nda_server", "lua": 411442, "assets": 35150, "shader_route": "recovered", "mesh_route": "console"},
+    # Steam app 3215050: the public 1.2 release since 2026-12-09 (nda_server, Lua 411442, preceded it).
+    "nda": {"id": "steam_1_2", "lua": 411514, "assets": 35171, "shader_route": "recovered", "mesh_route": "console"},
     "local": {"id": "legacy_1_1", "lua": 405907, "assets": 33225, "shader_route": "direct", "mesh_route": "direct"},
 }
 # The release executables (the default; what players run). The Steam release Mars.exe reaches the
@@ -418,7 +419,7 @@ def retail_boot_problems(result, info):
         problems.append(f"mod load errors: {boot['mod_errors']!r}")
     problems += dlc_problems(boot)
     status = boot.get("build") or {}
-    if status.get("id") != "nda_server" or status.get("known") is not True:
+    if status.get("id") != EXPECTED_BUILD["nda"]["id"] or status.get("known") is not True:
         problems.append(f"build detected as {status.get('id')!r}")
     if status.get("debug_executable") is not False:
         problems.append("the release executable was taken for the debugging one")
@@ -560,9 +561,30 @@ ZOOM_DEFAULT = 900
 ZOOM_SEQUENCE = [100, 500]
 
 
-def zoom_row(page):
+# The overview's Background and Planet Zoom rows come first (owner 2026-11-06: "an option above Max
+# Zoom Level"), then Max Zoom Level.
+OVERVIEW_ROWS = [("SuperBigMapOverviewBackground", "Background"), ("SuperBigMapPlanetZoom", "Planet Zoom")]
+
+
+def overview_rows_problems(name, page):
     rows = (page or {}).get("rows") or []
-    return rows[0] if rows and rows[0].get("id") == ZOOM_OPTION else None
+    got = [(row.get("id"), row.get("name")) for row in rows[:len(OVERVIEW_ROWS)]]
+    if got != OVERVIEW_ROWS:
+        return [f"the overview rows {name} are {got!r}, expected {OVERVIEW_ROWS!r} first"]
+    return []
+
+
+def first_setting_row(page):
+    """The first row after the overview's Background and Planet Zoom."""
+    rows = (page or {}).get("rows") or []
+    ids = {row_id for row_id, _ in OVERVIEW_ROWS}
+    rest = [row for row in rows if row.get("id") not in ids]
+    return rest[0] if rest else None
+
+
+def zoom_row(page):
+    row = first_setting_row(page)
+    return row if row and row.get("id") == ZOOM_OPTION else None
 
 
 def zoom_camera_problems(name, camera, percent, vanilla):
@@ -592,8 +614,9 @@ def new_colony_zoom_row_problems(page, expected):
     if len(zoom) != 1:
         return problems + [f"page rows {rows!r} lack the new-colony Max Zoom Level"]
     row = zoom[0]
-    if rows[0] is not row:
-        problems.append(f"Max Zoom Level is not the first row: {[r.get('id') for r in rows]!r}")
+    problems += overview_rows_problems("on the main menu page", page)
+    if first_setting_row(page) is not row:
+        problems.append(f"Max Zoom Level does not follow the overview rows: {[r.get('id') for r in rows]!r}")
     if row.get("name") != ZOOM_LABEL:
         problems.append(f"new-colony zoom label {row.get('name')!r}")
     if row.get("enabled") is not True:
@@ -649,9 +672,10 @@ def zoom_page_problems(name, probe):
     problems = []
     if probe.get("closed") is not True:
         problems.append(f"the in-game menu stayed open {name}")
+    problems += overview_rows_problems(name, probe.get("page"))
     row = zoom_row(probe.get("page"))
     if not row:
-        problems.append(f"Max Zoom Level is not the first row {name}: {(probe.get('page') or {}).get('rows')!r}")
+        problems.append(f"Max Zoom Level does not follow the overview rows {name}: {(probe.get('page') or {}).get('rows')!r}")
     elif row.get("enabled") is not True:
         problems.append(f"the Max Zoom Level row is disabled {name}")
     if not any(r.get("id") == SCALING_OPTION for r in (probe.get("page") or {}).get("rows") or []):

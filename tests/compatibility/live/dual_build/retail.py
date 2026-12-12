@@ -24,8 +24,9 @@ def launch_env(harness, projects, driver):
     import test_audio  # noqa: E402
     installed = steam_install.find_build()
     exe = installed.exe.with_name("Mars.exe")
-    if installed.branch != "nda_server" or not exe.is_file():
-        raise RuntimeError("Steam must have the nda_server release executable installed")
+    # The public 1.2 release since 2026-12-09; nda_server preceded it.
+    if installed.branch not in ("public", "nda_server") or not exe.is_file():
+        raise RuntimeError(f"Steam must have the 1.2 release executable installed (branch {installed.branch!r})")
     hook = instances.ensure_boot_hook()
     test_audio.ensure_master_volume_zero()  # owner rule: every game test runs muted
     env = instances.boot_env(os.environ, guard_path=cli.MODS_GUARD_LUA, projects=projects, project_hook=driver)
