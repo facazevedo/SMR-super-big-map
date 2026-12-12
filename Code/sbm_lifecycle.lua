@@ -309,7 +309,7 @@ local function InstallResetGameSessionGuard()
 	end
 	State.reset_game_session_wrapper = wrapper
 	State.reset_game_session_version = MAIN_MENU_GUARD_VERSION
-	rawset(_G, "ResetGameSession", wrapper)
+	Engine.SetGameGlobal("ResetGameSession", wrapper)
 	return true
 end
 
@@ -339,7 +339,7 @@ local function InstallPreGameMainMenuResetGuard()
 	end
 	State.open_pregame_main_menu_reset_wrapper = wrapper
 	State.open_pregame_main_menu_reset_version = MAIN_MENU_GUARD_VERSION
-	rawset(_G, "OpenPreGameMainMenu", wrapper)
+	Engine.SetGameGlobal("OpenPreGameMainMenu", wrapper)
 	return true
 end
 
@@ -407,7 +407,7 @@ local function InstallGameEntryGuard(global_name)
 	end
 	State[wrapper_key] = wrapper
 	State[version_key] = MAIN_MENU_GUARD_VERSION
-	rawset(_G, global_name, wrapper)
+	Engine.SetGameGlobal(global_name, wrapper)
 	return true
 end
 
@@ -961,14 +961,14 @@ InstallRestoreInGameInterfaceGuard = function()
 		end
 	end
 	State.restore_in_game_interface_wrapper = wrapper
-	rawset(_G, "RestoreInGameInterfaceOnLoadGame", wrapper)
+	Engine.SetGameGlobal("RestoreInGameInterfaceOnLoadGame", wrapper)
 end
 
 UninstallRestoreInGameInterfaceGuard = function()
 	local State = SuperBigMap.State or {}
 	if rawget(_G, "RestoreInGameInterfaceOnLoadGame") == State.restore_in_game_interface_wrapper
 		and type(State.original_restore_in_game_interface_on_load_game) == "function" then
-		rawset(_G, "RestoreInGameInterfaceOnLoadGame",
+		Engine.SetGameGlobal("RestoreInGameInterfaceOnLoadGame",
 			State.original_restore_in_game_interface_on_load_game)
 	end
 	State.restore_in_game_interface_wrapper = nil

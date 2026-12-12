@@ -13,7 +13,7 @@ env.GetHeatAtXY,env.GetHeatAt=global_xy,global_obj
 env.IsPoint=function(o) return type(o)=="table" and o.xy end
 env.SuperBigMap={Config={CLAMP_HEAT_QUERIES=true},SectorGrid={IsModMap=function(m) return m.expanded end},
 	Engine={Global=function(k)return env[k] end,ClassTable=function()return class end,
-	SafeCall=function(f,...)return f(...) end}}
+	SafeCall=function(f,...)return f(...) end,SetGameGlobal=function(k,v) rawset(env,k,v) end}}
 assert(loadfile("Code/sbm_heat_safety.lua","t",env))()
 local heat=env.SuperBigMap.HeatSafety
 heat.ApplyModBehavior()

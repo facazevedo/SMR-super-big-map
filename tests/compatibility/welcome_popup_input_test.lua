@@ -110,7 +110,8 @@ local globals = {
 	PlayVoicedText = function() end,
 }
 local SuperBigMap = {
-	Engine = { Global = function(name) return globals[name] end, SafeCall = function(f, ...) return pcall(f, ...) end },
+	Engine = { Global = function(name) return globals[name] end, SafeCall = function(f, ...) return pcall(f, ...) end,
+		SetGameGlobal = function(name, value) globals[name] = value end },
 	State = {},
 	Diagnostics = {},
 }

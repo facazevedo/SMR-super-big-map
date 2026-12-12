@@ -46,6 +46,20 @@ function Engine.Global(name)
 	return rawget(_G, name)
 end
 
+-- Replaces a game global (an engine function the game's own code calls) for the game's callers.
+-- Mods run in a sandbox (CommonLua/Modding/Mod.lua, LuaModEnv): this module's _G is the mod's own
+-- environment, so rawset(_G, name, f) only shadows the name inside the mod and the game keeps
+-- calling its own function (live, height patch version 1269). An ordinary assignment goes through
+-- the sandbox's __newindex into the game's globals; any shadow is cleared first, because an
+-- assignment to a key the environment already holds never reaches __newindex. Outside the sandbox
+-- both steps write the same table. Removing a global the game does not have is a no-op (the
+-- sandbox asserts on new globals).
+function Engine.SetGameGlobal(name, value)
+	rawset(_G, name, nil)
+	if value == nil and rawget(_G, name) == nil then return end
+	_G[name] = value
+end
+
 -- The largest object scale (percent) the engine accepts: const.GameObjectMaxScale, 2047 on both
 -- supported builds (SetScale clamps there). Vanilla authors decorations up to 600%, so the stretch
 -- must not clamp them lower. const.MaxScale (250) is only the editor's default slider range.

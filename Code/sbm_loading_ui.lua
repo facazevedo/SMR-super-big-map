@@ -469,7 +469,7 @@ local function PatchWelcomeVoiceTiming()
 	if current == State.loading_ui_welcome_voice_wrapper
 		and type(State.original_set_popup_notification_text) == "function" then
 		current = State.original_set_popup_notification_text
-		rawset(_G, "SetPopupNotificationText", current)
+		Engine.SetGameGlobal("SetPopupNotificationText", current)
 	end
 	if type(current) ~= "function" then return false end
 	local original = current
@@ -490,10 +490,10 @@ local function PatchWelcomeVoiceTiming()
 				end
 				return play(text, ...)
 			end
-			rawset(_G, "PlayVoicedText", suppress_welcome)
+			Engine.SetGameGlobal("PlayVoicedText", suppress_welcome)
 			local ok, result = pcall(original, dialog, context, ...)
 			if Global("PlayVoicedText") == suppress_welcome then
-				rawset(_G, "PlayVoicedText", play)
+				Engine.SetGameGlobal("PlayVoicedText", play)
 			end
 			if not ok then error(result) end
 			if suppressed then
@@ -508,7 +508,7 @@ local function PatchWelcomeVoiceTiming()
 	State.original_set_popup_notification_text = original
 	State.loading_ui_welcome_voice_wrapper = wrapper
 	State.loading_ui_welcome_voice_patch_version = WELCOME_VOICE_PATCH_VERSION
-	rawset(_G, "SetPopupNotificationText", wrapper)
+	Engine.SetGameGlobal("SetPopupNotificationText", wrapper)
 	return true
 end
 
@@ -545,7 +545,7 @@ local function RestoreWelcomeVoiceTimingPatch()
 	local wrapper = State.loading_ui_welcome_voice_wrapper
 	local original = State.original_set_popup_notification_text
 	if Global("SetPopupNotificationText") == wrapper and type(original) == "function" then
-		rawset(_G, "SetPopupNotificationText", original)
+		Engine.SetGameGlobal("SetPopupNotificationText", original)
 	end
 	State.original_set_popup_notification_text = nil
 	State.loading_ui_welcome_voice_wrapper = nil

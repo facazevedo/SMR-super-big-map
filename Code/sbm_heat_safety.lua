@@ -147,7 +147,7 @@ local function Install()
 	if type(get_heat_at) == "function" then
 		original_global_get_heat_at = get_heat_at
 		local is_valid = Global("IsValid")
-		rawset(_G, "GetHeatAt", function(obj)
+		Engine.SetGameGlobal("GetHeatAt", function(obj)
 			if type(obj) == "table" and (type(is_valid) ~= "function" or is_valid(obj) == true)
 				and type(obj.GetMap) == "function" then
 				-- A valid object answers GetMap/GetPosXYZ directly; no protected calls needed.
@@ -174,7 +174,7 @@ local function Install()
 	end
 	if type(get_heat_at_xy) == "function" then
 		original_global_get_heat_at_xy = get_heat_at_xy
-		rawset(_G, "GetHeatAtXY", function(x, y)
+		Engine.SetGameGlobal("GetHeatAtXY", function(x, y)
 			local is_point = Global("IsPoint")
 			if type(is_point) == "function" and is_point(x) then
 				x, y = x:xy()
@@ -216,8 +216,8 @@ function HeatSafety.RestoreVanillaBehavior()
 		if original_get_heat_at then HeatGrid.GetHeatAt = original_get_heat_at end
 		if original_get_heat_at_xy then HeatGrid.GetHeatAtXY = original_get_heat_at_xy end
 	end
-	if original_global_get_heat_at then rawset(_G, "GetHeatAt", original_global_get_heat_at) end
-	if original_global_get_heat_at_xy then rawset(_G, "GetHeatAtXY", original_global_get_heat_at_xy) end
+	if original_global_get_heat_at then Engine.SetGameGlobal("GetHeatAt", original_global_get_heat_at) end
+	if original_global_get_heat_at_xy then Engine.SetGameGlobal("GetHeatAtXY", original_global_get_heat_at_xy) end
 	original_get_heat_at = false
 	original_get_heat_at_xy = false
 	original_global_get_heat_at = false
