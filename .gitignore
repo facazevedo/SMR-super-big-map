@@ -10,3 +10,5 @@ tools/height_patch/flow/out/
 tools/height_patch/flow/flow.log
 tools/height_patch/smoke/out/
 tools/height_patch/smoke/*.log
+tools/height_patch/flow/out_retail/
+tools/height_patch/flow/flow_retail.log

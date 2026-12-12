@@ -23,7 +23,14 @@ def flow(g, name, label, limit=120, **params):
     run(g, name, dict(params, label=label))
     return g.wait("SBM_HP_FLOW and SBM_HP_FLOW[%r]" % label, ("done", "error"), limit)
 
-g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "sbm-hp-flow", [ROOT, TCL], OUT / "work", log)
+# --retail: Steam's Mars.exe (release) instead of MarsDebug.exe, as its own instance.
+RETAIL = "--retail" in sys.argv[1:]
+if RETAIL:
+    import os
+    os.environ["SBM_DUAL_BUILD_RETAIL"] = "1"
+    OUT = HERE / "out_retail"; OUT.mkdir(exist_ok=True)
+g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "sbm-hp-flow-rel" if RETAIL else "sbm-hp-flow",
+         [ROOT, TCL], OUT / "work", log)
 res = {}
 try:
     res["boot"] = g.start()

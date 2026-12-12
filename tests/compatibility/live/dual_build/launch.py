@@ -5,7 +5,8 @@ usage: launch.py HARNESS nda|local INSTANCE SPEC [SPEC...]
 SPEC is PATH (an unpacked project with metadata.lua) or ID=PATH (a workshop folder holding
 ModContent.fpk, whose id cannot be read from a metadata.lua on disk).
 
-nda   -> Steam app 3215050 (nda_server) MarsDebug.exe through the harness's --mod-project queue.
+nda   -> Steam app 3215050 (nda_server) MarsDebug.exe through the harness's --mod-project queue
+         (its Mars.exe with SBM_DUAL_BUILD_RETAIL=1).
 local -> C:/Games/Surviving Mars Relaunched/MarsDebug.exe (405907). Its mod manager has no
          project queue, so a GatherModDefFolders hook replaces the mod folders for this process
          only. The shared AppData Mods folder is never touched.
@@ -103,6 +104,9 @@ def main(argv):
 
         args = ["daemon", "start", "--json", "--instance", instance, "--steam", "--headless",
                 "--timeout", "240"]
+        # SBM_DUAL_BUILD_RETAIL=1: Steam's retail Mars.exe beside its MarsDebug.exe.
+        if os.environ.get("SBM_DUAL_BUILD_RETAIL") == "1":
+            args.append("--retail")
         for f in folders:
             args += ["--mod-project", str(f)]
     else:
