@@ -68,14 +68,20 @@ def asm(text, addr):
     return bytes(enc)
 
 
-def flags_live_after(img, ea_after):
-    """True when EFLAGS may be read after ea_after before being written (linear scan, conservative)."""
+def flags_live_after(img, ea_after, hops=0):
+    """True when EFLAGS may be read after ea_after before being written (linear scan, conservative;
+    a direct `jmp imm` is followed up to `hops` times, an indirect one counts as a read)."""
     for ins in img.insns(ea_after, 30):
         m = ins.mnemonic
         if m in FLAG_READERS or m.startswith("j") and m not in ("jmp",):
             return True
-        if m in ("jmp", "ret", "call"):
-            return m == "jmp"  # conservative across a jump
+        if m == "jmp":
+            op = ins.operands[0] if ins.operands else None
+            if hops > 0 and op is not None and op.type == X86_OP_IMM:
+                return flags_live_after(img, op.imm, hops - 1)
+            return True
+        if m in ("ret", "call"):
+            return False
         if m.startswith(FLAG_WRITERS_PREFIX):
             return False
     return True
@@ -298,7 +304,10 @@ def snippet_scale_load(img, ins, sat=False):
     return lines, None
 
 
-def snippet_unscale_store(img, ins):
+def snippet_unscale_store(img, ins, wide=False):
+    """Store of a world height into a patched buffer: convert to stored units (clamped to 0xFFFF).
+    wide: the source register's full 32 bits are the world value (a 16-bit store of it would wrap
+    above 65535), so convert from the 32-bit register; elsewhere its low 16 bits are stored as before."""
     ops = ins.operands
     if ins.mnemonic != "mov" or ops[0].type != X86_OP_MEM or ops[0].size != 2 or \
             ops[1].type not in (X86_OP_REG, X86_OP_IMM):
@@ -312,8 +321,13 @@ def snippet_unscale_store(img, ins):
     v32 = reg32(v)
     v16 = {"rax": "ax", "rcx": "cx", "rdx": "dx"}.get(v, v + "w")
     addr_expr = ins.op_str.split(",", 1)[0].strip().replace("word ptr ", "")
-    load_v = ("movzx %s, %s" % (v32, ins.reg_name(ops[1].reg))) if ops[1].type == X86_OP_REG \
-        else ("mov %s, %d" % (v32, ops[1].imm & 0xFFFF))
+    if wide and ops[1].type != X86_OP_REG:
+        return None, "wide store needs a register source"
+    if wide:
+        load_v = "mov %s, %s" % (v32, reg32(reg64(ins.reg_name(ops[1].reg))))
+    else:
+        load_v = ("movzx %s, %s" % (v32, ins.reg_name(ops[1].reg))) if ops[1].type == X86_OP_REG \
+            else ("mov %s, %d" % (v32, ops[1].imm & 0xFFFF))
     live = flags_live_after(img, ins.address + ins.size)
     lines = ["push %s" % a, "push %s" % v] + (["pushfq"] if live else []) + [
         "lea %s, %s" % (a, addr_expr), load_v,
@@ -399,12 +413,14 @@ def snippet_terrain_regs(img, ins, spec):
     heights (world*3/4) so hexes up to the patched ceiling fit. `spec["terrain"]` is the memory operand
     holding the function's terrain object; when it is the registered TERRAIN the 32-bit registers in
     spec["regs"] are converted: op "unscale" (evaluator result, world -> stored, capped at ZGRID_MAX) or
-    "scale" (z read from the grid, stored -> world; values >= 0xFFFF are sentinels and kept). Emitted
+    "scale" (z read from the grid, stored -> world; values >= 0xFFFF are sentinels and kept) or "height"
+    (a raw 16-bit terrain height or average, stored -> world, no sentinel). spec["terrain_off"], when
+    given, dereferences the operand once more at that offset (map object -> its terrain). Emitted
     before the kept instruction at ea, or after it with spec["after"]. spec["scratch"] is a free 64-bit
     register (spec["push"] saves it; then the terrain operand must not be rsp-relative). Flags must be
     dead at that point (checked)."""
     after = spec.get("after", False)
-    if flags_live_after(img, ins.address + (ins.size if after else 0)):
+    if flags_live_after(img, ins.address + (ins.size if after else 0), hops=2):
         return None, "flags live at terrain_regs %x" % ins.address
     t, push, op = spec["scratch"], spec.get("push", False), spec["op"]
     if push and "rsp" in spec["terrain"]:
@@ -412,13 +428,16 @@ def snippet_terrain_regs(img, ins, spec):
     if t in [reg64(r) for r in spec["regs"]]:
         return None, "scratch is converted"
     lines = (["push %s" % t] if push else []) + [
-        "mov %s, %s" % (t, spec["terrain"]),
+        "mov %s, %s" % (t, spec["terrain"])] + (
+        ["mov %s, qword ptr [%s + 0x%x]" % (t, t, spec["terrain_off"])] if "terrain_off" in spec else []) + [
         "cmp %s, qword ptr {TERRAIN}" % t] + (["pop %s" % t] if push else []) + ["jne @done"]
     for k, r in enumerate(spec["regs"]):
         r64 = reg64(r)
         if op == "scale":
             lines += ["cmp %s, 0xffff" % r, "jae @next%d" % k,
                       "imul %s, %s, %d" % (r64, r64, MAGIC_43), "shr %s, 19" % r64]
+        elif op == "height":
+            lines += ["imul %s, %s, %d" % (r64, r64, MAGIC_43), "shr %s, 19" % r64]
         elif op == "unscale":
             lines += ["lea %s, [%s + %s*2 + 2]" % (r, r64, r64), "shr %s, 2" % r,
                       "cmp %s, %d" % (r, ZGRID_MAX), "jbe @next%d" % k, "mov %s, %d" % (r, ZGRID_MAX)]
@@ -428,8 +447,21 @@ def snippet_terrain_regs(img, ins, spec):
     return lines + ["done:"], None
 
 
+def snippet_replace(img, ins, spec):
+    """Replace the instruction at spec["ea"] (pinned by spec["expect"], its disassembly) with
+    spec["lines"]. spec["flags"]: the lines write EFLAGS, so they must be dead after it (checked)."""
+    text = "%s %s" % (ins.mnemonic, ins.op_str)
+    if text != spec["expect"]:
+        return None, "replace %x: found %s" % (ins.address, text)
+    if spec.get("flags", False) and flags_live_after(img, ins.address + ins.size):
+        return None, "flags live at replace %x" % ins.address
+    return list(spec["lines"]), None
+
+
 SNIPPETS = {"scale_loads": snippet_scale_load, "scale_loads_sat": snippet_scale_load_sat, "unscale_stores": snippet_unscale_store,
-            "scale_cmps": snippet_scale_cmp, "scale_regs": snippet_scale_regs, "terrain_regs": snippet_terrain_regs}
+            "scale_cmps": snippet_scale_cmp, "scale_regs": snippet_scale_regs, "terrain_regs": snippet_terrain_regs,
+            "unscale_stores32": lambda img, ins: snippet_unscale_store(img, ins, wide=True),
+            "replace": snippet_replace}
 
 
 def build(exe, sites, outp):
@@ -506,7 +538,7 @@ def build(exe, sites, outp):
         for ins in body:
             if ins.address in req:
                 kind = req[ins.address]
-                spec_kind = kind in ("scale_regs", "terrain_regs")
+                spec_kind = kind in ("scale_regs", "terrain_regs", "replace")
                 if spec_kind:
                     lines, why = SNIPPETS[kind](img, ins, specs[ins.address])
                 else:
@@ -517,7 +549,7 @@ def build(exe, sites, outp):
                 if after:
                     cb.code += bytes(ins.bytes)
                 cb.emit(lines); done.append(ins.address)
-                if spec_kind and not after:
+                if spec_kind and not after and kind != "replace":
                     cb.code += bytes(ins.bytes)
             else:
                 cb.code += bytes(ins.bytes)

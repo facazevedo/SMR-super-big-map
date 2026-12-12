@@ -23,7 +23,13 @@ MENU = ("(function() local S; for _, m in ipairs(ModsLoaded or {}) do if m.id ==
         " gameplay = GameState.gameplay and true or false, main_map = rawget(_G, 'MainMap') and true or false,"
         " bound = S and S.HeightPatch.Status().bound or false } end)()")
 
-save = json.loads((HERE / "out" / "flow.json").read_text())["save"]
+# --retail: Steam's Mars.exe (release) instead of MarsDebug.exe, with the save of flow.py --retail.
+RETAIL = "--retail" in sys.argv[1:]
+if RETAIL:
+    import os
+    os.environ["SBM_DUAL_BUILD_RETAIL"] = "1"
+    OUT = HERE / "out_cancel_retail"; OUT.mkdir(exist_ok=True)
+save = json.loads((HERE / ("out_retail" if RETAIL else "out") / "flow.json").read_text())["save"]
 g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "super-big-map", [ROOT, TCL], OUT / "work", log)
 res, problems = {}, []
 try:

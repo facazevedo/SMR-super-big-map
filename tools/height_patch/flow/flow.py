@@ -1,6 +1,8 @@
 """Live flow of the height patch option on Steam 1.2 MarsDebug.exe through smr-harness:
 option on -> new expanded colony (15S67E) -> patch bound during the stretch -> save -> load ->
-Apply -> option off (uninstalled). Results in out/flow.json."""
+Apply -> heights above 655.35 m (whole-map elevation reading, construction flatten on the highest
+hex) -> option off in the colony keeps the patch bound (locked, version 1262) -> exit to the main
+menu releases it. --retail: Steam's Mars.exe. Results in out/flow.json (out_retail/)."""
 import json, sys, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
@@ -29,9 +31,12 @@ if RETAIL:
     import os
     os.environ["SBM_DUAL_BUILD_RETAIL"] = "1"
     OUT = HERE / "out_retail"; OUT.mkdir(exist_ok=True)
-g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "sbm-hp-flow-rel" if RETAIL else "sbm-hp-flow",
-         [ROOT, TCL], OUT / "work", log)
-res = {}
+g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "super-big-map", [ROOT, TCL], OUT / "work", log)
+MENU = ("(function() local S; for _, m in ipairs(ModsLoaded or {}) do if m.id == 'SuperBigMap' then S = rawget(m.env, 'SuperBigMap') end end"
+        " return { menu = GetPreGameMainMenu() ~= nil,"
+        " gameplay = GameState.gameplay and true or false, main_map = rawget(_G, 'MainMap') and true or false,"
+        " bound = S and S.HeightPatch.Status().bound or false } end)()")
+res, problems = {}, []
 try:
     res["boot"] = g.start()
     res["option_on"] = flow(g, "hp_option.lua", "option_on", on=True)
@@ -72,14 +77,53 @@ try:
         res["after_load"] = flow(g, "hp_state.lua", "after_load")
         log("after load: %s" % json.dumps(res["after_load"]))
         g.screenshot(OUT / "loaded.png")
+    else:
+        problems.append("no save was written")
+    if not (res.get("after_load") or {}).get("bound"):
+        problems.append("the loaded colony is not patched")
+    res["high"] = flow(g, "hp_high.lua", "high", limit=300)
+    log("high: %s" % json.dumps(res["high"], default=str))
+    hi = res["high"]
+    area, raw = hi.get("area") or {}, hi.get("raw") or {}
+    if hi.get("error") or not hi.get("bound"):
+        problems.append("the high probe did not run on the patched surface: %s" % hi.get("error"))
+    elif raw.get("max", 0) > 49151 and not (65535 < area.get("max", 0) <= 87380
+                                            and area["max"] >= hi.get("expected_max_at_least", 0)):
+        problems.append("the whole-map elevation reading is capped: %s" % area)
+    hexz = (hi.get("hex") or {}).get("z", 0)
+    before, after = hi.get("before") or {}, hi.get("after") or {}
+    if hexz <= 65535:
+        problems.append("no buildable hex above 655.35 m to flatten (z %s)" % hexz)
+    elif not (abs(after.get("center", 0) - hexz) <= 150 and after.get("min", 0) >= min(before.get("min", 0), hexz) - 150):
+        problems.append("the flatten above 655.35 m wrapped: hex %s before %s after %s" % (hexz, before, after))
+    g.screenshot(OUT / "high.png")
     res["option_off"] = flow(g, "hp_option.lua", "option_off", on=False)
     res["after_off"] = flow(g, "hp_state.lua", "after_off")
     log("after off: %s" % json.dumps(res["after_off"]))
-    g.screenshot(OUT / "off.png")
+    if not res["after_off"].get("bound"):
+        problems.append("turning the option off in a running colony released the patch")
+    run(g, "hp_exit.lua", {})
+    state, deadline = None, time.monotonic() + 180
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        try:
+            state = g.state(MENU, timeout=10)
+        except Exception:
+            continue
+        if isinstance(state, dict) and state.get("menu") and not state.get("gameplay"):
+            break
+    res["menu"] = state
+    log("menu: %s" % json.dumps(state))
+    if not (isinstance(state, dict) and state.get("menu") and not state.get("gameplay") and not state.get("bound")):
+        problems.append("leaving the colony did not release the patch")
+    g.screenshot(OUT / "menu.png")
 finally:
+    res["problems"] = problems
     (OUT / "flow.json").write_text(json.dumps(res, indent=1, default=str))
     try:
         (OUT / "game.log").write_text(g.log_text() or "", encoding="utf-8")
     except Exception:
         pass
     g.stop()
+log("problems: %s" % (problems or "none"))
+sys.exit(1 if problems else 0)

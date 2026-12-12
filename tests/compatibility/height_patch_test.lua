@@ -415,6 +415,47 @@ for _, rva in ipairs({ "AF4AE8", "AF66CE", "AF6D2B", "AFAA8E", "AFAB37", "AFABD9
 	check(rel_sites[rva], "Mars.exe profile converts buildable z at " .. rva)
 end
 
+-- Whole-map GetAreaHeight / GetBoxAreaHeight: the 16-bit min/max/sum loop stays raw (saturated loads
+-- there capped the reading at 655.35 m) and the min, max and average are converted once after the
+-- division, when the map's terrain is the registered one.
+check(gen:find('op == "height"', 1, true) and gen:find('"terrain_off"', 1, true),
+	"the generator converts raw heights in registers behind a map's terrain pointer")
+for _, rva in ipairs({ "6342CD", "63457D" }) do
+	check(dbg_sites[rva], "MarsDebug.exe profile converts the whole-map area height at " .. rva)
+end
+for _, rva in ipairs({ "634271", "634290", "634521", "634540" }) do
+	check(not dbg_sites[rva], "MarsDebug.exe profile keeps the whole-map area loop raw at " .. rva)
+end
+for _, rva in ipairs({ "5CB6AD", "5CBA4D" }) do
+	check(rel_sites[rva], "Mars.exe profile converts the whole-map area height at " .. rva)
+end
+for _, rva in ipairs({ "5CB651", "5CB670", "5CB9F1", "5CBA10" }) do
+	check(not rel_sites[rva], "Mars.exe profile keeps the whole-map area loop raw at " .. rva)
+end
+
+-- FlattenTerrainInShape writes world heights above 65535 (the flatten target is the hex's own z,
+-- up to the patched ceiling): a 16-bit pass of the value wrapped (a pit under buildings above
+-- 655 m). Mars.exe inlines the stores, converted from the full 32-bit register; MarsDebug.exe
+-- passes the 32-bit value and a marker in the setter's 8-byte argument slot, and the setter takes
+-- the full value only when marked (clearing the marker); its other callers are unchanged.
+check(gen:find('"unscale_stores32"', 1, true) and gen:find('"replace": snippet_replace', 1, true),
+	"the generator stores world heights from 32-bit registers")
+for _, rva in ipairs({ "2D2CB3", "2D2CC4", "C247ED", "C2482A", "C249A3", "C249FF", "C24A38" }) do
+	check(dbg_sites[rva], "MarsDebug.exe profile passes the full flatten height at " .. rva)
+end
+for _, rva in ipairs({ "AF6DD5", "AF6E7D", "AF6F97", "AF6FEA", "AF7028" }) do
+	check(rel_sites[rva], "Mars.exe profile stores the full flatten height at " .. rva)
+end
+local function profile_code(path)
+	local parts = {}
+	for hex in read(path):gmatch("\ncode (%x+)") do parts[#parts + 1] = hex:lower() end
+	return table.concat(parts)
+end
+local dbg_code = profile_code("HeightPatch/sbm_height_patch_F496671F1E2FEE48.txt")
+local function count(s, pat) local n = 0 for _ in s:gmatch(pat) do n = n + 1 end return n end
+check(count(dbg_code, "c744242453424d5a") == 5, "the five flatten setter calls mark their 32-bit height")
+check(count(dbg_code, "817d5453424d5a") == 2, "both setter stores read the marked 32-bit height")
+
 -- The stored transform of a standard expansion (8192 from 6144 tiles) is the identity: the stored
 -- values are the source's, and the world transform is the XY ratio.
 local function gcd(a, b) while b ~= 0 do a, b = b, a % b end return a end

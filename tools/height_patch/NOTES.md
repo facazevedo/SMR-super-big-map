@@ -160,3 +160,33 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
   unused int64 hr var Lua could set as a cave flag; not needed by the terrain-gated design.
 - C:\Games\Surviving Mars Relaunched\*.exe is the Relaunched build (different hashes); the Steam 1.2
   copies are ida/MarsDebug.exe and ida/Mars.exe.
+
+## 2026-12-12 session 6: heights above 655.35 m (v8, mod version 1264)
+- Whole-map GetAreaHeight (debug 0x1406341B0, release 0x1405CB590) and its box twin (debug
+  0x140634460, release 0x1405CB930): the edx == 1 path loops over the raw buffer with 16-bit
+  min/max and a 64-bit sum. v7 saturated its loads (scale_loads_sat), so the reading capped at
+  65535. v8 keeps the loop raw and converts eax/esi/edi (average, min, max) once after
+  `div r14; movzx eax, ax` (terrain_regs op "height", terrain = [map slot] + 0xD8 via the new
+  "terrain_off": map at [rbp+0x3B0] / [rbp+0x3A8]). The window is `div r14; movzx eax, ax` (the
+  next instruction is a jmp); flags_live_after follows direct jmps for terrain_regs only, so every
+  v7 cave stays byte-identical.
+- FlattenTerrainInShape writes world heights that can exceed 65535: construction passes no z, so
+  the target is the hex's own z (scaled at C2475B, up to the patched ceiling), and the blend
+  (cvttss2si) lies between it and the current height. All five writes went through 16 bits, so
+  building above 655 m dug a pit (the 15S67E landing site is at 701 m).
+  - Release inlines the setter: its five stores (0x140AF6DD5, 0x140AF6E7D, 0x140AF6F9B,
+    0x140AF6FEA, 0x140AF702C) hold the full value in edi/esi/ebx -> kind unscale_stores32
+    (convert from the 32-bit register, clamp 0xFFFF; unpatched buffers store the low 16 bits as
+    before).
+  - Debug calls the setter 0x1402D2C30(ptr, delta, x, y, uint16 z). Its five call sites
+    (C247ED, C2482A, C249A3, C249FF, C24A38) are rewritten (kind "replace", pinned by the original
+    disassembly) to store the 32-bit value in the 8-byte argument slot plus the marker 'SBMZ'
+    (0x5A4D4253) in its upper half. The setter's two loads (0x1402D2CB3, 0x1402D2CC4) take the
+    dword when marked and clear the marker; its two stores are unscale_stores32. The setter's
+    other callers write only the word and are unchanged.
+  - The buildable z writes at C24815/C24A27 (SetZ of the Lua z param) only run with an explicit z
+    (map generators, before the patch binds); not converted.
+- Still 16-bit: SetHeightCircle core and GridGetTerrainHeight keep their saturated loads (inputs and
+  derived grids capped at 65535).
+- Live check: flow.py (hp_high.lua) compares terrain.GetAreaHeight with the raw grid maximum and
+  flattens one hex on the highest buildable ground with FlattenTerrainInBuildShape.

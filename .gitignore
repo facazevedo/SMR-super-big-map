@@ -16,3 +16,6 @@ tools/height_patch/flow/out_lock/
 tools/height_patch/flow/lock.log
 tools/height_patch/flow/out_cancel/
 tools/height_patch/flow/cancel.log
+tools/height_patch/flow/out_lock_retail/
+tools/height_patch/flow/out_cancel_retail/
+tools/height_patch/flow/*_retail.log

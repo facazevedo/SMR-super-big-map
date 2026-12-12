@@ -28,12 +28,12 @@ patch to the rendered map's terrain only when it is W x H vertices and holds the
 
 Requires Python with pefile, capstone and keystone-engine, and the .NET Framework C# compiler.
 
-    python gen_caves.py <exe> sites_dbg_v7.json caves_dbg.json funcs_dbg.json
+    python gen_caves.py <exe> sites_dbg_v8.json caves_dbg.json funcs_dbg.json
     python verify_caves.py caves_dbg.json funcs_dbg.json
     python mkprofile.py caves_dbg.json <exe> sbm_height_patch_<sha16>.txt
     csc -nologo -platform:x64 -optimize -out:sbm_height_patch.exe sbm_height_patch.cs
 
-(the same with `sites_rel_v7.json` / `funcs_rel.json` for Mars.exe). The site lists were found
+(the same with `sites_rel_v8.json` / `funcs_rel.json` for Mars.exe). The site lists were found
 with IDA in both executables; NOTES.md records how each was classified.
 
 `smoke/` is the live check used on MarsDebug.exe through smr-harness: it generates an expanded
