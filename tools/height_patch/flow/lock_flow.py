@@ -8,6 +8,7 @@ HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "tests" / "compatibility" / "live" / "dual_build"
 sys.path.insert(0, str(DB))
 from game import Game, ROOT, TCL, prelude  # noqa: E402
+from restore_option import restore_option_off  # noqa: E402
 
 OUT = HERE / "out_lock"; OUT.mkdir(exist_ok=True)
 log = lambda m: print(m, flush=True)
@@ -65,6 +66,9 @@ try:
         problems.append("a reset to defaults changed the option or the patch")
     g.screenshot(OUT / "colony.png")
 finally:
+    problem = restore_option_off(g, flow, log)
+    if problem:
+        problems.append(problem)
     res["problems"] = problems
     (OUT / "lock.json").write_text(json.dumps(res, indent=1, default=str))
     try:

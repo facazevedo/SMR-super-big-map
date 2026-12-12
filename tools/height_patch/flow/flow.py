@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "tests" / "compatibility" / "live" / "dual_build"
 sys.path.insert(0, str(DB))
 from game import Game, ROOT, TCL, prelude  # noqa: E402
+from restore_option import restore_option_off  # noqa: E402
 import run as R  # noqa: E402
 
 OUT = HERE / "out"; OUT.mkdir(exist_ok=True)
@@ -158,6 +159,9 @@ try:
         problems.append("leaving the colony did not release the patch")
     g.screenshot(OUT / "menu.png")
 finally:
+    problem = restore_option_off(g, flow, log)
+    if problem:
+        problems.append(problem)
     res["problems"] = problems
     (OUT / "flow.json").write_text(json.dumps(res, indent=1, default=str))
     try:

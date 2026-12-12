@@ -161,6 +161,10 @@ class ReleaseExecutableTest(unittest.TestCase):
             # The debugging executable, or its release hooks, fail a release game; and the reverse.
             self.assertTrue(checks.boot_problems(build, boot(build, run.BASE_MODS), run.BASE_MODS, True))
             self.assertTrue(checks.boot_problems(build, self.release_boot(build), run.BASE_MODS))
+        # The account's height patch option must be off (the default) for every suite game.
+        patched = checks.boot_problems("nda", self.release_boot("nda", height_patch_option=True), run.BASE_MODS, True)
+        self.assertTrue(any("Height Patch" in p for p in patched), patched)
+        self.assertIn("height_patch_option", game.BOOT)
         no_shader = self.release_boot("nda", build=build_status("nda", debug_executable=False, shader_route="editor",
                                                                 mesh_route="recovered"))
         self.assertTrue(checks.boot_problems("nda", no_shader, run.BASE_MODS, True))

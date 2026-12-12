@@ -7,6 +7,7 @@ HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "tests" / "compatibility" / "live" / "dual_build"
 sys.path.insert(0, str(DB))
 from game import Game, ROOT, TCL, prelude  # noqa: E402
+from restore_option import restore_option_off  # noqa: E402
 
 OUT = HERE / "out_cancel"; OUT.mkdir(exist_ok=True)
 log = lambda m: print(m, flush=True)
@@ -17,6 +18,10 @@ def run(g, name, params):
     path = OUT / ("%02d_%s" % (n[0], name))
     path.write_text(prelude(params) + (HERE / name).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     g.run_file(path)
+
+def flow(g, name, label, limit=120, **params):
+    run(g, name, dict(params, label=label))
+    return g.wait("SBM_HP_FLOW and SBM_HP_FLOW[%r]" % label, ("done", "error"), limit)
 
 MENU = ("(function() local S; for _, m in ipairs(ModsLoaded or {}) do if m.id == 'SuperBigMap' then S = rawget(m.env, 'SuperBigMap') end end"
         " return { menu = GetPreGameMainMenu() ~= nil,"
@@ -62,6 +67,9 @@ try:
         problems.append("Cancel did not return to the main menu")
     g.screenshot(OUT / "after_cancel.png")
 finally:
+    problem = restore_option_off(g, flow, log)
+    if problem:
+        problems.append(problem)
     res["problems"] = problems
     (OUT / "cancel.json").write_text(json.dumps(res, indent=1, default=str))
     try:

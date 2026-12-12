@@ -33,6 +33,8 @@ BOOT = r'''(function()
   dlcs = G.GetAvailableDlcList(), dlcs_removed = (rawget(G, "SBM_DUAL_NO_DLC") or {}).removed or false,
   release_hooks = rawget(G, "RELEASE_HOOKS_ACTIVE") or false,
   release_prefab_names = rawget(G, "RELEASE_PREFAB_NAMES_ACTIVE") or false,
+  height_patch_option = sbm and (function() local S = rawget(sbm.env, "SuperBigMap")
+   local H = S and S.HeightPatch return H and H.OptionOn and H.OptionOn() == true or false end)() or false,
   build = sbm and (function() local S = rawget(sbm.env, "SuperBigMap")
    return S.GameBuild and S.GameBuild.Status() or false end)()}
 end)()'''

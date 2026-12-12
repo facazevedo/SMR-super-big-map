@@ -80,6 +80,11 @@ def boot_problems(build, boot, expected_mods, release=False):
     if mod_errors and (build != "nda" or "Fobos" not in expected_mods or "SuperBigMap" in str(mod_errors)
                        or "Super Big Map" in str(mod_errors)):
         problems.append(f"mod load errors: {mod_errors!r}")
+    # The account options are shared by every game on the machine; a height patch flow that left
+    # the option on made the suite's colonies patched (2026-12-12). The suite tests the default.
+    if boot.get("height_patch_option"):
+        problems.append("Apply Height Patch for Uniform Stretching is on in the account options; "
+                        "the suite tests the default (off)")
     if "Fobos" not in expected_mods and boot.get("fobos_global"):
         problems.append("Fobos_Ficha exists without Phobos")
     if not release and (boot.get("release_hooks") != "true" or boot.get("release_prefab_names") != "true"):
