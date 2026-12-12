@@ -24,6 +24,13 @@
 -- * Both folders are mounted while the mod's code loads (before any planet is drawn, the colony
 --   screen's included), through the engine's FuncResolver: the mod sandbox blacklists MountFolder
 --   (owner ruling 2026-09-27). Without both mounts the globe falls back to the plain entity.
+-- * Steam 1.2 and nda_server (sbm_game_build "payload"): the sandbox hides MountFolder, and the
+--   darkness payload (ShadersNda/, ShaderCacheNda/) is mounted whole, through the engine's own table
+--   or ModEditor.Open (sbm_underground_darkness). The globe's copy of 1.2's PlanetObject.fx (made by
+--   the same generator from 1.2's bindless source) is that payload's PlanetObject.fx, and its six
+--   compiled programs are zero-byte entries there (CACHE_ENTRIES_NDA), so nothing more is mounted:
+--   the globe's shader is ready when that payload was mounted before any map. The 1.1.1 copy is
+--   never mounted on other assets; an unvalidated build draws the plain globe.
 -- * The globe registers two procedural mesh shaders on that file (planet: TERRAFORM; clouds: none,
 --   blended), once per process (a second registration asserts), with depth testing (the game's planet
 --   entries draw with "always"), and builds the PlanetMars and PlanetClouds sub-meshes as the colony
@@ -68,6 +75,12 @@ GlobeShader.CACHE_ENTRIES = {
 	"2360418950387168031", "3692073787598036593", "3923397622125797332",
 	"4721510031025768740", "7628736541927978202", "775073132513986747",
 }
+-- The same six programs in Steam 1.2's and nda_server's cache (Packs/ShaderCached3d12.fpk of Lua
+-- 411514 and 411442), zero-byte in ShaderCacheNda/.
+GlobeShader.CACHE_ENTRIES_NDA = {
+	"16458773381241623099", "2739882914007978670", "4333496812439696306",
+	"4373977812565238356", "4464608053811351036", "68481884735884145",
+}
 
 -- The mod's folder, known only while the mod's code loads.
 local MOD_PATH = rawget(_G, "CurrentModPath")
@@ -103,6 +116,23 @@ function GlobeShader.MountEarly()
 	if not Enabled() then return false, "disabled by configuration" end
 	local platform = Global("Platform")
 	if type(platform) == "table" and platform.pc ~= true then return false, "not the PC build" end
+	local game_build = SuperBigMap.GameBuild
+	local source, source_why = "own", nil
+	if type(game_build) == "table" and type(game_build.GlobeSource) == "function" then
+		source, source_why = game_build.GlobeSource()
+	end
+	if not source then return false, source_why end
+	if source == "payload" then
+		-- In the build's shader payload, which sbm_underground_darkness mounted while it loaded.
+		local State = SuperBigMap.State or {}
+		if State.underground_darkness_mounted ~= true then
+			return false, "shader payload not mounted: " .. tostring(State.underground_darkness_mount_reason)
+		end
+		if State.underground_darkness_programs_from_mount ~= true then
+			return false, "shader payload mounted after a map was shown; the globe's shader needs a game restart"
+		end
+		return true
+	end
 	if type(MOD_PATH) ~= "string" or MOD_PATH == "" then return false, "mod content path unavailable" end
 	local mount_folder = RealGlobalFunction("MountFolder")
 	if type(mount_folder) ~= "function" then return false, "MountFolder unavailable" end

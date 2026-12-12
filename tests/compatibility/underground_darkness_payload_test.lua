@@ -86,5 +86,21 @@ for name in nda_dir:lines() do
 end
 nda_dir:close()
 check(nda_entries == 2984, "NDA cache must contain the complete 2984-entry build payload")
-check(nda_bypasses == 60, "NDA reflection cache must contain 60 intentional misses")
+-- 60 reflection-chain misses, plus the overview globe's six PlanetObject.fx programs
+-- (sbm_globe_shader CACHE_ENTRIES_NDA): on Steam 1.2 and nda_server the globe's shader rides in this
+-- payload, and ShadersNda/PlanetObject.fx is the globe's copy of 1.2's source.
+local globe_entries = { "16458773381241623099", "2739882914007978670", "4333496812439696306",
+	"4373977812565238356", "4464608053811351036", "68481884735884145" }
+for _, name in ipairs(globe_entries) do
+	local entry = read("ShaderCacheNda/" .. name)
+	check(entry and #entry == 0, "the globe's program " .. name .. " is a zero-byte miss")
+end
+check(nda_bypasses == 66, "NDA cache must contain 66 intentional misses (60 reflection + 6 globe), found " .. nda_bypasses)
+local globe = read("ShadersNda/PlanetObject.fx")
+check(globe and globe:find("PlanetCoords1.w > 1000", 1, true) and globe:find("BindlessDescriptor", 1, true)
+	and not globe:find("\r", 1, true), "ShadersNda/PlanetObject.fx is the globe's copy of 1.2's bindless source")
+local globe_module = read("Code/sbm_globe_shader.lua")
+for _, name in ipairs(globe_entries) do
+	check(globe_module:find('"' .. name .. '"', 1, true), "sbm_globe_shader names the 1.2 program " .. name)
+end
 print("underground darkness payload: " .. checks .. " checks passed")

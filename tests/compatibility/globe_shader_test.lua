@@ -92,7 +92,8 @@ local function load_module(opts)
 		PlanetMaxWaterLevel = 735,
 	}
 	world.globals, world.registry = globals, registry
-	local SuperBigMap = { Config = opts.config or {}, Engine = { Global = function(name) return globals[name] end } }
+	local SuperBigMap = { Config = opts.config or {}, Engine = { Global = function(name) return globals[name] end },
+		GameBuild = opts.build, State = opts.state }
 	local env = setmetatable({ SuperBigMap = SuperBigMap, CurrentModPath = opts.path == nil and "AppData/Mods/super-big-map/" or opts.path or nil },
 		{ __index = _G })
 	env._G = env
@@ -292,5 +293,32 @@ local src = read("Code/sbm_globe_shader.lua")
 check(src:find('local MOD_PATH = rawget(_G, "CurrentModPath")', 1, true), "the mod's folder is captured while its code loads")
 check(src:find("GlobeShader.MOUNTED_EARLY, GlobeShader.MOUNT_EARLY_WHY = GlobeShader.MountEarly()", 1, true), "mounted at load")
 check(not src:find('shaderid = "Sbm', 1, true), "never a shader file of the mod's own name")
+
+
+-- Build-specific sources (sbm_game_build GlobeSource). Steam 1.2 and nda_server: the globe's copy of
+-- 1.2's PlanetObject.fx and its cache misses ride in the darkness payload (ShadersNda/,
+-- ShaderCacheNda/), which sbm_underground_darkness mounted while it loaded; the 1.1.1 GlobeShaders/
+-- copy is never mounted there (1.2's planet shader is a different, bindless file).
+local function build(source, why) return { GlobeSource = function() return source, why end } end
+local G12, W12 = load_module({ build = build("payload"),
+	state = { underground_darkness_mounted = true, underground_darkness_programs_from_mount = true } })
+check(G12.MOUNTED_EARLY == true and #W12.mounts == 0, "1.2: ready from the mounted payload, nothing of its own mounted")
+check(G12.Ensure() == true and W12.registry.sbm_globe and W12.registry.sbm_globe.shaderid == "PlanetObject.fx",
+	"1.2: the globe's shaders register on the payload's PlanetObject.fx")
+local Gn, Wn = load_module({ build = build("payload"),
+	state = { underground_darkness_mounted = false, underground_darkness_mount_reason = "shader route disabled by configuration" } })
+check(Gn.MOUNTED_EARLY == false and #Wn.mounts == 0 and Gn.MOUNT_EARLY_WHY:find("shader payload not mounted", 1, true)
+	and Gn.MOUNT_EARLY_WHY:find("disabled by configuration", 1, true), "1.2 without the payload: the plain globe, with the reason")
+local ok_n, why_n = Gn.Ensure()
+check(ok_n == false and why_n:find("not mounted at mod load", 1, true), "1.2 without the payload: no shader registration")
+local Gl = load_module({ build = build("payload"),
+	state = { underground_darkness_mounted = true, underground_darkness_programs_from_mount = false } })
+check(Gl.MOUNTED_EARLY == false and Gl.MOUNT_EARLY_WHY:find("restart", 1, true), "1.2 payload mounted after a map: restart needed")
+local Gu, Wu = load_module({ build = build(false, "no globe shader for game build 420000/36000") })
+check(Gu.MOUNTED_EARLY == false and #Wu.mounts == 0 and Gu.MOUNT_EARLY_WHY:find("no globe shader", 1, true),
+	"an unvalidated build mounts no 1.1.1 globe file")
+local Go, Wo = load_module({ build = build("own") })
+check(Go.MOUNTED_EARLY == true and #Wo.mounts == 2 and Wo.mounts[1].folder:find("GlobeShaders/", 1, true), "1.1.1: its own overlays")
+check(#G12.CACHE_ENTRIES_NDA == 6 and #G12.CACHE_ENTRIES == 6, "six programs per build")
 
 print("globe shader: " .. checks .. " checks passed")

@@ -1,6 +1,11 @@
 -- Super Big Map -- identify the running game build and select its routes.
 --
--- One mod package runs on two validated builds:
+-- One mod package runs on three validated builds:
+--   * steam_1_2   Steam app 3215050, the public 1.2 release, build 26812332 (Lua 411514, assets
+--                 35171), since 2026-12-09. Its shader sources (Packs/Shaders.fpk) and compiled
+--                 cache (Packs/ShaderCached3d12.fpk) are byte-identical to nda_server's (checked
+--                 2026-12-12: 274 sources, 2986 cache entries), so it runs nda_server's payload
+--                 and routes.
 --   * nda_server  Steam app 3215050 branch nda_server, build 26787813 (Lua 411442, assets 35150).
 --                 Its mod sandbox hides MountFolder and ResourceManager.LoadToolResource.
 --   * legacy_1_1  Surviving Mars Relaunched 1.1.1 (assets 33225): 1.1.1.405907, such as the
@@ -27,16 +32,30 @@ SuperBigMap.GameBuild = GameBuild
 
 -- shader_mount: "mod_editor" mounts complete folders through ModEditor.Open (the NDA sandbox hides
 -- MountFolder); "func_resolver" mounts seethrough overlays with MountFolder via FuncResolver.
+-- engine_route: the sandbox hides the engine's mount and mesh functions, which are reached through
+-- the engine's own table (sbm_underground_darkness).
+-- globe: where the overview globe's PlanetObject.fx and its cache bypass come from (sbm_globe_shader):
+-- "payload" inside this build's complete shader payload (mounted with the darkness shaders), "own"
+-- the 1.1.1 GlobeShaders/ and GlobeShaderCache/ overlays. Each copy is made from that build's own
+-- PlanetObject.fx (1.2's is bindless), so neither is mounted on the other's assets.
 GameBuild.PROFILES = {
+	{
+		id = "steam_1_2", lua = 411514, assets = 35171,
+		label = "Steam 1.2 public release (Lua 411514, assets 35171)",
+		shaders = "ShadersNda", cache = "ShaderCacheNda", shader_mount = "mod_editor",
+		engine_route = true, globe = "payload",
+	},
 	{
 		id = "nda_server", lua = 411442, assets = 35150,
 		label = "Steam nda_server (Lua 411442, assets 35150)",
 		shaders = "ShadersNda", cache = "ShaderCacheNda", shader_mount = "mod_editor",
+		engine_route = true, globe = "payload",
 	},
 	{
 		id = "legacy_1_1", lua = 405907, assets = 33225, lua_min = 405907, lua_max = 411441,
 		label = "1.1.1.405907 (Lua 405907, assets 33225)",
 		shaders = "Shaders", cache = "ShaderCache", shader_mount = "func_resolver",
+		globe = "own",
 	},
 }
 
@@ -88,6 +107,22 @@ GameBuild.CURRENT_GAME_FIRST_LUA = 411442
 function GameBuild.IsLegacyFamily()
 	local lua = Global("LuaRevision")
 	return type(lua) == "number" and lua < GameBuild.CURRENT_GAME_FIRST_LUA
+end
+
+-- Whether the running build hides the engine's mount and mesh functions from mods, so they are
+-- reached through the engine's own table (Steam nda_server and 1.2).
+function GameBuild.UsesEngineRoute()
+	return GameBuild.Detect().engine_route == true
+end
+
+-- Where the overview globe's shader comes from on the running build: "payload" or "own" (see
+-- PROFILES), or false and the reason (an unvalidated build draws the plain globe).
+function GameBuild.GlobeSource()
+	local build = GameBuild.Detect()
+	if not build.known or not build.globe then
+		return false, "no globe shader for game build " .. tostring(build.lua) .. "/" .. tostring(build.assets)
+	end
+	return build.globe
 end
 
 -- The shader/cache payload for the running build, or false and the reason.

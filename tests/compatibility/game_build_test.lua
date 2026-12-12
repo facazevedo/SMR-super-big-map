@@ -1,10 +1,12 @@
--- One package runs on the Steam nda_server build and on the 1.1.1.405907 build (the standalone
+-- One package runs on Steam's public 1.2 release, the Steam nda_server build and the 1.1.1.405907 build (the standalone
 -- C:\Games install). The running build is detected from the engine revisions, and each build gets
 -- its own shader payload, shader mount route and CPU mesh route, with no player setting.
 local checks = 0
 local function check(ok, message) assert(ok, message); checks = checks + 1 end
 
 local NDA = { lua = 411442, assets = 35150 }
+-- Steam's public 1.2 release (build 26812332, 2026-12-09): the same shader packs as nda_server.
+local STEAM_12 = { lua = 411514, assets = 35171 }
 local LEGACY = { lua = 405907, assets = 33225 }
 -- Steam's "1.1.1" branch: a later 1.1.x Lua revision on the same assets (the player's save, 2026-12-10).
 local STEAM_111 = { lua = 406343, assets = 33225 }
@@ -64,6 +66,19 @@ do
 	ok, payload = detect(LEGACY).ShaderPayload()
 	check(ok and payload.editor == false and payload.shaders == "Shaders" and payload.build == "legacy_1_1",
 		"legacy shader payload")
+	local p12 = detect(STEAM_12).Detect()
+	check(p12.id == "steam_1_2" and p12.known and p12.label:find("1.2", 1, true), "1.2 revisions select the steam_1_2 profile")
+	ok, payload = detect(STEAM_12).ShaderPayload()
+	check(ok and payload.editor == true and payload.shaders == "ShadersNda" and payload.cache == "ShaderCacheNda"
+		and payload.build == "steam_1_2", "1.2 runs the NDA payload (byte-identical shader packs)")
+	check(detect(STEAM_12).UsesEngineRoute() and detect(NDA).UsesEngineRoute()
+		and not detect(LEGACY).UsesEngineRoute() and not detect({ lua = 420000, assets = 36000 }).UsesEngineRoute(),
+		"the engine-table route on the Steam builds only")
+	check(detect(STEAM_12).GlobeSource() == "payload" and detect(NDA).GlobeSource() == "payload"
+		and detect(LEGACY).GlobeSource() == "own" and detect(STEAM_111).GlobeSource() == "own",
+		"each validated build has its own globe shader")
+	local globe_ok, globe_why = detect({ lua = 420000, assets = 36000 }).GlobeSource()
+	check(globe_ok == false and globe_why:find("no globe shader", 1, true), "an unvalidated build gets no globe shader")
 end
 
 -- 2. A mixed or unknown pair never borrows another build's compiled cache.
@@ -217,6 +232,21 @@ do
 		and text:find("mesh route console", 1, true) and text:find("shader route recovered", 1, true),
 		"description names the build and its routes: " .. text)
 
+	-- Steam 1.2: the routes measured on nda_server, on the release and debugging executables.
+	local r12_sbm, r12_mounts = full(STEAM_12, false, true, true)
+	local r12 = r12_sbm.GameBuild.Status()
+	check(r12.id == "steam_1_2" and r12.shader_route == "ged_unserialize" and r12.darkness_active
+		and r12.mesh_route == "recovered" and r12_sbm.DecorationGeometry.CanReadSupportMeshes(),
+		"1.2 release: " .. tostring(r12.shader_route) .. " " .. tostring(r12.shader_reason))
+	check(#r12_mounts == 2 and r12_mounts[1].source == "Mod/SuperBigMap/ShadersNda/"
+		and r12_mounts[2].source == "Mod/SuperBigMap/ShaderCacheNda/", "1.2 release mounts the NDA payload")
+	local d12_sbm, d12_mounts = full(STEAM_12)
+	local d12 = d12_sbm.GameBuild.Status()
+	check(d12.id == "steam_1_2" and d12.shader_route == "recovered" and d12.mesh_route == "console" and d12.darkness_active
+		and #d12_mounts == 2, "1.2 MarsDebug: " .. tostring(d12.shader_route) .. " " .. tostring(d12.shader_reason))
+	local e12_sbm = full(STEAM_12, false, true)
+	check(e12_sbm.GameBuild.Status().shader_route == "editor", "1.2 release without GedUnserialize: the editor mount")
+
 	sbm, mounts = full(LEGACY)
 	s = sbm.GameBuild.Status()
 	check(s.id == "legacy_1_1" and s.mesh_route == "direct" and s.shader_route == "direct" and s.darkness_active,
@@ -247,7 +277,8 @@ do
 	for _, case in ipairs({
 		{ lua = 406343, assets = 33225, id = "legacy_1_1" }, { lua = 411441, assets = 33225, id = "legacy_1_1" },
 		{ lua = 406343, assets = 33226, id = "unknown" }, { lua = 405906, assets = 33225, id = "unknown" },
-		{ lua = 411442, assets = 33225, id = "unknown" }, { lua = 411514, assets = 35171, id = "unknown" },
+		{ lua = 411442, assets = 33225, id = "unknown" }, { lua = 411514, assets = 35171, id = "steam_1_2" },
+		{ lua = 411514, assets = 35150, id = "unknown" }, { lua = 411515, assets = 35171, id = "unknown" },
 		{ lua = 411442, assets = 35150, id = "nda_server" },
 	}) do
 		local sbm, _, _, load = new_env(case)

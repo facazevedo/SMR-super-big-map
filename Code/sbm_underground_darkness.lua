@@ -238,7 +238,7 @@ end
 local engine_resources = nil
 function Darkness.EngineResources()
 	if engine_resources then return engine_resources end
-	if SuperBigMap.GameBuild.Id() ~= "nda_server" then return nil end
+	if not SuperBigMap.GameBuild.UsesEngineRoute() then return nil end
 	local api = nda_mount_api()
 	local resources = api and api.lookup("ResourceManager")
 	if type(resources) == "table" and type(resources.GetResourceID) == "function"
@@ -293,7 +293,7 @@ end
 
 local function count_mounts(label)
 	local mounts_by_label = real_global_function("MountsByLabel")
-	if type(mounts_by_label) ~= "function" and SuperBigMap.GameBuild.Id() == "nda_server" then
+	if type(mounts_by_label) ~= "function" and SuperBigMap.GameBuild.UsesEngineRoute() then
 		local api = nda_mount_api()
 		mounts_by_label = api and api.count
 	end
@@ -526,7 +526,7 @@ function Darkness.Unmount(reason)
 	Darkness.ReleaseMapState()
 	local unmount = real_global_function("UnmountByLabel")
 	local count = count_mounts
-	if type(unmount) ~= "function" and SuperBigMap.GameBuild.Id() == "nda_server" then
+	if type(unmount) ~= "function" and SuperBigMap.GameBuild.UsesEngineRoute() then
 		local api = nda_mount_api()
 		if api then
 			unmount = api.unmount
