@@ -3138,6 +3138,18 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		local value = grid:get(x, y)
 		return type(value) == "number" and value or nil
 	end
+	-- Candidates are judged in world units (slopes, rises, the native flatness gradient). A
+	-- height-patched surface stores world * 3/4 (sbm_height_patch.lua): its samples are scaled
+	-- here and the candidate's plane is converted back to stored units for the raster.
+	local height_patch = SuperBigMap.HeightPatch
+	local unit_scale = type(height_patch) == "table" and height_patch.UnitScale(map) or 1
+	local sample_world = sample
+	if unit_scale ~= 1 then
+		sample_world = function(x, y)
+			local value = sample(x, y)
+			return value and value * unit_scale
+		end
+	end
 
 	local directions = {
 		{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
@@ -3163,16 +3175,16 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		considered = considered + 1
 		if cx < edge_margin or cy < edge_margin
 			or cx >= width - edge_margin or cy >= height - edge_margin then return nil end
-		local center = sample(cx, cy)
-		local left, right = sample(cx - fit_radius, cy), sample(cx + fit_radius, cy)
-		local top, bottom = sample(cx, cy - fit_radius), sample(cx, cy + fit_radius)
+		local center = sample_world(cx, cy)
+		local left, right = sample_world(cx - fit_radius, cy), sample_world(cx + fit_radius, cy)
+		local top, bottom = sample_world(cx, cy - fit_radius), sample_world(cx, cy + fit_radius)
 		if not (center and left and right and top and bottom) then return nil end
 
 		local gx = (right - left + 0.0) / (2 * fit_radius)
 		local gy = (bottom - top + 0.0) / (2 * fit_radius)
 		local maximum_local_slope = apron_max(math.abs(gx), math.abs(gy))
 		for _, direction in ipairs(directions) do
-			local z = sample(cx + direction[1] * fit_radius,
+			local z = sample_world(cx + direction[1] * fit_radius,
 				cy + direction[2] * fit_radius)
 			if z then
 				maximum_local_slope = apron_max(maximum_local_slope,
@@ -3190,7 +3202,7 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		local mountain_x, mountain_y = 0, 0
 		for _, ring in ipairs(relief_rings) do
 			for _, direction in ipairs(directions) do
-				local z = sample(cx + direction[1] * ring[1],
+				local z = sample_world(cx + direction[1] * ring[1],
 					cy + direction[2] * ring[1])
 				if z then
 					local rise = z - center
@@ -3230,6 +3242,9 @@ local function CreateNaturalMountainBaseBuildableAprons(map, grid)
 		local pseudorandom_rank = (apron_floor(cx + 0.5) * 73856093
 			+ apron_floor(cy + 0.5) * 19349663
 			+ sx * 83492791 + sy * 2654435761) % 2147483647
+		if unit_scale ~= 1 then
+			center, gx, gy = sample(cx, cy), gx / unit_scale, gy / unit_scale
+		end
 		return {
 			x = apron_floor(cx + 0.5), y = apron_floor(cy + 0.5),
 			sector_x = sx, sector_y = sy, center = center,
@@ -3651,6 +3666,15 @@ local function PrepareOuterResourceTerrain(map)
 		and type(const_tbl.HexSize) == "number" and const_tbl.HexSize > 0)
 		and const_tbl.HexSize or 1000
 	local guim_v = tonumber(Global("guim")) or 100
+	-- A height-patched surface (sbm_height_patch.lua) reads its grid in stored units (world * 3/4):
+	-- the world-unit thresholds below are converted to them.
+	local height_patch = SuperBigMap.HeightPatch
+	local unit_scale = type(height_patch) == "table" and height_patch.UnitScale(map) or 1
+	local mountain_rise = 5 * guim_v
+	local surface_grade_cap = 3
+	if unit_scale ~= 1 then
+		mountain_rise, surface_grade_cap = mountain_rise / unit_scale, surface_grade_cap / unit_scale
+	end
 	local cells_per_hex = math.max(1, (hex_size + 0.0) / height_tile)
 	local map_w, map_h = TerrainSize(map)
 	local ring_sectors = math.max(0, math.min(20,
@@ -3931,8 +3955,8 @@ local function PrepareOuterResourceTerrain(map)
 		-- the exact collection core reads as a circular, constant-height stamp.
 		if kind == "surface" then
 			local grade_length = math.sqrt(grade_x * grade_x + grade_y * grade_y)
-			if grade_length > 3 then
-				grade_x, grade_y = grade_x * 3 / grade_length, grade_y * 3 / grade_length
+			if grade_length > surface_grade_cap then
+				grade_x, grade_y = grade_x * surface_grade_cap / grade_length, grade_y * surface_grade_cap / grade_length
 			end
 		end
 		local relief_length = math.sqrt(relief_x * relief_x + relief_y * relief_y)
@@ -4231,12 +4255,12 @@ local function PrepareOuterResourceTerrain(map)
 			local z = grid_value(cx + direction[1] * 12 * cells_per_hex,
 				cy + direction[2] * 12 * cells_per_hex)
 			rocket_sampling.relief_reads = rocket_sampling.relief_reads + 1
-			if z and z - center >= 5 * guim_v then
+			if z and z - center >= mountain_rise then
 				maximum_rise = math.max(maximum_rise, z - center)
 				higher = higher + 1
 			end
 		end
-		best.mountain = maximum_rise >= 5 * guim_v and higher >= 2
+		best.mountain = maximum_rise >= mountain_rise and higher >= 2
 		best.maximum_rise, best.higher_samples = maximum_rise, higher
 		rocket_sampling.selected_groups = rocket_sampling.selected_groups + 1
 		return true
@@ -4448,8 +4472,9 @@ local function PrepareOuterResourceTerrain(map)
 				local shape_target = patch.kind == "surface"
 					and (patch.target + patch.grade_x * dx + patch.grade_y * dy)
 					or patch.target
+				-- World units: the transition width below is cells per world height unit.
 				maximum_core_delta = math.max(maximum_core_delta,
-					math.abs(old - shape_target))
+					math.abs(old - shape_target) * unit_scale)
 			end
 		end
 		local existing_transition = patch.outer_cells - patch.core_cells
@@ -6176,7 +6201,44 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 					local zmul, zdiv, zadd = full_tw, sw_tiles, 0
 					local normalized = false
 					local projected_max
-					if type(min0) == "number" and type(max0) == "number" and max0 > min0 and cap then
+					-- Height patch (sbm_height_patch.lua): the expanded surface stores world * 3/4
+					-- and reads stored * 4/3, so a uniform stretch fits under a 4/3 higher ceiling.
+					-- The patch is bound before the heights are written; the transform below then
+					-- works in stored units and the stamps keep the world transform.
+					local height_patch = SuperBigMap.HeightPatch
+					local patched = false
+					local patch_reason
+					if not uniform_underground and cap and type(height_patch) == "table" then
+						local wanted, why = height_patch.ForNewSurface(map)
+						if wanted then
+							patched, why = height_patch.Enable(map, "new expanded surface")
+						end
+						patch_reason = why
+						if not patched and height_patch.OptionOn() and height_patch.Visible() then
+							height_patch.ReportGenerationFailure(why, map)
+						end
+					end
+					map[height_patch and height_patch.MAP_FLAG or "SuperBigMapHeightPatch"] = patched == true
+					if patched then
+						local function gcd(a, b) while b ~= 0 do a, b = b, a % b end return a end
+						local g = gcd(full_tw * height_patch.WORLD_DIV, sw_tiles * height_patch.WORLD_MUL)
+						zmul, zdiv = full_tw * height_patch.WORLD_DIV // g, sw_tiles * height_patch.WORLD_MUL // g
+					end
+					if patched and type(min0) == "number" and type(max0) == "number" and max0 > min0 then
+						-- Stored units throughout: floor, ceiling and offset.
+						local floor_z = height_patch.ToStored(Z_FLOOR_WU)
+						local span_at_full_scale = (max0 - min0) * zmul / zdiv + floor_z
+						projected_max = height_patch.ToWorld(math.floor(span_at_full_scale))
+						if cfg_bool("STRETCH_SHIFT_HEIGHTS_DOWN", true)
+							and cfg_bool("STRETCH_ADAPTIVE_Z_SCALE", true)
+							and span_at_full_scale > cap then
+							zmul, zdiv = cap - floor_z, max0 - min0
+							normalized = true
+						end
+						if cfg_bool("STRETCH_SHIFT_HEIGHTS_DOWN", true) then
+							zadd = floor_z - math.floor((min0 * zmul + 0.0) / zdiv)
+						end
+					elseif type(min0) == "number" and type(max0) == "number" and max0 > min0 and cap then
 						local shift = cfg_bool("STRETCH_SHIFT_HEIGHTS_DOWN", true)
 						-- Underground stretching is anchored to its original floor. The surface's
 						-- low-datum normalization buys headroom for tall mountains; applying it
@@ -6198,10 +6260,17 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 						end
 					end
 					pcall(grid_muldivadd, stretched, zmul, zdiv, zadd)
-					-- Stamp the applied Z transform for consumers (height ranges, relief dz).
-					map.SuperBigMapZScaleMul = zmul
-					map.SuperBigMapZScaleDiv = zdiv
-					map.SuperBigMapZScaleAdd = zadd
+					-- Stamp the applied Z transform for consumers (height ranges, relief dz), in
+					-- world units: a patched surface reads its stored values times 4/3.
+					if patched then
+						map.SuperBigMapZScaleMul = zmul * height_patch.WORLD_MUL
+						map.SuperBigMapZScaleDiv = zdiv * height_patch.WORLD_DIV
+						map.SuperBigMapZScaleAdd = math.floor((zadd * height_patch.WORLD_MUL + 0.0) / height_patch.WORLD_DIV)
+					else
+						map.SuperBigMapZScaleMul = zmul
+						map.SuperBigMapZScaleDiv = zdiv
+						map.SuperBigMapZScaleAdd = zadd
+					end
 					map.SuperBigMapZScaleUniform = uniform_underground == true
 					map.SuperBigMapZCompressionZones = nil
 					local min1, max1
@@ -6217,7 +6286,9 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 							pcall(grid_clamp, stretched, 0, cap)
 						end
 					end
-					map.SuperBigMapZMeasuredMaxHeight = normalized and max1 or nil
+					local measured_max = max1
+					if patched and type(max1) == "number" then measured_max = height_patch.ToWorld(math.min(max1, cap)) end
+					map.SuperBigMapZMeasuredMaxHeight = normalized and measured_max or nil
 					LoadingStep("terrain height similarity transform", {
 						environment = tostring(environment),
 						xy_scale_mul = full_tw,
@@ -6226,8 +6297,11 @@ local function StretchSourceToFull(map, source_map, terrain_only)
 						z_scale_div = zdiv,
 						z_scale_add = zadd,
 						uniform_required = tostring(uniform_underground),
-						uniform_applied = tostring(zmul * sw_tiles == zdiv * full_tw),
+						uniform_applied = tostring(map.SuperBigMapZScaleMul * sw_tiles
+							== map.SuperBigMapZScaleDiv * full_tw),
 						whole_map_normalized = tostring(normalized),
+						height_patch = tostring(patched),
+						height_patch_reason = tostring(patch_reason),
 						source_min = tostring(min0),
 						terrain_max = tostring(max0),
 						projected_max = tostring(projected_max),

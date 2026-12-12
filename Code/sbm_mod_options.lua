@@ -30,7 +30,10 @@
 --                                                 expanded colonies start with (ZOOM_OPTION);
 --   Independent X, Y, Z scaling of decorations    off by default, stored with the account and read
 --                                                 when the next expanded colony starts
---                                                 (AxisScale.StartExpandedColony).
+--                                                 (AxisScale.StartExpandedColony);
+--   Apply Height Patch for Uniform Stretching     off by default, stored with the account; PC and
+--                                                 Steam 1.2 only, hidden elsewhere
+--                                                 (sbm_height_patch.lua).
 
 local SuperBigMap = rawget(_G, "SuperBigMap")
 if type(SuperBigMap) ~= "table" then
@@ -49,6 +52,14 @@ ModOptions.INFO_ENTRY_ID = "idSuperBigMapInfoEntry"
 ModOptions.INFO_PANEL_ID = "idSuperBigMapInfoPanel"
 ModOptions.CHECKBOX_ID = "idSuperBigMapCheckbox"
 ModOptions.SCALING_OPTION = "SuperBigMapIndependentDecorationScale"
+ModOptions.HEIGHT_PATCH_OPTION = "SuperBigMapUniformHeightPatch"
+
+-- The height patch row and its guide section exist only where the patch can run (PC, Steam 1.2).
+local function height_patch_visible()
+	local patch = SuperBigMap.HeightPatch
+	return type(patch) == "table" and type(patch.Visible) == "function" and patch.Visible() == true
+end
+ModOptions.HeightPatchVisible = height_patch_visible
 
 local function untranslated(s)
 	local fn = Global("Untranslated")
@@ -87,6 +98,8 @@ ModOptions.GUIDE = {
 		{ "planet_zoom", "planet_zoom_what", "planet_zoom_requires", "saved_all_games" },
 		{ "max_zoom", "guide_zoom_range", "guide_zoom_saved" },
 		{ "independent_scaling", "independent_off", "independent_on", "independent_applies" },
+		{ "height_patch", "height_patch_what", "height_patch_scope", "height_patch_requires",
+			visible = height_patch_visible },
 		{ "guide_compat_title", "guide_compat_zoom", "guide_compat_restart" },
 	},
 }
@@ -213,6 +226,11 @@ local settings = {
 	{ id = ModOptions.SCALING_OPTION, label = "independent_scaling", default = false, sort = 20,
 		storage = "account", help_text = function() return scaling_help() end,
 		locked = function() return not ModOptions.ScalingAvailable() end },
+	{ id = ModOptions.HEIGHT_PATCH_OPTION, label = "height_patch", default = false, sort = 22,
+		storage = "account", no_edit = function() return not height_patch_visible() end,
+		help_text = function()
+			return help_lines({ { "height_patch_what" }, { "height_patch_scope", "height_patch_requires" } })
+		end },
 }
 
 local function default_of(setting)
@@ -455,9 +473,11 @@ local function show_info(list)
 	InfopanelText:new({ Text = loc(ModOptions.GUIDE.intro) }, content)
 	local bullet = Global("TLookupTag")("<bullet>") .. untranslated(" ")
 	for _, section in ipairs(ModOptions.GUIDE.sections) do
-		InfopanelSectionTitle:new({ Text = loc(section[1]), Margins = box(2, 7, 0, 0) }, content)
-		for index = 2, #section do
-			InfopanelText:new({ Text = bullet .. loc(section[index]) }, content)
+		if section.visible == nil or section.visible() then
+			InfopanelSectionTitle:new({ Text = loc(section[1]), Margins = box(2, 7, 0, 0) }, content)
+			for index = 2, #section do
+				InfopanelText:new({ Text = bullet .. loc(section[index]) }, content)
+			end
 		end
 	end
 	panel:Open()

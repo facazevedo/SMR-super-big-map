@@ -248,6 +248,16 @@ function Darkness.EngineResources()
 	end
 end
 
+-- One function of the engine environment by name (the height patch starts its helper with
+-- AsyncExec, which the mod environment hides), or nil and the reason.
+function Darkness.EngineFunction(name)
+	local api, why = nda_mount_api()
+	if not api then return nil, why end
+	local fn = api.lookup(name)
+	if type(fn) == "function" then return fn end
+	return nil, tostring(name) .. " unavailable"
+end
+
 -- Which engine-environment route this process uses, or nil and the reasons none works.
 function Darkness.EngineRoute()
 	local api, why = nda_mount_api()

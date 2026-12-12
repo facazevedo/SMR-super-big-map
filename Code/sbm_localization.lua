@@ -127,6 +127,17 @@ L.MESSAGES = {
 	planet_zoom = { 149, "Planet Zoom" },
 	planet_zoom_what = { 150, "In overview mode, zoom out once more to hide the map and see Mars on its own; zoom in to bring the map back." },
 	planet_zoom_requires = { 151, "Only with the Rotating Mars or Static Mars background." },
+	-- Apply Height Patch for Uniform Stretching (sbm_height_patch.lua)
+	height_patch = { 152, "Apply Height Patch for Uniform Stretching" },
+	height_patch_what = { 153, "On: new expanded colonies stretch the terrain's height in the same proportion as its width and length, so mountains, craters and decorations keep their shape. A small patch to the running game lets the terrain hold the extra height." },
+	height_patch_scope = { 154, "The patch is active only on the surface of an expanded colony started with it, and is removed when you turn this off." },
+	height_patch_requires = { 155, "PC only, on the current Steam release (1.2)." },
+	height_patch_title = { 156, "Height Patch" },
+	height_patch_load_text = { 157, "This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height?" },
+	height_patch_load_unavailable = { 158, "This colony was saved with the height patch for uniform stretching, which is not available on this platform or game version. Its terrain will look flatter than it should." },
+	height_patch_failed = { 159, "The height patch could not be applied: <reason>" },
+	height_patch_new_failed = { 160, "The height patch could not be applied to this colony: <reason>. Its terrain uses the standard height stretch." },
+	button_apply = { 161, "Apply" },
 }
 
 local by_english = {}

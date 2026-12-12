@@ -6,3 +6,7 @@ _ralph/runs/
 _ralph/tmp/
 _ralph/tools/parity/out/
 __pycache__/
+tools/height_patch/flow/out/
+tools/height_patch/flow/flow.log
+tools/height_patch/smoke/out/
+tools/height_patch/smoke/*.log

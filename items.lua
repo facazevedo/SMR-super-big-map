@@ -76,6 +76,10 @@ return {
 		'CodeFileName', "Code/sbm_planet_zoom_option.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_height_patch",
+		'CodeFileName', "Code/sbm_height_patch.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_globe_shader",
 		'CodeFileName', "Code/sbm_globe_shader.lua",
 	}),
