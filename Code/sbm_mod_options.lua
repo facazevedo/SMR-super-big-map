@@ -61,6 +61,12 @@ local function height_patch_visible()
 end
 ModOptions.HeightPatchVisible = height_patch_visible
 
+-- The height patch is chosen before a new colony starts; while one runs the row is read-only.
+local function height_patch_locked()
+	local patch = SuperBigMap.HeightPatch
+	return type(patch) == "table" and type(patch.Locked) == "function" and patch.Locked() == true
+end
+
 local function untranslated(s)
 	local fn = Global("Untranslated")
 	return type(fn) == "function" and fn(s) or s
@@ -98,8 +104,8 @@ ModOptions.GUIDE = {
 		{ "planet_zoom", "planet_zoom_what", "planet_zoom_requires", "saved_all_games" },
 		{ "max_zoom", "guide_zoom_range", "guide_zoom_saved" },
 		{ "independent_scaling", "independent_off", "independent_on", "independent_applies" },
-		{ "height_patch", "height_patch_what", "height_patch_scope", "height_patch_requires",
-			visible = height_patch_visible },
+		{ "height_patch", "height_patch_what", "height_patch_scope", "height_patch_locked",
+			"height_patch_requires", visible = height_patch_visible },
 		{ "guide_compat_title", "guide_compat_zoom", "guide_compat_restart" },
 	},
 }
@@ -228,8 +234,10 @@ local settings = {
 		locked = function() return not ModOptions.ScalingAvailable() end },
 	{ id = ModOptions.HEIGHT_PATCH_OPTION, label = "height_patch", default = false, sort = 22,
 		storage = "account", no_edit = function() return not height_patch_visible() end,
+		locked = height_patch_locked, keep_on_reset = true,
 		help_text = function()
-			return help_lines({ { "height_patch_what" }, { "height_patch_scope", "height_patch_requires" } })
+			return help_lines({ { "height_patch_what" },
+				{ "height_patch_scope", "height_patch_locked", "height_patch_requires" } })
 		end },
 }
 
@@ -239,11 +247,20 @@ local function default_of(setting)
 end
 
 -- PropBool reads read_only as a plain value (SetEnabled(not read_only)), so it is stored as a
--- boolean and refreshed on every install. help_text is evaluated with prop_eval.
+-- boolean and refreshed on every install (opening Options installs). help_text is evaluated with
+-- prop_eval. The page's "reset to defaults" (OptionsObject:ResetOptionsByCategory) ignores
+-- read_only but skips GameDisabledOptions, so a locked keep_on_reset row is listed there too.
 local function refresh_read_only()
+	local disabled = Global("GameDisabledOptions")
 	for _, setting in ipairs(settings) do
 		local prop = properties and properties[setting.id]
-		if prop then prop.read_only = setting.locked and setting.locked() == true or false end
+		if prop then
+			local locked = setting.locked and setting.locked() == true or false
+			prop.read_only = locked
+			if setting.keep_on_reset and type(disabled) == "table" then
+				disabled[setting.id] = locked or nil
+			end
+		end
 	end
 end
 
@@ -609,6 +626,12 @@ end
 
 function ModOptions.Uninstall()
 	installed = false
+	local disabled = Global("GameDisabledOptions")
+	if type(disabled) == "table" then
+		for _, setting in ipairs(settings) do
+			if setting.keep_on_reset then disabled[setting.id] = nil end
+		end
+	end
 	for list in pairs(info_lists) do restore_info_list(list) end
 	for window in pairs(info_windows) do
 		if valid(window) then window:delete() end

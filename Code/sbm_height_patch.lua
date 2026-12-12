@@ -10,9 +10,11 @@
 -- Rulings (owner 2026-12-12):
 --   * Steam 1.2 only (build 26812332: MarsDebug.exe and Mars.exe), PC only. The row is hidden
 --     everywhere else.
---   * Local: the patch is bound to one terrain, the expanded surface's, and only while the option
---     is on. Turning the option off uninstalls it.
+--   * Local: the patch is bound to one terrain, the expanded surface's, and released when that
+--     colony closes.
 --   * A save made with the patch asks on load whether to apply it (Apply / Cancel).
+--   * The option is chosen before a new colony starts: while a colony runs the row is greyed out
+--     and cannot change (owner 2026-12-12), and option changes never touch a running colony.
 --
 -- The native side is HeightPatch/sbm_height_patch.exe, a helper started through the engine's
 -- AsyncExec (the game is its parent process). It checks the executable's SHA-256 against its
@@ -177,6 +179,14 @@ function HeightPatch.UnitScale(map)
 	-- A float: this game's Lua divides two integers as integers.
 	if HeightPatch.IsPatchedMap(map) then return (HeightPatch.WORLD_MUL + 0.0) / HeightPatch.WORLD_DIV end
 	return 1
+end
+
+-- A colony is running (the engine's own test, GameState.gameplay: set when a map with game
+-- logic becomes current, CommonLua/Game.lua). Its surface was generated with or without the
+-- patch, so the option is locked until the player is back at the main menu.
+function HeightPatch.Locked()
+	local game_state = Global("GameState")
+	return type(game_state) == "table" and game_state.gameplay and true or false
 end
 
 -- Whether a new expanded surface should be generated for the patch: the option is on, the patch
@@ -428,9 +438,11 @@ function HeightPatch.PromptOnLoad()
 	end)
 end
 
--- The option changed (OptionsApply): off uninstalls the patch; on binds it to a patched colony
--- the player had cancelled.
+-- The option changed (OptionsApply) outside a colony: off uninstalls a patch still bound; on
+-- binds it to a patched colony the player had cancelled. During a colony the option is locked
+-- and its value never changes the colony (a reset to defaults cannot reach it either).
 function HeightPatch.OnOptionsApplied()
+	if HeightPatch.Locked() then return end
 	local on = HeightPatch.OptionOn()
 	if state.option_seen == on then return end
 	state.option_seen = on

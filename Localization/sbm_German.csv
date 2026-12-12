@@ -98,7 +98,7 @@ ID,Text,Translation
 735512840151,"Only with the Rotating Mars or Static Mars background.","Nur mit dem Hintergrund Rotierender Mars oder Stillstehender Mars."
 735512840152,"Apply Height Patch for Uniform Stretching","Höhen-Patch für gleichmäßiges Strecken anwenden"
 735512840153,"On: new expanded colonies stretch the terrain's height in the same proportion as its width and length, so mountains, craters and decorations keep their shape. A small patch to the running game lets the terrain hold the extra height.","An: Neue erweiterte Kolonien strecken die Geländehöhe im selben Verhältnis wie Breite und Länge, sodass Berge, Krater und Dekorationen ihre Form behalten. Ein kleiner Patch des laufenden Spiels lässt das Gelände die zusätzliche Höhe aufnehmen."
-735512840154,"The patch is active only on the surface of an expanded colony started with it, and is removed when you turn this off.","Der Patch ist nur auf der Oberfläche einer damit gestarteten erweiterten Kolonie aktiv und wird entfernt, wenn du diese Option ausschaltest."
+735512840154,"The patch is active only on the surface of an expanded colony started with it.","Der Patch ist nur auf der Oberfläche einer damit gestarteten erweiterten Kolonie aktiv."
 735512840155,"PC only, on the current Steam release (1.2).","Nur auf dem PC, mit der aktuellen Steam-Version (1.2)."
 735512840156,"Height Patch","Höhen-Patch"
 735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height?","Diese Kolonie wurde mit dem Höhen-Patch für gleichmäßiges Strecken gespeichert. Den Patch anwenden, damit ihr Gelände mit voller Höhe geladen wird?"
@@ -106,3 +106,4 @@ ID,Text,Translation
 735512840159,"The height patch could not be applied: <reason>","Der Höhen-Patch konnte nicht angewendet werden: <reason>"
 735512840160,"The height patch could not be applied to this colony: <reason>. Its terrain uses the standard height stretch.","Der Höhen-Patch konnte auf diese Kolonie nicht angewendet werden: <reason>. Ihr Gelände verwendet die normale Höhenstreckung."
 735512840161,"Apply","Anwenden"
+735512840162,"Choose this before starting a new colony: it cannot be changed while a colony is running.","Wähle dies vor dem Start einer neuen Kolonie: Während eine Kolonie läuft, kann es nicht geändert werden."

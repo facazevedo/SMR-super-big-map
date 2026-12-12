@@ -98,7 +98,7 @@ ID,Text,Translation
 735512840151,"Only with the Rotating Mars or Static Mars background.","Solo con el fondo Marte en rotación o Marte estático."
 735512840152,"Apply Height Patch for Uniform Stretching","Aplicar parche de altura para estiramiento uniforme"
 735512840153,"On: new expanded colonies stretch the terrain's height in the same proportion as its width and length, so mountains, craters and decorations keep their shape. A small patch to the running game lets the terrain hold the extra height.","Activado: las nuevas colonias ampliadas estiran la altura del terreno en la misma proporción que su anchura y longitud, para que montañas, cráteres y decoraciones conserven su forma. Un pequeño parche del juego en ejecución permite que el terreno admita la altura adicional."
-735512840154,"The patch is active only on the surface of an expanded colony started with it, and is removed when you turn this off.","El parche solo está activo en la superficie de una colonia ampliada iniciada con él, y se elimina al desactivar esta opción."
+735512840154,"The patch is active only on the surface of an expanded colony started with it.","El parche solo está activo en la superficie de una colonia ampliada iniciada con él."
 735512840155,"PC only, on the current Steam release (1.2).","Solo en PC, con la versión actual de Steam (1.2)."
 735512840156,"Height Patch","Parche de altura"
 735512840157,"This colony was saved with the height patch for uniform stretching. Apply the patch so its terrain loads with its full height?","Esta colonia se guardó con el parche de altura para estiramiento uniforme. ¿Aplicar el parche para que su terreno se cargue con toda su altura?"
@@ -106,3 +106,4 @@ ID,Text,Translation
 735512840159,"The height patch could not be applied: <reason>","No se pudo aplicar el parche de altura: <reason>"
 735512840160,"The height patch could not be applied to this colony: <reason>. Its terrain uses the standard height stretch.","No se pudo aplicar el parche de altura a esta colonia: <reason>. Su terreno usa el estiramiento de altura estándar."
 735512840161,"Apply","Aplicar"
+735512840162,"Choose this before starting a new colony: it cannot be changed while a colony is running.","Elige esto antes de iniciar una nueva colonia: no se puede cambiar mientras haya una colonia en curso."

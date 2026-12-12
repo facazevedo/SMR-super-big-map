@@ -235,6 +235,8 @@ local function page(opts)
 		return { kind = "T", id = id, text = text }
 	end
 	globals.Untranslated = function(s) return { kind = "U", text = s } end
+	globals.GameState = opts.game_state
+	globals.GameDisabledOptions = opts.disabled
 	need(loadfile("Code/sbm_mod_options.lua"))()
 	SuperBigMap.ModOptions.Install()
 	return find_prop("SuperBigMapUniformHeightPatch")
@@ -251,6 +253,48 @@ for _, section in ipairs(SuperBigMap.ModOptions.GUIDE.sections) do
 	if section[1] == "height_patch" then guide = section end
 end
 check(guide and guide.visible() == false, "a console hides the guide section")
+
+-- 8b. Chosen before a new colony (owner 2026-12-12): while a colony runs the row is greyed out
+-- and a reset to defaults cannot change it; at the main menu it is editable again.
+local disabled = {}
+prop = page({ game_state = { gameplay = true }, disabled = disabled })
+check(SuperBigMap.HeightPatch.Locked() == true and prop.read_only == true, "a running colony greys the row out")
+check(disabled.SuperBigMapUniformHeightPatch == true, "a reset to defaults skips the row during a colony")
+check(prop.no_edit() == false, "the locked row stays visible")
+local help = prop.help_text().text
+check(help:find("cannot be changed while a colony is running", 1, true) ~= nil, "the help says why it is locked")
+check(not help:find("removed when you turn this off", 1, true), "the help no longer offers turning it off in a colony")
+globals.GameState.gameplay = false
+SuperBigMap.ModOptions.Install()
+check(prop.read_only == false and disabled.SuperBigMapUniformHeightPatch == nil,
+	"back at the main menu the row is editable and resettable")
+globals.GameState.gameplay = true
+SuperBigMap.ModOptions.Install()
+SuperBigMap.ModOptions.Uninstall()
+check(disabled.SuperBigMapUniformHeightPatch == nil, "uninstalling the page removes its reset exemption")
+prop = page({ disabled = {} })
+check(SuperBigMap.HeightPatch.Locked() == false and prop.read_only == false, "the main menu (no GameState) is editable")
+local guide_locked
+for _, section in ipairs(SuperBigMap.ModOptions.GUIDE.sections) do
+	if section[1] == "height_patch" then
+		for _, key in ipairs(section) do if key == "height_patch_locked" then guide_locked = true end end
+	end
+end
+check(guide_locked, "the guide section explains the lock")
+
+-- A colony keeps its patch whatever the option says while it runs.
+HP = load({ account = { SuperBigMapUniformHeightPatch = true } })
+map = surface()
+globals.CurrentMap = map
+HP.OnOptionsApplied()
+HP.Enable(map, "test")
+globals.GameState = { gameplay = true }
+account.SuperBigMapUniformHeightPatch = false
+HP.OnOptionsApplied()
+check(HP.Bound(map) and #calls.exec == 1, "an option change during a colony leaves its patch alone")
+globals.GameState = nil
+HP.OnDoneMap(map)
+check(not HP.Bound(), "the colony's teardown still releases the patch")
 
 -- 9. Wiring.
 local meta = read("metadata.lua")
