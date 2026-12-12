@@ -466,6 +466,32 @@ local function CollectTree(o, out)
 	for _, child in ipairs(ok and type(list) == "table" and list or {}) do CollectTree(child, out) end
 end
 
+local function IsStoredGlobeRoot(o)
+	local ok_e, entity = pcall(o.GetEntity, o)
+	local ok_s, scale = pcall(o.GetScale, o)
+	local ok_p, parent = pcall(o.GetParent, o)
+	local ok_z, pos = pcall(o.GetPos, o)
+	return ok_e and (entity == OverviewRender.GLOBE_ENTITY or entity == OverviewRender.GLOBE_LINK_ENTITY)
+		and ok_s and type(scale) == "number" and scale >= 1000 and not (ok_p and parent)
+		and ok_z and pos and pos:z() < 0 or false
+end
+
+-- True for any piece of a globe (the live one or one a save stored): an object whose topmost parent
+-- is a globe chain root. The globe sits off the map below it; it is not terrain decoration.
+function OverviewRender.IsGlobePiece(o)
+	if type(o) ~= "table" then return false end
+	local root, depth = o, 0
+	while depth < 16 do
+		local ok, parent = pcall(root.GetParent, root)
+		if not ok or not parent then break end
+		root, depth = parent, depth + 1
+	end
+	for _, own in ipairs(globe_state.objects or {}) do
+		if own == root then return true end
+	end
+	return IsStoredGlobeRoot(root)
+end
+
 function OverviewRender.RemoveSavedGlobes(map)
 	if type(map) ~= "table" or type(map.MapForEach) ~= "function" then return 0 end
 	local own = {}
@@ -473,13 +499,7 @@ function OverviewRender.RemoveSavedGlobes(map)
 	local roots = {}
 	map:MapForEach("map", "Shapeshifter", function(o)
 		if own[o] then return end
-		local ok_e, entity = pcall(o.GetEntity, o)
-		local ok_s, scale = pcall(o.GetScale, o)
-		local ok_p, parent = pcall(o.GetParent, o)
-		local ok_z, pos = pcall(o.GetPos, o)
-		if ok_e and (entity == OverviewRender.GLOBE_ENTITY or entity == OverviewRender.GLOBE_LINK_ENTITY)
-			and ok_s and type(scale) == "number" and scale >= 1000 and not (ok_p and parent)
-			and ok_z and pos and pos:z() < 0 then
+		if IsStoredGlobeRoot(o) then
 			roots[#roots + 1] = o
 		end
 	end)

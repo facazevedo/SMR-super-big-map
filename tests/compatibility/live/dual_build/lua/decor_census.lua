@@ -5,6 +5,7 @@
 -- map, and the census the stretch recorded of the originals it placed (expanded maps only). Objects with
 -- no entity are not visible decorations and are skipped. Buried wonders (entities Wonder*) have their
 -- own transform and checks: they are counted apart (wonders) and only checked to be inside the map.
+-- Pieces of the overview's Mars globe (OverviewRender.IsGlobePiece) are skipped and counted (globe_pieces).
 -- On a vanilla colony (EXPAND MAP off) this is the reference set. With P.records, each original is
 -- also listed as {entity, x, y, height above ground, scale on X, Y and Z (percent; a per-axis
 -- variant multiplies the object's scale by its recipe), angle, axis x, y, z}, so the runner can
@@ -39,8 +40,15 @@ CreateRealTimeThread(function()
 		r.max_scale = 0
 		local recipes = map.SBMAxisScaleEdits or {}
 		local records = P.records and {} or nil
+		local globe_piece = S.OverviewRender and S.OverviewRender.IsGlobePiece
+		r.globe_pieces = 0
 		map:MapForEach("map", "CObject", function(obj)
 			if not scales(obj) then return end
+			-- The overview's Mars globe sits off the map below it; it is not terrain decoration.
+			if globe_piece and globe_piece(obj) then
+				r.globe_pieces = r.globe_pieces + 1
+				return
+			end
 			local entity = source_entity and source_entity(obj) or obj:GetEntity()
 			if entity == "" then return end
 			if entity:find("^Wonder") then

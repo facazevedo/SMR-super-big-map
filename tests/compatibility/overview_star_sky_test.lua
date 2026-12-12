@@ -498,6 +498,16 @@ do
 		assert(class == "Shapeshifter")
 		for _, o in ipairs(shapeshifters) do fn(o) end
 	end
+	-- Every piece of a globe is recognised (the live census skips them: they sit off the map and are
+	-- not terrain decoration); nothing else is.
+	check(type(Rg.IsGlobePiece) == "function", "IsGlobePiece is public")
+	for _, o in ipairs({ root, link, leaf, mesh1, mesh2, holder, cloud, plain_root, plain_leaf }) do
+		check(Rg.IsGlobePiece(o) == true, "a globe piece is recognised")
+	end
+	for _, o in ipairs({ keep_small, keep_above, keep_other }) do
+		check(Rg.IsGlobePiece(o) == false, "an ordinary object is not a globe piece")
+	end
+	check(Rg.IsGlobePiece(nil) == false, "nothing is not a globe piece")
 	local removed = Rg.RemoveSavedGlobes(Wg.surface)
 	check(removed == 10, "two stored chains with their meshes, links and cloud layer: 10 pieces")
 	for _, o in ipairs({ root, link, leaf, mesh1, mesh2, holder, cloud, plain_root, plain_leaf }) do
@@ -520,6 +530,7 @@ do
 	Wg.objects[1].GetPos = function() return { z = function() return -3600000 end } end
 	Wg.objects[1].GetAttaches = function() return {} end
 	check(Rg.RemoveSavedGlobes(Wg.surface) == 0 and Wg.objects[1].valid, "the live globe is never taken for a stored one")
+	check(Rg.IsGlobePiece(Wg.objects[1]) == true, "the live globe's root is a globe piece")
 	-- Saving takes the globe down; the next frame builds it again.
 	check(type(Wg.msgs.SaveGameStart) == "function", "hooked to SaveGameStart")
 	Wg.msgs.SaveGameStart({})
