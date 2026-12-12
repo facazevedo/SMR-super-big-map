@@ -33,6 +33,8 @@ PAYLOAD_DIRS = (
     "ShaderCache",
     "ShadersNda",
     "ShaderCacheNda",
+    "GlobeShaders",
+    "GlobeShaderCache",
 )
 PAYLOAD_FILES = ("metadata.lua", "items.lua")
 

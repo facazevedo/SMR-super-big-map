@@ -2852,6 +2852,24 @@ function Validator.RecordSeating(map,obj,from,to)
 	return true
 end
 
+-- A seat this pass recorded (RecordSeating), lowered further along the same vertical correction by
+-- the seating pass's deeper retry (sbm_decoration_seating): the annotation and the seated pose follow
+-- the rock. Only an annotation of the current kind with from/to (never a missing or foreign one).
+function Validator.UpdateSeating(map,obj,to)
+	local repair=obj.SuperBigMapSupportRepair
+	if type(repair)~="table" or repair.version~=1 or not repair.from or not repair.to then return false end
+	repair.pose=PersistedPoseKey(obj);repair.to=to
+	local context=contexts[map]
+	local original=context and context.by_object[obj]
+	if original then
+		local moved={obj=obj,pose=Pose(obj),relevant=true}
+		BuildNodes(moved,original.asset)
+		for _,node in ipairs(moved.nodes) do node.bounds=WorldBounds(node.transform_record or moved,node.component.bounds) end
+		context.seated=context.seated or {};context.seated[obj]=moved
+	end
+	return true
+end
+
 function Validator.CancelSeating(map,obj)
 	local context=contexts[map]
 	-- Subsequent proposals must see the original indexed pose after rollback,

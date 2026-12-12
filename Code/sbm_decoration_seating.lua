@@ -325,6 +325,68 @@ local function RestoreSurface(row,report)
 	if #errors>0 then report.error="surface rollback failed: "..table.concat(errors,"; ") end
 end
 
+-- A planned seat the independent rendered check does not confirm (owner report 2026-11-07, 35N128E,
+-- seed DHOVmPSJ: a top-up StonesSlate_02 across a 4 m slope was lowered 0.3 m by the planner, still
+-- hovered a few centimetres over every terrain sample, the check found no contact witness
+-- ("inconclusive"), the move rolled back to the floating pose and the map failed). Lower the same
+-- rigid move in small steps, re-checking each, and keep the first pose the check confirms: measured
+-- there, 5 more units gave a valid witness. Vertical only, clear of neighbours at every step, and at
+-- most a fifth of the rock's height (and 1 m), so a seat never sinks out of sight. Only failures
+-- reach this, so the pass stays fast. Returns true when the transaction is now confirmed; otherwise
+-- every member is back on its planned pose for the caller's rollback.
+Seating.DEEPER_STEPS={5,10,20,40,80}
+Seating.DEEPER_MAX=100
+Seating.DEEPER_HEIGHT_SHARE=0.2
+local function SeatConfirmed(obj)
+	local result=obj.SuperBigMapSupportValidation
+	return result and result.current_geometry_status=="valid" and not result.foundation_unresolved
+		and result.placement_repaired and true or false
+end
+function Seating.DeeperSeat(map,validator,verify,transaction,point_fn)
+	if not validator.UpdateSeating or #transaction==0 then return false end
+	local limit=Seating.DEEPER_MAX
+	local members={}
+	for _,row in ipairs(transaction) do
+		if row.rolled_back or not row.row or not row.row.to or not row.row.from then return false end
+		members[row.obj]=true
+		local ok,bb=pcall(row.obj.GetObjectBBox,row.obj)
+		if ok and bb then limit=math.min(limit,math.floor((bb:maxz()-bb:minz())*Seating.DEEPER_HEIGHT_SHARE)) end
+	end
+	local search=#transaction>1 and {group_members=members} or nil
+	local function place(extra)
+		for _,row in ipairs(transaction) do
+			local to=row.row.to;local target={to[1],to[2],to[3]-extra}
+			if not pcall(row.obj.SetPos,row.obj,point_fn(target[1],target[2],target[3])) then return false end
+			if not validator.UpdateSeating(map,row.obj,target) then return false end
+		end
+		return true
+	end
+	for _,extra in ipairs(Seating.DEEPER_STEPS) do
+		if extra>limit then break end
+		local clear=place(extra)
+		if clear and validator.SeatingCurrentPoseClear then
+			for _,row in ipairs(transaction) do
+				if not validator.SeatingCurrentPoseClear(map,row.obj,row.row.from,search) then clear=false;break end
+			end
+		end
+		if clear then
+			local ok,r=pcall(verify,map,transaction,"surface corrected placement (deeper seat)")
+			local confirmed=ok and r and not r.error
+			if confirmed then for _,row in ipairs(transaction) do
+				if not SeatConfirmed(row.obj) then confirmed=false;break end
+			end end
+			if confirmed then
+				for _,row in ipairs(transaction) do
+					local to=row.row.to;row.row.to={to[1],to[2],to[3]-extra};row.row.deeper_seat=extra
+				end
+				return true
+			end
+		end
+	end
+	place(0)
+	return false
+end
+
 local function RunSurface(map)
 	if SBM.Engine.MapDataEnvironment(map.mapdata)~="Surface" then return nil end
 	local validator=SBM.DecorationValidation
@@ -707,6 +769,14 @@ local function RunSurface(map)
 				failed_transactions[change.transaction]=true
 			end
 		end
+		end
+		if check_ok and verification and not verification.error then
+			for transaction in pairs(failed_transactions) do
+				if Seating.DeeperSeat(map,validator,verify,transaction,point_fn) then
+					failed_transactions[transaction]=nil
+					report.deeper_seats=(report.deeper_seats or 0)+1
+				end
+			end
 		end
 		for _,change in ipairs(pending) do
 			if not change.rolled_back and failed_transactions[change.transaction] then

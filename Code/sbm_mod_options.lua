@@ -18,6 +18,12 @@
 --
 -- The page holds:
 --   Info                                          the guide (every session);
+--   Background                                    what surrounds the map in the overview: Classic,
+--                                                 Rotating Mars or Static Mars (the default), stored
+--                                                 with the account (sbm_background_option.lua);
+--   Planet Zoom                                   On (default) / Off: zooming out past the overview
+--                                                 shows Mars on its own (sbm_planet_zoom_option.lua,
+--                                                 sbm_admire_mars.lua), stored with the account;
 --   Max Zoom Level                                always. In an expanded colony it is that
 --                                                 savegame's own value (sbm_zoom_option.lua);
 --                                                 anywhere else it is the account's value that new
@@ -76,6 +82,9 @@ ModOptions.GUIDE = {
 	sections = {
 		{ "guide_start_title", "guide_start_toggle", "guide_start_controller", "guide_start_vanilla",
 			"guide_start_saves" },
+		{ "background", "background_what", "background_classic_help", "background_rotating_help",
+			"background_static_help", "saved_all_games" },
+		{ "planet_zoom", "planet_zoom_what", "planet_zoom_requires", "saved_all_games" },
 		{ "max_zoom", "guide_zoom_range", "guide_zoom_saved" },
 		{ "independent_scaling", "independent_off", "independent_on", "independent_applies" },
 		{ "guide_compat_title", "guide_compat_zoom", "guide_compat_restart" },
@@ -128,6 +137,22 @@ local function scaling_help()
 	return untranslated(table.concat(lines, string.rep(string.char(10), 2)))
 end
 
+-- Help made of catalog lines: groups are separated by a blank line, the lines of a group by a
+-- line break.
+local function help_lines(groups)
+	local L = SuperBigMap.Localization
+	if type(L) ~= "table" then return untranslated("") end
+	local parts = {}
+	for i, group in ipairs(groups) do
+		local lines = {}
+		for j, key in ipairs(group) do lines[j] = L.Text(key) end
+		parts[i] = table.concat(lines, string.char(10))
+	end
+	return untranslated(table.concat(parts, string.rep(string.char(10), 2)))
+end
+
+local function background() return SuperBigMap.BackgroundOption end
+
 local function zoom() return SuperBigMap.ZoomOption end
 
 -- Max Zoom Level outside an expanded colony: the account's zoom for new expanded colonies
@@ -139,10 +164,32 @@ local function zoom_range()
 end
 
 ModOptions.ZOOM_OPTION = "SuperBigMapMaxZoomNewColonies"
+ModOptions.BACKGROUND_OPTION = "SuperBigMapOverviewBackground"
+ModOptions.PLANET_ZOOM_OPTION = "SuperBigMapPlanetZoom"
 
 -- The page's own options. Values are resolved at install: default, fields and no_edit may be
 -- functions. The per-save Max Zoom Level is appended by sbm_zoom_option.lua for expanded games.
 local settings = {
+	{ id = ModOptions.BACKGROUND_OPTION, label = "background", editor = "choice", sort = 4, storage = "account",
+		default = function()
+			local b = background()
+			return type(b) == "table" and b.DEFAULT or "mars_static"
+		end,
+		fields = function()
+			return { items = function()
+				local b = background()
+				return type(b) == "table" and type(b.Items) == "function" and b.Items() or {}
+			end }
+		end,
+		help_text = function()
+			return help_lines({ { "background_what" },
+				{ "background_classic_help", "background_rotating_help", "background_static_help" },
+				{ "saved_all_games" } })
+		end },
+	{ id = ModOptions.PLANET_ZOOM_OPTION, label = "planet_zoom", default = true, sort = 6, storage = "account",
+		help_text = function()
+			return help_lines({ { "planet_zoom_what" }, { "planet_zoom_requires", "saved_all_games" } })
+		end },
 	{ id = ModOptions.ZOOM_OPTION, label = "max_zoom", editor = "number", sort = 10, storage = "account",
 		default = function() return select(4, zoom_range()) end,
 		fields = function()

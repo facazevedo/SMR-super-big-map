@@ -24,6 +24,7 @@ local function fixture(platform)
       BeginVanillaSession=function()calls.vanilla=calls.vanilla+1 end,
     }}
   local env=setmetatable({SuperBigMap=sbm},{__index=_G});env._G=env
+  assert(loadfile('Code/sbm_localization.lua','t',env))() -- loads before the toggle in metadata.lua
   assert(loadfile('Code/sbm_pregame_toggle.lua','t',env))()
   local host={actions={},shortcuts={},context={}}
   function host:ActionById(id)

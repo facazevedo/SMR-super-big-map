@@ -68,6 +68,30 @@ return {
 		'CodeFileName', "Code/sbm_zoom_option.lua",
 	}),
 	PlaceObj('ModItemCode', {
+		'name', "sbm_background_option",
+		'CodeFileName', "Code/sbm_background_option.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_planet_zoom_option",
+		'CodeFileName', "Code/sbm_planet_zoom_option.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_globe_shader",
+		'CodeFileName', "Code/sbm_globe_shader.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_admire_mars",
+		'CodeFileName', "Code/sbm_admire_mars.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_terraform_button",
+		'CodeFileName', "Code/sbm_terraform_button.lua",
+	}),
+	PlaceObj('ModItemCode', {
+		'name', "sbm_save_metadata",
+		'CodeFileName', "Code/sbm_save_metadata.lua",
+	}),
+	PlaceObj('ModItemCode', {
 		'name', "sbm_mod_options",
 		'CodeFileName', "Code/sbm_mod_options.lua",
 	}),

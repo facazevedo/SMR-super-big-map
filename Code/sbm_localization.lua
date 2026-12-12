@@ -114,6 +114,19 @@ L.MESSAGES = {
 	phase_first_access = { 135, "Preparing the underground map for first access" },
 	phase_open_underground = { 136, "Opening the completed underground map" },
 	phase_bypassed_switch = { 137, "Preparing the underground map after a bypassed first-access switch" },
+	-- Overview background and Planet Zoom (Options / Mods / Super Big Map)
+	background = { 140, "Background" },
+	background_classic = { 141, "Classic" },
+	background_rotating = { 142, "Rotating Mars" },
+	background_static = { 143, "Static Mars" },
+	background_what = { 144, "What surrounds the map in overview mode." },
+	background_classic_help = { 145, "Classic: the game's own sky." },
+	background_rotating_help = { 146, "Rotating Mars: Mars turns once per sol, lit by the sun from the left; at noon your colony faces the sun." },
+	background_static_help = { 147, "Static Mars: Mars stands still with your colony's longitude in the middle; the sun circles it and shines from behind you at noon." },
+	saved_all_games = { 148, "This choice is saved for all your games." },
+	planet_zoom = { 149, "Planet Zoom" },
+	planet_zoom_what = { 150, "In overview mode, zoom out once more to hide the map and see Mars on its own; zoom in to bring the map back." },
+	planet_zoom_requires = { 151, "Only with the Rotating Mars or Static Mars background." },
 }
 
 local by_english = {}

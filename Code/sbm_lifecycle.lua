@@ -124,6 +124,13 @@ local function ApplyUndergroundDarknessState(map)
 	-- vanilla UpdateRevealDarkness(map), not by whichever process-global value happened to be live.
 	State.original_enable_darkness_reveal = nil
 	State.original_enable_darkness_reveal_captured = nil
+	-- The sky at the expanded zoom-out (sbm_overview_render): follows the camera on an expanded
+	-- surface only; every other map gets the lightmodel's own planet scale back.
+	local render = SuperBigMap.OverviewRender
+	if render and type(render.ApplySkyForMap) == "function" then
+		SafeCall(render.ApplySkyForMap, map, environment,
+			State.expansion_session_active == true and IsModMap(map))
+	end
 	local darkness = SuperBigMap.UndergroundDarkness
 	local complete = false
 	if should_reveal then
@@ -189,6 +196,8 @@ local function NormalizeVanillaRuntimeState(map, reason)
 	if elevator_button and type(elevator_button.Hide) == "function" then
 		SafeCall(elevator_button.Hide)
 	end
+	local terraform_button = SuperBigMap.TerraformButton -- TEMPORARY test button
+	if terraform_button and type(terraform_button.Hide) == "function" then SafeCall(terraform_button.Hide) end
 	ApplyUndergroundDarknessState(map)
 	if type(UninstallRestoreInGameInterfaceGuard) == "function" then
 		UninstallRestoreInGameInterfaceGuard()
@@ -487,6 +496,8 @@ function Lifecycle.Apply(map, rebuild, skip_buildable_rebuild)
 	if elevator_button and type(elevator_button.Show) == "function" then
 		SafeCall(elevator_button.Show)
 	end
+	local terraform_button = SuperBigMap.TerraformButton -- TEMPORARY test button
+	if terraform_button and type(terraform_button.Show) == "function" then SafeCall(terraform_button.Show) end
 	ApplyUndergroundDarknessState(map)
 	if map.mapdata and Engine.MapDataEnvironment(map.mapdata) == "Underground"
 		and map.SuperBigMapUndergroundStretchDone == true
@@ -536,6 +547,7 @@ local APPLY_ORDER = {
 	"OverviewCamera",
 	"OverviewCurtains",
 	"OverviewRender",
+	"AdmireMars",
 	"ZoomOption",
 	"ZoomPlusIntegration",
 	"MapBounds",
@@ -553,6 +565,7 @@ local RESTORE_ORDER = {
 	"MapBounds",
 	"ZoomPlusIntegration",
 	"ZoomOption",
+	"AdmireMars",
 	"OverviewRender",
 	"OverviewCurtains",
 	"OverviewCamera",
@@ -623,6 +636,8 @@ function Lifecycle.Disable(keep_pregame_toggle)
 	if elevator_button and type(elevator_button.Hide) == "function" then
 		SafeCall(elevator_button.Hide)
 	end
+	local terraform_button = SuperBigMap.TerraformButton -- TEMPORARY test button
+	if terraform_button and type(terraform_button.Hide) == "function" then SafeCall(terraform_button.Hide) end
 	ApplyUndergroundDarknessState(ResolveLiveMap(Global("CurrentMap")) or nil)
 	SuperBigMap.State.active = false
 	if (SuperBigMap.State.load_game_entry_depth or 0) == 0
@@ -1596,6 +1611,9 @@ RegisterOnce("ModUnloadLua", function(mod_id)
 	if darkness and type(darkness.Unmount) == "function" then
 		SafeCall(darkness.Unmount, "mod unloaded")
 	end
+	-- Hand the planet scale back to the lightmodel before the sky thread's code goes away.
+	local render = SuperBigMap.OverviewRender
+	if render and type(render.StopSky) == "function" then SafeCall(render.StopSky) end
 	local update_reveal = Global("UpdateRevealDarkness")
 	local map = Global("CurrentMap")
 	if map and type(update_reveal) == "function" then SafeCall(update_reveal, map) end
