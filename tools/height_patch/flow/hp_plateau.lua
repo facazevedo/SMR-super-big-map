@@ -33,17 +33,45 @@ CreateRealTimeThread(function()
 		r.ground = ring({0})
 		terrain.SetHeightCircle(map, center, P.inner, P.outer, P.z)
 		r.circle = ring({0, P.inner // 3, P.inner * 2 // 3, P.inner - 100})
+		-- Control: a plateau below 655.35 m nearby, built the same way.
+		local cq, cr = WorldToHex(P.cx * tile, P.cy * tile)
+		local control = point(HexToWorld(cq, cr))
+		terrain.SetHeightCircle(map, control, P.inner, P.outer, P.cz)
+		local function ranges(t) return type(t) == "table" and {from = t.from, to = t.to} or tostring(t) end
+		r.ranges = {visible = ranges(map.mapdata.visible_height_range), playable = ranges(map.mapdata.playable_height_range)}
 		local t0 = GetPreciseTicks()
 		RebuildBuildableGrid(map)
 		r.rebuild_ms = GetPreciseTicks() - t0
 		r.get_z = map.buildable:GetZ(q, hr)
 		r.hex_max = HexMaxHeight(map, q, hr)
-		local template = rawget(_G, "BuildingTemplates") and BuildingTemplates[P.entity]
-		local class = g_Classes[template and template.template_class or P.entity]
-		local entity = template and template.entity or class and class.entity or P.entity
-		r.entity = entity
-		local shape_ok, shape = pcall(GetEntityBuildShape, entity)
-		r.shape = shape_ok and type(shape) == "table" and #shape or tostring(shape)
+		local function count(hq, hr0)
+			local n, total, zs = 0, 0, {}
+			for dq = -6, 6 do
+				for dr = -6, 6 do
+					local z = map.buildable:GetZ(hq + dq, hr0 + dr)
+					total = total + 1
+					if z and z < 65534 then n = n + 1; zs[z] = (zs[z] or 0) + 1 end
+				end
+			end
+			return {buildable = n, of = total, z = zs}
+		end
+		r.plateau_hexes = count(q, hr)
+		r.control_hexes = count(cq, cr)
+		r.control_get_z = map.buildable:GetZ(cq, cr)
+		local shape_ok, shape
+		r.shapes = {}
+		for _, name in ipairs(P.entities) do
+			local template = rawget(_G, "BuildingTemplates") and BuildingTemplates[name]
+			local class = g_Classes[template and template.template_class or name]
+			local entity = template and template.entity or class and class.entity or name
+			local ok_, s_ = pcall(GetEntityBuildShape, entity)
+			r.shapes[name] = ok_ and type(s_) == "table" and #s_ or tostring(s_)
+			if ok_ and type(s_) == "table" and #s_ > 0 then
+				shape_ok, shape, r.entity = true, s_, entity
+				break
+			end
+		end
+		r.shape = shape_ok and #shape or 0
 		local obj = PlaceObjectIn("Shapeshifter", map)
 		obj:SetPos(center)
 		r.bbox = tostring(FlattenTerrainInBuildShape(shape_ok and shape or nil, obj))

@@ -218,3 +218,8 @@ dec_dbg/*.c decompiled candidates; h144_lines.txt height-pointer lines.
   height above 0xFFFF before calling the core (`cmp ebx/edx, 0xffff; ja <error>`; found live: the
   plateau probe changed nothing). On the registered terrain (map in r12 / r13, terrain at +0xD8)
   the compare is against 87380 instead. Smooth/ChangeHeightCircle have no such gate.
+- Version 1268: BuildableGrid:Build passes map_max_height = range.to*guim, or UnbuildableZ (65535
+  world) when the map has no visible_height_range (15S67E's is nil), so the hex evaluator rejected
+  every vertex above 655.35 m: no ground that high was ever buildable (live: a 720 m plateau had no
+  buildable hex, a 600 m control 87). The mod's InitBuildableGrid wrapper passes the patched
+  ceiling (87380) on the bound surface when the default is in place; real ranges are kept.

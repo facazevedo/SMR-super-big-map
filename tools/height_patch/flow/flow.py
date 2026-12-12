@@ -108,11 +108,11 @@ try:
     if hexz and abs(hexz - hext) > 600:
         problems.append("BuildableGrid.GetZ is not in world units: z %s on ground at %s" % (hexz, hext))
     g.screenshot(OUT / "high.png")
-    # Building above 655.35 m: a 720 m plateau from SetHeightCircle, the buildable grid rebuilt, a
-    # construction flatten with a Stirling Generator's shape on it.
+    # Building above 655.35 m: a 720 m plateau from SetHeightCircle (and a 600 m control), the
+    # buildable grid rebuilt, a construction flatten with a building's shape on it.
     Z = 72000
-    res["plateau"] = flow(g, "hp_plateau.lua", "plateau", limit=600, x=6000, y=6000, inner=6000, outer=9000,
-                          z=Z, entity="StirlingGenerator")
+    res["plateau"] = flow(g, "hp_plateau.lua", "plateau", limit=600, x=6000, y=6000, inner=6000, outer=9000, cx=6000, cy=4800, cz=60000,
+                          z=Z, entities=["StirlingGenerator", "MoistureVaporator", "SolarPanelBig", "FuelFactory"])
     log("plateau: %s" % json.dumps(res["plateau"], default=str))
     pl = res["plateau"]
     circle, flat = pl.get("circle") or {}, pl.get("flatten") or {}

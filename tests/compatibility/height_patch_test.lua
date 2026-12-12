@@ -387,6 +387,17 @@ rawget(_G, "InitBuildableGrid")(map, { buildable_grid = hex_grid })
 rawget(_G, "ProcessBuildableGrid")({ buildable_grid = hex_grid, buildable_z = {}, mindelta = 150, maxdelta = 500, minsize = 5 })
 check(calls.process.mindelta == 113 and calls.process.maxdelta == 375 and calls.process.minsize == 5,
 	"area height deltas of the bound surface's grid are compared in stored units")
+-- Without a visible_height_range, BuildableGrid:Build passes map_max_height = UnbuildableZ (65535
+-- world): on the bound surface the ceiling is the patched one, so ground above 655.35 m is buildable
+-- (live, 15S67E: a 720 m plateau had no buildable hex, a 600 m one 87).
+local default_params = { buildable_grid = {}, map_max_height = 65535, map_min_height = 0, flat_threshold = 200 }
+rawget(_G, "InitBuildableGrid")(map, default_params)
+check(calls.init.map_max_height == 87380 and calls.init.flat_threshold == 200 and calls.init.map_min_height == 0
+	and default_params.map_max_height == 65535, "the bound surface's default height ceiling is the patched one (87380)")
+rawget(_G, "InitBuildableGrid")(map, { buildable_grid = {}, map_max_height = 70000 })
+check(calls.init.map_max_height == 70000, "a real visible_height_range is kept")
+rawget(_G, "InitBuildableGrid")({}, { buildable_grid = {}, map_max_height = 65535 })
+check(calls.init.map_max_height == 65535, "another map keeps the vanilla ceiling")
 local plain = {}
 rawget(_G, "InitBuildableGrid")({}, { buildable_grid = plain })
 local params = { buildable_grid = plain, mindelta = 150, maxdelta = 500 }

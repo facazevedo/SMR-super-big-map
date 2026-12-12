@@ -562,11 +562,24 @@ function HeightPatch.InstallBuildableUnits()
 			class.GetZ = wrapper
 		end
 	end
+	-- BuildableGrid:Build passes map_max_height = UnbuildableZ (65535 world units) when the map has
+	-- no visible_height_range, so the hex evaluator rejected every vertex above 655.35 m on the
+	-- patched surface (live, 15S67E). There the default ceiling is the patched one; a real range is
+	-- kept as it is.
+	local world_ceiling = HeightPatch.STORED_MAX * HeightPatch.WORLD_MUL // HeightPatch.WORLD_DIV
+	HeightPatch.WORLD_CEILING = world_ceiling
 	wrap_global("InitBuildableGrid", function(original)
 		return function(map, params, ...)
 			local bound = state.bound
 			if bound ~= nil and map == bound and type(params) == "table" and params.buildable_grid ~= nil then
 				patched_hex_grids[params.buildable_grid] = true
+				local max_height = params.map_max_height
+				if max_height == nil or max_height == HeightPatch.UNBUILDABLE_Z then
+					local raised = {}
+					for k, v in pairs(params) do raised[k] = v end
+					raised.map_max_height = world_ceiling
+					return original(map, raised, ...)
+				end
 			end
 			return original(map, params, ...)
 		end
