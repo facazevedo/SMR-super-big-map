@@ -62,7 +62,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
-from game import Game, GameError, PHOBOS_SPECS, ROOT, TCL, lua_literal  # noqa: E402
+from game import Game, GameError, PHOBOS_SPECS, ROOT, lua_literal  # noqa: E402
 from release_game import ReleaseGame  # noqa: E402
 
 SITES = json.loads((HERE / "sites.json").read_text(encoding="utf-8"))
@@ -70,9 +70,11 @@ SITES = json.loads((HERE / "sites.json").read_text(encoding="utf-8"))
 FIXTURES = HERE / "published.json"
 PUBLISHED = json.loads(FIXTURES.read_text(encoding="utf-8"))["releases"] if FIXTURES.exists() else {}
 LIVE = HERE.parent
-BASE_MODS = ["SuperBigMap", "TCLoff7"]
+# Super Big Map runs alone (owner 2026-12-12: independent of any mod); other mods appear only in
+# the jobs that test compatibility with them.
+BASE_MODS = ["SuperBigMap"]
 PHOBOS_MODS = BASE_MODS + ["Helio3", "Fobos"]
-CONTROL_MODS = ["TCLoff7", "Helio3", "Fobos"]
+CONTROL_MODS = ["Helio3", "Fobos"]
 SAVE_PATH = '(function() return ConvertToOSPath(GetPCSaveFolder()) end)()'
 
 
@@ -127,7 +129,7 @@ class Runner:
         """One game: started and boot-checked; on exit stopped and its log checked for Lua errors."""
         # A packed Workshop download has no metadata.lua to read the id from: name it.
         mod_spec = self.mod if (self.mod / "metadata.lua").is_file() else f"SuperBigMap={self.mod}"
-        specs = ([mod_spec] if "SuperBigMap" in mods else []) + [TCL] + (PHOBOS_SPECS if "Fobos" in mods else [])
+        specs = ([mod_spec] if "SuperBigMap" in mods else []) + (PHOBOS_SPECS if "Fobos" in mods else [])
         instance = f"sbm-dual-{self.build}-{name}".replace(":", "-").replace(" ", "-").lower()
         game = (ReleaseGame if self.release else Game)(self.harness, self.build, instance, specs,
                                                         self.out / "work", self.log)

@@ -121,7 +121,7 @@ Orchestration
   (`python _ralph/tools/deploy.py sync`), report the short hash. Push only when the owner asks.
 - **Live tests**: smr-harness (`D:\PROJS\SMR\smr-harness`, `python cli.py ...`), always
   `--instance super-big-map`; MarsDebug.exe from `C:\Games\Surviving Mars Relaunched`; tests run muted.
-  Useful: `daemon start --mods SuperBigMap TCLoff7`, `run-file <lua>`, `eval`, `exec`, `screenshot`
+  Useful: `daemon start --mods SuperBigMap` (the mod runs alone: independent of any other mod), `run-file <lua>`, `eval`, `exec`, `screenshot`
   (with UI; in-game `WriteScreenshot` has none). Stop the game before deploying (a mid-game deploy
   hot-reloads the mod and fakes bugs). Game logs: `%APPDATA%\Surviving Mars Relaunched\logs`.
   The harness hides asserts: grep logs for `ASSERT(`; they may report once per process.

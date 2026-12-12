@@ -126,6 +126,21 @@ class ScriptTest(unittest.TestCase):
         self.assertIn('folders[2]={source="additional",path="C:/w/3816946208"}', hook)
 
 
+    def test_super_big_map_runs_alone(self):
+        # Owner 2026-12-12: the mod is independent of any other mod, so the live tooling loads it
+        # alone; other mods appear only in the jobs that test compatibility with them.
+        self.assertEqual(run.BASE_MODS, ["SuperBigMap"])
+        self.assertFalse(hasattr(game, "TCL"))
+        repo = HERE.parents[3]
+        sources = [p for p in (repo / "tests" / "compatibility" / "live").rglob("*.py") if p.name != Path(__file__).name]
+        sources += list((repo / "tools").rglob("*.py")) + list((repo / "Code").glob("*.lua")) + [repo / "metadata.lua"]
+        for path in sources:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for name in ("TCLoff7", "toggle-console-log-off"):
+                self.assertNotIn(name, text, f"{path.relative_to(repo)} names {name}")
+        metadata = (repo / "metadata.lua").read_text(encoding="utf-8")
+        self.assertNotRegex(metadata, r"'dependencies'\s*,\s*\{\s*PlaceObj", "metadata.lua requires another mod")
+
     def test_boot_reads_real_globals(self):
         # In the debugger's evaluation environment rawget(_G, name) misses real globals, which
         # once hid every Lua error and the Phobos global from the boot check.
@@ -241,7 +256,7 @@ class BootTest(unittest.TestCase):
         self.assertTrue(any("darkness" in p for p in problems))
         self.assertTrue(checks.boot_problems("local", boot("nda", run.BASE_MODS), run.BASE_MODS))
         self.assertTrue(checks.boot_problems("nda", boot("nda", run.BASE_MODS, mod_errors="x"), run.BASE_MODS))
-        self.assertTrue(checks.boot_problems("nda", boot("nda", ["SuperBigMap"]), run.BASE_MODS))
+        self.assertTrue(checks.boot_problems("nda", boot("nda", ["SuperBigMap", "OtherMod"]), run.BASE_MODS))
         self.assertTrue(checks.boot_problems("nda", boot("nda", run.BASE_MODS, release_hooks=False), run.BASE_MODS))
 
     def test_mod_load_errors(self):
@@ -660,7 +675,7 @@ class LuaErrorTest(unittest.TestCase):
     def test_phobos_is_strict_on_405907(self):
         self.assertFalse(run.uses_phobos_control("local"))
         self.assertTrue(run.uses_phobos_control("nda"))
-        self.assertEqual(run.CONTROL_MODS, ["TCLoff7", "Helio3", "Fobos"])
+        self.assertEqual(run.CONTROL_MODS, ["Helio3", "Fobos"])
         self.assertNotIn("SuperBigMap", run.CONTROL_MODS)
 
 
@@ -670,7 +685,7 @@ class RetailTest(unittest.TestCase):
         dark = {"current": True, "environment": "Underground", "expanded": True, "strength": 100,
                 "mark": checks.MARK_FLAG, "status": {"marking": True}}
         off = dict(dark, environment="Surface", strength=0, mark=0, status={"marking": False})
-        value = {"boot": {"revision": checks.EXPECTED_BUILD["nda"]["lua"], "mods": ["SuperBigMap", "TCLoff7"], "mod_errors": False, "build": status},
+        value = {"boot": {"revision": checks.EXPECTED_BUILD["nda"]["lua"], "mods": ["SuperBigMap"], "mod_errors": False, "build": status},
                  "after_start": {"build": status}, "fresh": created(False, saves={}),
                  "underground": dark, "set_vanilla": dict(off, environment="Underground", strength=90),
                  "set_restored": dark, "surface": off}

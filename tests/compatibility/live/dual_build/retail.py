@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from game import LUA, ROOT, TCL, lua_literal, render
+from game import LUA, ROOT, lua_literal, render
 from launch import NO_DLC
 
 
@@ -53,7 +53,7 @@ def run_release(harness, work, params, timeout=2400, log=print):
     driver.write_text(NO_DLC.read_text(encoding="utf-8") + "\n" + render("retail_driver.lua", {
         "loader": (harness / "lua" / "boot_mod_projects.lua").as_posix(), "result": result_path.as_posix(),
         "scripts": scripts, "shots": shots}), encoding="utf-8")
-    cli, exe, installed, hook, env = launch_env(harness, [("SuperBigMap", ROOT), ("TCLoff7", TCL)], driver)
+    cli, exe, installed, hook, env = launch_env(harness, [("SuperBigMap", ROOT)], driver)
     stdout = work / f"retail-{time.strftime('%Y%m%d-%H%M%S')}.log"
     process, _ = cli.spawn_detached([str(exe), "-nointro", "-stdout", "-hidden"], stdout, cwd=exe.parent, env=env)
     info = {"exe": str(exe), "build_id": installed.build_id, "branch": installed.branch, "pid": process.pid,

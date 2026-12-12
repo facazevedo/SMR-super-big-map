@@ -11,7 +11,6 @@ HERE = Path(__file__).resolve().parent
 LUA = HERE / "lua"
 ROOT = HERE.parents[3]
 SNAPSHOT = HERE.parent / "phobos_save_snapshot.lua"
-TCL = ROOT.parent / "toggle-console-log-off"
 WORKSHOP = Path("C:/Program Files (x86)/Steam/steamapps/workshop/content/3215050")
 # Launch one game at a time: simultaneous launches race for the harness's debugger listener.
 LAUNCH_LOCK = threading.Lock()

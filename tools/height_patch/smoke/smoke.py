@@ -4,7 +4,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DB = Path("D:/PROJS/SMR/super-big-map-upgrades/tests/compatibility/live/dual_build")
 sys.path.insert(0, str(DB))
-from game import Game, ROOT, TCL  # noqa: E402
+from game import Game, ROOT  # noqa: E402
 import run as R  # noqa: E402
 
 HELPER = HERE.parent / "helper" / "sbm_height_patch.exe"
@@ -30,7 +30,7 @@ def probe(g, label):
     g.run_file(path)
     return g.state("SBM_HP_SMOKE[%r]" % label, timeout=30)
 
-g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "sbm-hp-smoke", [ROOT, TCL], OUT / "work", log)
+g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "sbm-hp-smoke", [ROOT], OUT / "work", log)
 results = {}
 try:
     results["boot"] = g.start()

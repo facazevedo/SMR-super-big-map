@@ -7,7 +7,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "tests" / "compatibility" / "live" / "dual_build"
 sys.path.insert(0, str(DB))
-from game import Game, ROOT, TCL, prelude  # noqa: E402
+from game import Game, ROOT, prelude  # noqa: E402
 from restore_option import restore_option_off  # noqa: E402
 
 OUT = HERE / "out_lock"; OUT.mkdir(exist_ok=True)
@@ -31,7 +31,7 @@ if RETAIL:
     os.environ["SBM_DUAL_BUILD_RETAIL"] = "1"
     OUT = HERE / "out_lock_retail"; OUT.mkdir(exist_ok=True)
 save = json.loads((HERE / ("out_retail" if RETAIL else "out") / "flow.json").read_text())["save"]
-g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "super-big-map", [ROOT, TCL], OUT / "work", log)
+g = Game(Path("D:/PROJS/SMR/smr-harness"), "nda", "super-big-map", [ROOT], OUT / "work", log)
 res, problems = {}, []
 try:
     res["boot"] = g.start()

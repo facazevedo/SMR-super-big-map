@@ -4,13 +4,14 @@
 
 Use Steam app 3215050 on the installed `nda_server` branch. In Steam's launch
 dialog select **Play Surviving Mars: Relaunched (debugging mode for mod
-creators)**. For this hotfix, load only this worktree (`SuperBigMap`) and
-the Toggle Console Log Off worktree (`TCLoff7`). From `smr-harness`, run:
+creators)**. Load only this worktree (`SuperBigMap`): the mod is independent
+of any other mod (owner, 2026-12-12), and tests prove it by loading it alone.
+Other mods are loaded only by the jobs that test compatibility with them. From
+`smr-harness`, run:
 
 ```powershell
-.\smr.cmd daemon start --steam --headless --instance super-big-map-steam-hotfix `
-  --mod-project D:\PROJS\SMR\super-big-map-steam-hotfix `
-  --mod-project D:\PROJS\SMR\toggle-console-log-off
+.\smr.cmd daemon start --steam --headless --instance super-big-map `
+  --mod-project D:\PROJS\SMR\super-big-map-upgrades
 ```
 
 Use `--headed` for a visible window and a distinct instance name for each

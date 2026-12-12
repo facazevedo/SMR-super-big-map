@@ -23,7 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
-from game import Game, ROOT, TCL  # noqa: E402
+from game import Game, ROOT  # noqa: E402
 from run import FIXTURES, LIVE, SAVE_PATH, SITES, sha256, site_params  # noqa: E402
 
 
@@ -67,12 +67,12 @@ def main(argv=None):
     record = {"release": args.release, "key": key, "commit": commit[:7], "site": site, "game": "405907",
               "dlcs": [], "zoom": args.zoom}
     try:
-        game = Game(args.harness, "local", f"sbm-published-{key}", [worktree, TCL], out / "work", print)
+        game = Game(args.harness, "local", f"sbm-published-{key}", [worktree], out / "work", print)
         with game:
             boot = game.start()
             record["boot"] = boot
             problems = checks.dlc_problems(boot)
-            if sorted(boot.get("mods") or []) != ["SuperBigMap", "TCLoff7"] or not (boot.get("sbm_path") or ""):
+            if sorted(boot.get("mods") or []) != ["SuperBigMap"] or not (boot.get("sbm_path") or ""):
                 problems.append(f"loaded mods {boot.get('mods')!r}")
             if problems:
                 raise SystemExit("; ".join(problems))
@@ -94,7 +94,7 @@ def main(argv=None):
             # to the colony just started), so the player quits, starts the game, loads the save and
             # sets it. What the release's APPLY does with the slider moved: SaveToTables (the
             # savegame's g_SessionOptions) and Msg("OptionsApply").
-            game = Game(args.harness, "local", f"sbm-published-{key}-reload", [worktree, TCL], out / "work", print)
+            game = Game(args.harness, "local", f"sbm-published-{key}-reload", [worktree], out / "work", print)
             with game:
                 game.start()
                 game.run("load_save.lua", {"file": saved["file"]})
