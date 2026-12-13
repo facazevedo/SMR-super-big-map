@@ -5249,45 +5249,6 @@ function SuperBigMap.ElevatorSupplyRepair.PatchConsumerConnection(source)
 	return #patches > 0
 end
 
--- Native CopySupplyFragmentToOverlayGrid asserts in C instead of returning a Lua error when its
--- overlay and connection grids disagree. Keep vanilla untouched for normal maps, but fail closed
--- on an expanded map if a future lifecycle regression presents incompatible MapVars. The ordering
--- correction below should make this guard a no-op.
-local function PatchSupplyGridOverlayCopyGuard(source)
-	local State = SuperBigMap.State
-	local current = Global("CopySupplyFragmentToOverlayGrid")
-	if current == State.supply_grid_overlay_copy_wrapper
-		and State.supply_grid_overlay_copy_patch_version == GENERATOR_PATCH_VERSION then
-		return true
-	end
-	if current == State.supply_grid_overlay_copy_wrapper
-		and type(State.original_supply_grid_overlay_copy) == "function" then
-		current = State.original_supply_grid_overlay_copy
-		rawset(_G, "CopySupplyFragmentToOverlayGrid", current)
-	end
-	if type(current) ~= "function" then
-		return false
-	end
-	State.original_supply_grid_overlay_copy = current
-	local captured_original = current
-	local wrapper = function(overlay, connection_grid, city, fragment, ...)
-		local map = city and type(city.GetMap) == "function" and SafeCall(city.GetMap, city)
-			or Global("CurrentMap")
-		if IsExpandedSupplyContext(map) then
-			local ow, oh = SupplyGridDimensions(overlay)
-			local cw, ch = SupplyGridDimensions(connection_grid)
-			if not ow or not oh or not cw or not ch or ow ~= cw or oh ~= ch then
-				return false
-			end
-		end
-		return captured_original(overlay, connection_grid, city, fragment, ...)
-	end
-	rawset(_G, "CopySupplyFragmentToOverlayGrid", wrapper)
-	State.supply_grid_overlay_copy_wrapper = wrapper
-	State.supply_grid_overlay_copy_patch_version = GENERATOR_PATCH_VERSION
-	return true
-end
-
 local function FinalizePendingUndergroundElevators(map, reason)
 	local token = CurrentElevatorRestoreToken(map)
 	if not token then return true, 0 end
@@ -13205,8 +13166,8 @@ local function RunUndergroundStretchIfEnabled(map, force_now)
 	end
 	-- The source terrain, enrichments, and two linked passage anchors are eager. Buried-wonder
 	-- construction and the expensive expansion/post-processing are postponed while the underground
-	-- is not current. ChangeCurrentMapSlot is wrapped below and forces the complete pipeline before
-	-- access; Elevator placement remains available meanwhile through the verified surface anchors.
+	-- is not current. The first-access gate (PatchDeferredUndergroundAccess) forces the complete
+	-- pipeline before access; Elevator placement remains available meanwhile through the verified surface anchors.
 	local current_map = Global("CurrentMap")
 	-- A pre-v740 save can contain the deliberately deferred v739 underground source. Do not turn
 	-- loading that save into an uninterruptible full 8192-grid migration; retain its first-access
@@ -14812,9 +14773,9 @@ local function ResolveHudUndergroundTarget(button)
 	return target, entry, entry_source
 end
 
--- The generated HUD handler was observed reaching CurrentMapChangeDone without calling the
--- replaceable global ChangeCurrentMapSlot in v478. Wrap each concrete HUD button's OnPress too,
--- so the underground symbol has a direct, deterministic route into our gate. This composes with
+-- The game's own ChangeCurrentMapSlot never runs the mod's gate (a global set from a mod only
+-- shadows the name inside the mod). Wrap each concrete HUD button's OnPress, so the underground
+-- symbol has a direct, deterministic route into our gate. This composes with
 -- later generic constructor wrappers and leaves surface/asteroid entries untouched.
 local function PatchDeferredUndergroundHudAccess(source)
 	local State = SuperBigMap.State
@@ -14897,17 +14858,18 @@ local function PatchDeferredUndergroundHudAccess(source)
 	return true
 end
 
--- FIRST-ACCESS GATE. Every vanilla HUD/object route that changes between already-loaded map
--- slots funnels through ChangeCurrentMapSlot. Hold that one call before it emits CurrentMapChange
--- or exposes the target map, run the complete deferred underground pipeline, and switch only on
--- success. The normal map-switch loading screen is opened BEFORE the heavy work and kept open
+-- FIRST-ACCESS GATE. The patched HUD map-switch buttons and the Elevator call this wrapper of
+-- ChangeCurrentMapSlot (State.change_current_map_slot_wrapper) instead of the game's function. It
+-- is not installed as the global: from a mod that would only shadow the name inside the mod, and
+-- the game's other routes are covered by HandleDeferredUndergroundMapChange. Hold the switch
+-- before it emits CurrentMapChange or exposes the target map, run the complete deferred
+-- underground pipeline, and switch only on success. The normal map-switch loading screen is opened BEFORE the heavy work and kept open
 -- across the eventual switch. The committed entrance footprint is naturally valid before the
 -- native passage-pad preparation runs; final alignment never turns an invalid candidate into one.
 local function PatchDeferredUndergroundAccess(source)
 	if not cfg_bool("EXPANSION_STEP_02_STRETCH_AND_TRANSFORM_VANILLA_SOURCE", false) then
 		return false
 	end
-	PatchSupplyGridOverlayCopyGuard(source)
 	PatchElevatorSupplyTransactionBoundary(source)
 	SuperBigMap.ElevatorSupplyRepair.PatchConsumerConnection(source)
 	local diagnostics_removed = RestoreExpandedElevatorPowerGate()
@@ -14924,18 +14886,13 @@ local function PatchDeferredUndergroundAccess(source)
 		reapply_removed_diagnostics()
 		return false
 	end
-	if current == State.change_current_map_slot_wrapper
+	if type(State.change_current_map_slot_wrapper) == "function"
+		and State.original_change_current_map_slot == current
 		and State.underground_access_patch_version == GENERATOR_PATCH_VERSION then
 		PatchDeferredUndergroundHudAccess(source)
 		PatchDeferredUndergroundElevatorAccess(source)
 		reapply_removed_diagnostics()
 		return true
-	end
-	-- Hot-reload upgrade: unwrap our previous closure before capturing the vanilla original.
-	if current == State.change_current_map_slot_wrapper
-		and type(State.original_change_current_map_slot) == "function" then
-		current = State.original_change_current_map_slot
-		rawset(_G, "ChangeCurrentMapSlot", current)
 	end
 	State.original_change_current_map_slot = current
 	local captured_original_switch = current
@@ -15122,7 +15079,6 @@ local function PatchDeferredUndergroundAccess(source)
 		}, true)
 		return result
 	end
-	rawset(_G, "ChangeCurrentMapSlot", wrapper)
 	State.change_current_map_slot_wrapper = wrapper
 	State.underground_access_patch_version = GENERATOR_PATCH_VERSION
 	PatchDeferredUndergroundHudAccess(source)
@@ -15401,11 +15357,6 @@ function MapGeneration.RestoreVanillaBehavior()
 	State.original_elevator_link_through_passage = nil
 	State.persistent_passage_marker_wrapper = nil
 	State.persistent_passage_marker_patch_version = nil
-	if State.change_current_map_slot_wrapper
-		and Global("ChangeCurrentMapSlot") == State.change_current_map_slot_wrapper
-		and type(State.original_change_current_map_slot) == "function" then
-		rawset(_G, "ChangeCurrentMapSlot", State.original_change_current_map_slot)
-	end
 	State.change_current_map_slot_wrapper = nil
 	State.original_change_current_map_slot = nil
 	State.underground_access_patch_version = nil
@@ -15446,14 +15397,6 @@ function MapGeneration.RestoreVanillaBehavior()
 	State.expanded_supply_consumer_connect_patches = nil
 	State.expanded_supply_consumer_connect_patch_version = nil
 	State.elevator_supply_repair_scheduled = nil
-	if State.supply_grid_overlay_copy_wrapper
-		and Global("CopySupplyFragmentToOverlayGrid") == State.supply_grid_overlay_copy_wrapper
-		and type(State.original_supply_grid_overlay_copy) == "function" then
-		rawset(_G, "CopySupplyFragmentToOverlayGrid", State.original_supply_grid_overlay_copy)
-	end
-	State.supply_grid_overlay_copy_wrapper = nil
-	State.original_supply_grid_overlay_copy = nil
-	State.supply_grid_overlay_copy_patch_version = nil
 	for key in pairs(blocked_maps) do blocked_maps[key] = nil end
 	for key in pairs(underground_recovery_maps) do underground_recovery_maps[key] = nil end
 	State.underground_elevator_restore_epoch =

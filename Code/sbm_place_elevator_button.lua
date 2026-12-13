@@ -46,6 +46,15 @@ local function Color(red, green, blue, alpha)
 	return type(rgba) == "function" and rgba(red, green, blue, alpha) or 0
 end
 
+-- Map switches go through the first-access gate (sbm_map_generation), like the HUD map buttons;
+-- the game's own ChangeCurrentMapSlot does not prepare a deferred underground.
+local function MapSwitchFunction()
+	local state = SuperBigMap.State or State
+	local gate = state.change_current_map_slot_wrapper
+	if type(gate) == "function" then return gate end
+	return Global("ChangeCurrentMapSlot")
+end
+
 local function IsGameplayMap(map)
 	if type(map) ~= "table" then return false end
 	local is_mod_editor_map = Global("IsModEditorMap")
@@ -160,7 +169,7 @@ local function RevealAllSurfaceSectors()
 		return ReportFailure("surface sector grid is unavailable", {}, map)
 	end
 	local create_thread = Global("CreateRealTimeThread")
-	local change_map = Global("ChangeCurrentMapSlot")
+	local change_map = MapSwitchFunction()
 	if type(create_thread) ~= "function" or type(change_map) ~= "function" then
 		return ReportFailure("map-switch or real-time task API is unavailable", {}, map)
 	end
@@ -229,7 +238,7 @@ local function RevealAllUnderground()
 	if not IsGameplayMap(underground) or not IsExpandedSessionMap(underground) then
 		return ReportFailure("expanded underground map is unavailable", {}, current_map)
 	end
-	local change_map = Global("ChangeCurrentMapSlot")
+	local change_map = MapSwitchFunction()
 	local create_thread = Global("CreateRealTimeThread")
 	if type(change_map) ~= "function" or type(create_thread) ~= "function" then
 		return ReportFailure("normal underground map-switch API is unavailable", {}, current_map)
@@ -294,7 +303,7 @@ local function SwitchToUnderground()
 	if not IsGameplayMap(underground) or not IsExpandedSessionMap(underground) then
 		return ReportFailure("expanded underground map is unavailable", {}, current_map)
 	end
-	local change_map = Global("ChangeCurrentMapSlot")
+	local change_map = MapSwitchFunction()
 	local create_thread = Global("CreateRealTimeThread")
 	if type(change_map) ~= "function" or type(create_thread) ~= "function" then
 		return ReportFailure("normal underground map-switch API is unavailable", {}, current_map)

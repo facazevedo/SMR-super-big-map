@@ -196,10 +196,10 @@ config.FixRocketLandingZ = true
 -- the engine's construction flatten (FlattenTerrainInBuildShape -> FlattenTerrainInShape)
 -- levels the landing pad's footprint to the buildable z-grid -- on the copied/expanded
 -- terrain that raises a tall flat PILLAR (it levels up to a nearby high point). When true,
--- the mod wraps the global FlattenTerrainInBuildShape and SKIPS it for rocket/pod landing
--- sites on mod maps, so the site sits on the natural terrain and the rocket lands there
--- (snapped to terrain Z) without carving/raising a pad. Mod maps only; other buildings
--- flatten normally.
+-- the mod's ConstructionController.Place patch places rocket/pod landing sites on mod maps with
+-- vanilla's own no-flatten property, so the site sits on the natural terrain and the rocket
+-- lands there (snapped to terrain Z) without carving/raising a pad. Mod maps only; other
+-- buildings flatten normally.
 config.PreventLandingPadFlatten = true
 
 -- Elevators are snap-only buildings: their natural Surface/Underground Passage already supplies
@@ -749,13 +749,6 @@ config.LimitBuildableGridToSource = true
 -- border through stock arbitrary passability boxes. A scalar 4/3 border is not exact on the
 -- staggered property lattice, so the derived union is validated at every mapped source site.
 config.StretchVanillaExactPassBorder = true
--- FLATTEN GUARD (sbm_rocket_rules flatten wrapper). On MOD maps, skip the engine
--- construction flatten when the site's anchor hex reads UNBUILDABLE from the buildable
--- z-grid -- the C flatten asserts (HGE::FlattenTerrainInShape: z != nUnbuildableZ) on
--- exactly that condition; vanilla's Lua reference implementation skips unbuildable hexes
--- the same way. Root cause was stale height ranges after the 3D stretch (see
--- ScaleHeightRanges); this guard keeps any residual case from crashing.
-config.FlattenSkipWhenUnbuildable = true
 -- DETERMINISTIC PAIRING, the no-terrain-touching way (sbm_map_generation, DoGenerate). The
 -- entrance pairing searches the SURFACE buildable grid during the UNDERGROUND generation.
 -- When true, the surface Z grid is synchronously rebuilt once immediately before that search;
@@ -1265,7 +1258,6 @@ C.LIMIT_BUILDABLE_GRID_TO_SOURCE = expansion_step_01
 	and as_bool(config.LimitBuildableGridToSource)
 C.STRETCH_VANILLA_EXACT_PASSBORDER = expansion_step_01
 	and as_bool(config.StretchVanillaExactPassBorder)
-C.FLATTEN_SKIP_WHEN_UNBUILDABLE = as_bool(config.FlattenSkipWhenUnbuildable)
 C.PAIRING_SURFACE_BUILDABLE_REBUILD = expansion_step_11
 	and as_bool(config.PairingSurfaceBuildableRebuild)
 C.PAIRING_SOURCE_FALLBACK_RADIUS = expansion_step_11

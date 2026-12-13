@@ -303,59 +303,6 @@ local function PatchUniversalRocketLanding()
 	return true
 end
 
--- The construction flatten passes the CURSOR object (a generic preview), not the landing
--- site, so checking the obj class misses it. The active construction MODE carries the real
--- identity: igi:SetMode("construction", {template="RocketLandingSite", params={rocket=..}}).
--- Detect a landing placement from the mode dialog (template name / rocket param / a template
--- that is a landing-site class).
-local function ActiveLandingConstruction()
-	local igi_fn = Global("GetInGameInterface")
-	local igi = (type(igi_fn) == "function") and SafeCall(igi_fn) or nil
-	local md = igi and igi.mode_dialog
-	if not md then
-		local get_mode_dlg = Global("GetInGameInterfaceModeDlg")
-		md = type(get_mode_dlg) == "function" and SafeCall(get_mode_dlg) or nil
-	end
-	local controller
-	local get_controller = Global("GetConstructionController")
-	if type(get_controller) == "function" then
-		controller = SafeCall(get_controller, (md and md.mode_name) or "construction")
-	end
-	if not md and not controller then return false end
-	local params = md and md.params
-	if type(params) == "table" and params.rocket then
-		return true
-	end
-	local tmpl = md and md.template
-	if type(tmpl) == "string" and (tmpl == "RocketLandingSite" or tmpl == "PodLandingSite") then
-		return true
-	end
-	-- md.template may be a template OBJECT (a landing-site class), not a name.
-	if type(tmpl) == "table" then
-		local is_kind = Global("IsKindOfClasses") or Global("IsKindOf")
-		if type(is_kind) == "function" then
-			local ok, res = pcall(is_kind, tmpl, "RocketLandingSiteBase", "PodLandingSite", "RocketLandingSite")
-			if ok and res then
-				return true
-			end
-		end
-	end
-	if controller then
-		if controller.rocket then
-			return true
-		end
-		if type(controller.params) == "table" and controller.params.rocket then
-			return true
-		end
-		if IsLandingSite(controller.cursor_obj) then return true end
-		if IsLandingSite(controller.template_obj) then return true end
-		if controller.template == "RocketLandingSite" or controller.template == "PodLandingSite" then
-			return true
-		end
-	end
-	return false
-end
-
 local function PositionXYZ(pos)
 	if not pos then return nil, nil, nil end
 	if type(pos.xyz) == "function" then
@@ -389,76 +336,12 @@ local function SnapElevatorSiteToLiveTerrain(site, map)
 	return ok, final_pos
 end
 
--- ElevatorBase:PlaceConstructionSite accepts `no_flatten` from the construction controller but
--- fails to forward it to either linked PlaceConstructionSite call. Detect all forms involved in
--- elevator placement so both the high-level site wrapper and the low-level flatten guard can
--- enforce the snap-only building's intended no-flatten behavior.
-local function IsElevatorObject(obj)
-	if type(obj) ~= "table" then return false end
-	local is_kind = Global("IsKindOf")
-	if type(is_kind) == "function" then
-		local ok, result = pcall(is_kind, obj, "ElevatorBase")
-		if ok and result then return true end
-	end
-	local class_name = obj.building_class or obj.template_name
-	if type(obj.GetBuildingClass) == "function" then
-		local ok, value = pcall(obj.GetBuildingClass, obj)
-		if ok and type(value) == "string" then class_name = value end
-	end
-	if class_name == "Elevator" then return true end
-	local proto = obj.building_class_proto
-	if proto and type(is_kind) == "function" then
-		local ok, result = pcall(is_kind, proto, "ElevatorBase")
-		if ok and result then return true end
-	end
-	return false
-end
-
-local function ActiveElevatorConstruction()
-	local igi_fn = Global("GetInGameInterface")
-	local igi = type(igi_fn) == "function" and SafeCall(igi_fn) or nil
-	local md = igi and igi.mode_dialog
-	if type(md) ~= "table" then return false end
-	local tmpl = md.template
-	if tmpl == "Elevator" then return true end
-	if type(tmpl) == "table" then
-		local is_kind = Global("IsKindOf")
-		if type(is_kind) == "function" then
-			local ok, result = pcall(is_kind, tmpl, "ElevatorBase")
-			if ok and result then return true end
-		end
-	end
-	return false
-end
-
-local function PatchElevatorConstructionNoFlatten()
-	local State = SuperBigMap.State or {}
-	local current = Global("PlaceConstructionSite")
-	if type(current) ~= "function" then
-		return
-	end
-	if current == State.elevator_place_construction_site_wrapper then return end
-	State.original_place_construction_site = current
-	local original = current
-	local wrapper = function(city, class_name, pos, angle, params, no_block_pass, no_flatten)
-		local map = city and type(city.GetMap) == "function" and SafeCall(city.GetMap, city) or nil
-		if class_name == "Elevator" and IsModMap(map)
-			and RuntimeConfig().PREVENT_ELEVATOR_FLATTEN == true then
-			no_flatten = true
-		end
-		return original(city, class_name, pos, angle, params, no_block_pass, no_flatten)
-	end
-	rawset(_G, "PlaceConstructionSite", wrapper)
-	State.elevator_place_construction_site_wrapper = wrapper
-end
-
 -- Vanilla ElevatorBase:PlaceConstructionSite receives no_flatten=true from the construction
 -- controller (Elevator is snap-only), but its override silently drops both optional arguments
--- when it creates the linked Surface and Underground construction sites. Wrapping the raw global
--- PlaceConstructionSite was insufficient because Elevator.lua resolves that name through its own
--- file environment. Patch the class method itself and reproduce its short vanilla implementation,
--- changing only the two calls to explicitly pass no_flatten=true. This is the authoritative
--- boundary and cannot be bypassed by Elevator.lua's environment.
+-- when it creates the linked Surface and Underground construction sites. Patch the class method
+-- itself (class tables are shared with the game; a global set from a mod only shadows the name
+-- inside the mod) and reproduce its short vanilla implementation, changing only the two calls to
+-- explicitly pass no_flatten=true.
 --
 -- BuildingTemplates.Elevator is not patched: it has no PlaceConstructionSite of its own and its
 -- metatable resolves methods through g_Classes.Elevator (measured 2026-09-27), so the construction
@@ -579,86 +462,6 @@ local function PatchElevatorBasePlaceConstructionSite()
 	return true
 end
 
--- Landing sites and Elevator anchors must preserve the stretched terrain. Wrap the global
--- flatten boundary because class methods may be flattened or bypassed at runtime.
--- (flatten wrap bookkeeping lives in SuperBigMap.State -- module locals reset on the
--- new-game Lua reload while the wiped global needs re-wrapping; see PatchLandingFlatten.)
-
--- The native flatten call requires a buildable anchor. Reject an unbuildable anchor on
--- expanded maps before entering the strict engine path; vanilla maps are untouched.
-local function IsFlattenAnchorUnbuildable(map, obj)
-	local buildable = map and map.buildable
-	if not buildable or type(buildable.GetZ) ~= "function" then return false end
-	if type(obj) ~= "table" or type(obj.GetPos) ~= "function" then return false end
-	local world_to_hex = Global("WorldToHex")
-	local build_unbuildable = Global("buildUnbuildableZ")
-	if type(world_to_hex) ~= "function" or type(build_unbuildable) ~= "function" then return false end
-	local ok_u, unbuildable = pcall(build_unbuildable)
-	if not ok_u then return false end
-	local ok_p, pos = pcall(obj.GetPos, obj)
-	if not ok_p or not pos then return false end
-	local ok_h, q, r = pcall(world_to_hex, pos)
-	if not ok_h or type(q) ~= "number" then return false end
-	local ok_az, anchor_z = pcall(buildable.GetZ, buildable, q, r)
-	return not ok_az or anchor_z == nil or anchor_z == unbuildable
-end
-
--- Construction.lua can redefine this global during a new-game Lua reload, so installation is
--- state-verified on every module load rather than guarded by a module-local flag.
-local LANDING_FLATTEN_PATCH_VERSION = 1
-local function PatchLandingFlatten()
-	local State = SuperBigMap.State or {}
-	local current = Global("FlattenTerrainInBuildShape")
-	if type(current) ~= "function" then
-		return
-	end
-	if current == State.flatten_in_build_shape_wrapper
-		and State.flatten_in_build_shape_version == LANDING_FLATTEN_PATCH_VERSION
-		and State.flatten_in_build_shape_token == MODULE_TOKEN then
-		return -- still installed
-	end
-	if current == State.flatten_in_build_shape_wrapper
-		and type(State.original_flatten_in_build_shape) == "function" then
-		current = State.original_flatten_in_build_shape
-	end
-	State.original_flatten_in_build_shape = current
-	-- Capture this installation's original immutably. Reading the mutable State slot inside the
-	-- closure can call the wrong generation after a teardown/reinstall and create wrapper chains.
-	local original = current
-	local wrapper = function(shape_data, obj, flatten_unbuildable)
-		local get_map = Field(obj, "GetMap")
-		local map = type(get_map) == "function" and SafeCall(get_map, obj) or Global("CurrentMap")
-		local mod_map = IsModMap(map)
-		local site_obj = IsLandingSite(obj)
-		local landing_mode = ActiveLandingConstruction()
-		local context_depth = tonumber(State.rocket_landing_placement_depth) or 0
-		local landing = site_obj or landing_mode or context_depth > 0
-		local elevator_mode = ActiveElevatorConstruction()
-		local elevator = IsElevatorObject(obj) or elevator_mode
-		local runtime_config = RuntimeConfig()
-		if elevator and mod_map and runtime_config.PREVENT_ELEVATOR_FLATTEN == true then
-			return
-		end
-		if landing and mod_map and runtime_config.PREVENT_LANDING_PAD_FLATTEN == true then
-			-- Skip the flatten entirely: leave the natural terrain, no pillar.
-			return
-		end
-		-- flatten_unbuildable calls are EXEMPT from the guard: callers passing
-		-- "flatten unbuildable" (e.g. the passage-pad sculpting at entrance spawn) explicitly
-		-- intend to flatten unbuildable terrain, and the C path supports that mode.
-		if mod_map and not flatten_unbuildable
-			and runtime_config.FLATTEN_SKIP_WHEN_UNBUILDABLE ~= false
-			and IsFlattenAnchorUnbuildable(map, obj) then
-			return
-		end
-		return original(shape_data, obj, flatten_unbuildable)
-	end
-	rawset(_G, "FlattenTerrainInBuildShape", wrapper)
-	State.flatten_in_build_shape_wrapper = wrapper
-	State.flatten_in_build_shape_version = LANDING_FLATTEN_PATCH_VERSION
-	State.flatten_in_build_shape_token = MODULE_TOKEN
-end
-
 -- Authoritative terrain-mutation boundary for rocket landing sites.  The UI creates those
 -- sites as instant buildings, and ConstructionController:Place performs the flatten before
 -- either RocketLandAttempt or CmdLand runs.  Bracket the vanilla call with a landing
@@ -728,13 +531,7 @@ local function PatchLandingConstructionPlace()
 				force_instant_build, from_ui, flatten_unbuildable)
 		end
 
-		-- A reload can replace the global even while this class wrapper survives. Re-verify it
-		-- immediately before entering the one call where terrain must not be modified.
-		PatchLandingFlatten()
-		local previous_depth = State.rocket_landing_placement_depth
-		local depth = tonumber(previous_depth) or 0
 		local old_snap_only = Field(template_obj, "only_build_on_snapped_locations")
-		State.rocket_landing_placement_depth = depth + 1
 		local property_set = false
 		if template_obj ~= nil then
 			property_set = pcall(function()
@@ -749,7 +546,6 @@ local function PatchLandingConstructionPlace()
 				template_obj.only_build_on_snapped_locations = old_snap_only
 			end)
 		end
-		State.rocket_landing_placement_depth = previous_depth
 		if not restored then
 			error("failed to restore landing template no-flatten property: " .. tostring(restore_err))
 		end
@@ -777,10 +573,6 @@ function RocketRules.ReinstallGlobalHooks()
 		PatchRocketLanding()
 		PatchUniversalRocketLanding()
 	end
-	if runtime_config.PREVENT_LANDING_PAD_FLATTEN == true
-		or runtime_config.PREVENT_ELEVATOR_FLATTEN == true then
-		PatchLandingFlatten()
-	end
 	if runtime_config.PREVENT_LANDING_PAD_FLATTEN == true then
 		PatchLandingConstructionPlace()
 	end
@@ -792,7 +584,6 @@ function RocketRules.ApplyModBehavior()
 	local runtime_config = SuperBigMap.Config or Config
 	if runtime_config.PREVENT_ELEVATOR_FLATTEN == true then
 		PatchElevatorBasePlaceConstructionSite()
-		PatchElevatorConstructionNoFlatten()
 	end
 end
 
@@ -808,7 +599,6 @@ function RocketRules.RestoreVanillaBehavior()
 	State.landing_construction_place_wrapper = nil
 	State.landing_construction_place_version = nil
 	State.landing_construction_place_token = nil
-	State.rocket_landing_placement_depth = nil
 	local UniversalRocketBase = Engine.ClassTable("UniversalRocketBase")
 	if type(UniversalRocketBase) == "table"
 		and UniversalRocketBase.CmdLand == State.universal_rocket_cmd_land_wrapper
@@ -842,22 +632,6 @@ function RocketRules.RestoreVanillaBehavior()
 	State.elevator_class_place_construction_site_target = nil
 	State.elevator_template_place_construction_site_target = nil
 	State.elevator_base_place_construction_site_version = nil
-	if State.flatten_in_build_shape_wrapper
-		and Global("FlattenTerrainInBuildShape") == State.flatten_in_build_shape_wrapper
-		and type(State.original_flatten_in_build_shape) == "function" then
-		rawset(_G, "FlattenTerrainInBuildShape", State.original_flatten_in_build_shape)
-	end
-	State.flatten_in_build_shape_wrapper = nil
-	State.original_flatten_in_build_shape = nil
-	State.flatten_in_build_shape_version = nil
-	State.flatten_in_build_shape_token = nil
-	if State.elevator_place_construction_site_wrapper
-		and Global("PlaceConstructionSite") == State.elevator_place_construction_site_wrapper
-		and type(State.original_place_construction_site) == "function" then
-		rawset(_G, "PlaceConstructionSite", State.original_place_construction_site)
-	end
-	State.elevator_place_construction_site_wrapper = nil
-	State.original_place_construction_site = nil
 	local RocketBase = Engine.ClassTable("RocketBase")
 	if type(RocketBase) == "table"
 		and RocketBase.LandOnMars == State.rocket_land_on_mars_wrapper

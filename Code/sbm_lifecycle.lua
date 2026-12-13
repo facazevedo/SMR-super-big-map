@@ -1577,9 +1577,8 @@ RegisterOnce("ClassesBuilt", function()
 			sectors.PatchInitialExplore()
 		end
 	end
-	-- Global-function wraps (FlattenTerrainInBuildShape etc.) get wiped when a Lua reload
-	-- re-executes the game files; the rocket patches self-verify, so re-applying is a no-op
-	-- when they are still installed.
+	-- Class-method patches get replaced when a Lua reload re-executes the game files; the rocket
+	-- patches self-verify, so re-applying is a no-op when they are still installed.
 	local rockets = SuperBigMap.RocketRules
 	if rockets and type(rockets.ApplyModBehavior) == "function" then
 		SafeCall(rockets.ApplyModBehavior)

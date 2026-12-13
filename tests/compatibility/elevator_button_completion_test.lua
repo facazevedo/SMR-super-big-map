@@ -126,7 +126,14 @@ check(controls.Show() and revealsVisible() and not windows.SBMSwitchToUndergroun
   "expanded surface must offer both reveal actions without the map switch")
 globals.MainMap, globals.UndergroundMap = surface, underground
 surface.slot, underground.slot = 1, 2
+-- The buttons switch through the first-access gate (it prepares a deferred underground); the
+-- game's own ChangeCurrentMapSlot never runs that gate.
+local game_switches = 0
 globals.ChangeCurrentMapSlot = function(slot)
+  game_switches = game_switches + 1
+  globals.CurrentMap = slot == underground.slot and underground or surface
+end
+sbm.State.change_current_map_slot_wrapper = function(slot)
   globals.CurrentMap = slot == underground.slot and underground or surface
 end
 local sector = {status="unexplored", Scan=function(self, status) self.status=status end}
@@ -142,6 +149,7 @@ check(sector.status=="unexplored" and globals.hr.EnableDarknessReveal==1 and #re
 windows.SBMRevealUndergroundAll.OnPress()
 step(real_tasks)
 check(globals.CurrentMap==underground and globals.hr.EnableDarknessReveal==0, "underground button switches and reveals")
+check(game_switches==0, "the underground button must switch through the first-access gate")
 windows.SBMRevealSurfaceSectors.OnPress()
 step(real_tasks)
 check(globals.CurrentMap==surface and sector.status=="deep scanned", "surface button switches back and deep scans")
@@ -167,4 +175,5 @@ globals.IsModEditorMap=function() return true end
 controls.Show()
 check(not windows.SBMPlaceElevator.visible and not windows.SBMRevealSurfaceSectors.visible and not windows.SBMRevealUndergroundAll.visible,
   "editor map must hide all three controls")
+check(game_switches==0, "no test button may bypass the first-access gate")
 print("elevator button completion: " .. checks .. " checks passed")
