@@ -11,7 +11,7 @@ Repository:        D:\PROJS\SMR\super-big-map   (git; remote origin = GitHub)
 Active branch:     reoptimize  — 54 commits ahead of origin/reoptimize, nothing pushed this session
 main:              a0bf4ed (2026-09-03), 461 commits behind reoptimize; main is the PR base
 Mod version:       metadata.lua 'version' 1257 (commit 0b6d3df), deployed to the Mods folder
-Published version: 1213 (origin/reoptimize 89d1633: Steam 3759751183, Paradox 146312 rev 23)
+Published version: 1219 (main a9fa088: Steam Workshop 3759751183, checked against the downloaded ModContent.fpk on 2026-12-13). Compare a build with it: `run.py --mod "C:/Program Files (x86)/Steam/steamapps/workshop/content/3215050/3759751183"`.
 Latest commit:     HANDOFF.md / AGENTS.md docs commits on top of 0b6d3df
 Working tree:      three files show "M" but differ only in line endings (no content change):
                    Code/sbm_diagnostics.lua, Code/sbm_underground_darkness.lua,
