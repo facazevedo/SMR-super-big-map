@@ -26,6 +26,12 @@ qualification before the faster sites):
                     version"); after OK the game is back at a working main menu, no Lua error
     darkness        expanded underground: complete darkness and marks on, darker than vanilla in
                     the same view, restored on switching back, marks off on the surface
+    gameplay        played as a player does on the fastest site: the waiting rocket lands through its
+                    pin on a spot picked with the cursor (no pad dug or raised), a Fuel Factory is
+                    built (vanilla flattens its pad), an Elevator on the surface passage (both ends
+                    untouched, underground unlocked), the HUD's underground button opens a prepared,
+                    completely dark underground and its surface button returns; saved, left for the
+                    main menu and loaded in the same process with everything still there
     notice          restart notice buttons for the build; closing it changes nothing
     options         main menu Options / Mods / Super Big Map: shared Mods category, alphabetical
                     entry, Info, the scaling checkbox off by default, no Max Zoom Level, the guide,
@@ -136,7 +142,7 @@ def default_jobs(release=True):
     releases = [key for key in PUBLISHED if "@" not in key]
     upgrades = [f"upgrade:{key}" for key in sorted(releases, key=lambda k: (int(k.split("-")[0]), k), reverse=True)]
     upgrades.append("older-game-save")
-    middle = ["darkness", "notice", "options", "options-expanded", "zoom-new-colony", "retail", "retail-reload", "console-fallback"]
+    middle = ["darkness", "gameplay", "notice", "options", "options-expanded", "zoom-new-colony", "retail", "retail-reload", "console-fallback"]
     if release:
         middle = [job for job in middle if job not in DEBUG_ONLY]
     return ["independent", f"t1:{sites[0]}", "decorations", "fresh-plain"] + upgrades + middle + \
@@ -483,6 +489,38 @@ class Runner:
                 entry["problems"] += checks.darkness_state_problems("surface", result["surface"], False)
         self.check_errors(entry)
 
+    def job_gameplay(self, job, entry):
+        site = SITES["sites"][-1]["site"]
+        with self.session(entry, job) as game:
+            created = self.fresh(game, entry, site_params(site, phobos=False, save=False, label=""))
+            # Boot problems are reported but do not stop the play (a release that predates the
+            # build still gets compared); a colony that did not reach T1 does.
+            started = checks.t1_problems(created)
+            entry["problems"] += started
+            if started:
+                return
+            game.run("gameplay.lua")
+            played = entry["played"] = game.wait("SBM_DUAL_GAMEPLAY", ("done", "error"), 900)
+            problems = checks.gameplay_problems(played)
+            entry["problems"] += problems
+            if problems:
+                return
+            game.run("save_game.lua", {"label": f"SBM dual {self.build} gameplay"})
+            saved = entry["saved"] = game.wait("SBM_DUAL_SAVE", ("done", "error"), 300)
+            problems = checks.save_problems("gameplay", saved, checks.STOCK_BUFFER)
+            entry["problems"] += problems
+            if problems:
+                return
+            game.run("main_menu.lua")
+            menu = entry["menu"] = game.wait("SBM_DUAL_MENU", ("done", "error"), 180)
+            entry["problems"] += checks.main_menu_problems(menu)
+            loaded = entry["loaded"] = self.load(game, saved["file"])
+            entry["problems"] += checks.reload_problems("gameplay", saved, loaded)
+            if not loaded.get("error"):
+                game.run("gameplay_loaded.lua")
+                entry["problems"] += checks.played_problems(game.state("SBM_DUAL_PLAYED"))
+        self.check_errors(entry)
+
     def job_console_fallback(self, job, entry):
         """What a console without the shader route or the mesh loader gets, forced on this PC:
         bounding-box rock seating on the slowest site, then the underground with the reflections
@@ -826,7 +864,7 @@ class Runner:
         methods = {"fresh-plain": self.job_fresh, "fresh-phobos": self.job_fresh,
                    "independent": self.job_independent, "decorations": self.job_decorations,
                    "options-expanded": self.job_options_expanded, "zoom-new-colony": self.job_zoom_new_colony,
-                   "darkness": self.job_darkness, "notice": self.job_notice, "options": self.job_options, "retail": self.job_retail,
+                   "darkness": self.job_darkness, "gameplay": self.job_gameplay, "notice": self.job_notice, "options": self.job_options, "retail": self.job_retail,
                    "retail-reload": self.job_retail_reload, "console-fallback": self.job_console_fallback,
                    "older-game-save": self.job_older_game_save}
         for job in jobs:

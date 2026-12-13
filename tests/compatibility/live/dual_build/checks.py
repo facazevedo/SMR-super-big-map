@@ -262,6 +262,89 @@ def upgrade_problems(expected, first, resave, second, underground, original_ok):
     return problems
 
 
+def gameplay_problems(result):
+    """lua/gameplay.lua: what a player does on an expanded colony (see job_gameplay)."""
+    if not isinstance(result, dict):
+        return [f"gameplay: no result: {result!r}"]
+    if result.get("error"):
+        return [f"gameplay: {result['error']}"]
+    problems = []
+    steps = result.get("steps") or {}
+    for name in ("landing", "building", "elevator", "underground"):
+        step = steps.get(name)
+        if not isinstance(step, dict):
+            problems.append(f"{name}: did not run")
+        elif step.get("error"):
+            problems.append(f"{name}: {step['error']}")
+    if problems:
+        return problems
+    landing, building = steps["landing"], steps["building"]
+    elevator, underground = steps["elevator"], steps["underground"]
+    if landing.get("placed") is not True:
+        problems.append("landing: the landing site was not placed")
+    if landing.get("landed") is not True:
+        problems.append(f"landing: the rocket did not land (command {landing.get('command')!r})")
+    for when in ("after_place", "after_landing"):
+        if (landing.get(when) or {}).get("changed") != 0:
+            problems.append(f"landing: the ground under the pad changed {when}: {landing.get(when)!r}")
+    if landing.get("landed") and abs(landing.get("rocket_above_ground") or 0) > 300:
+        problems.append(f"landing: the rocket stands {landing.get('rocket_above_ground')!r} above the ground")
+    if building.get("placed") is not True or building.get("completed") is not True:
+        problems.append("building: the Fuel Factory was not built")
+    elif (building.get("pad_spread") or 0) > 50:
+        problems.append(f"building: the Fuel Factory's pad is not flat (spread {building.get('pad_spread')!r})")
+    if elevator.get("placed") is not True or elevator.get("cursor_ok") is not True:
+        problems.append("elevator: the Elevator could not be placed on the surface passage")
+    if elevator.get("elevator_maps") != [1, 2]:
+        problems.append(f"elevator: Elevator ends on maps {elevator.get('elevator_maps')!r}, expected [1, 2]")
+    if elevator.get("unlocked") is not True:
+        problems.append("elevator: the underground was not unlocked")
+    for end in ("surface", "underground"):
+        if (elevator.get(end) or {}).get("changed") != 0:
+            problems.append(f"elevator: the ground at the {end} end changed: {elevator.get(end)!r}")
+    if underground.get("current") is not True or underground.get("prepared") is not True:
+        problems.append(f"underground: the HUD button did not open a prepared underground "
+                        f"(failed {underground.get('failed')!r})")
+    else:
+        problems += darkness_state_problems("underground", underground.get("darkness"), True)
+    if underground.get("back") is not True:
+        problems.append("underground: the HUD's surface button did not return to the surface")
+    if result.get("boxes"):
+        problems.append("a popup was still open at the end")
+    return problems
+
+
+def main_menu_problems(menu):
+    if not isinstance(menu, dict):
+        return [f"main menu: no result: {menu!r}"]
+    if menu.get("error"):
+        return [f"main menu: {menu['error']}"]
+    problems = []
+    if menu.get("menu") is not True:
+        problems.append("main menu: leaving the colony did not reach the main menu")
+    if menu.get("gameplay"):
+        problems.append("main menu: the game still reports gameplay")
+    return problems
+
+
+def played_problems(played):
+    """lua/gameplay_loaded.lua: the gameplay job's colony after save, main menu and load."""
+    if not isinstance(played, dict):
+        return [f"after load: no result: {played!r}"]
+    if played.get("error"):
+        return [f"after load: {played['error']}"]
+    problems = []
+    if played.get("elevator_maps") != [1, 2]:
+        problems.append(f"after load: Elevator ends on maps {played.get('elevator_maps')!r}")
+    if played.get("factories") != 1:
+        problems.append(f"after load: {played.get('factories')!r} Fuel Factories")
+    if played.get("unlocked") is not True or played.get("underground_prepared") is not True:
+        problems.append("after load: the underground is no longer unlocked and prepared")
+    if not played.get("landed_rockets"):
+        problems.append("after load: no landed rocket")
+    return problems
+
+
 def darkness_state_problems(where, state, complete):
     if not isinstance(state, dict):
         return [f"{where}: no darkness state"]

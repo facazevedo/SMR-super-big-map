@@ -1032,6 +1032,81 @@ class ZoomNewColonyTest(unittest.TestCase):
         self.assertEqual(calls, [run.Runner.NEW_COLONY_ZOOM, None])
 
 
+def played_result():
+    """A gameplay.lua result where everything a player did worked."""
+    untouched = {"changed": 0, "max": 0, "samples": 441}
+    return {"stage": "done", "boxes": False, "steps": {
+        "landing": {"placed": True, "landed": True, "command": "CmdUnload", "after_place": dict(untouched),
+                    "after_landing": dict(untouched), "rocket_above_ground": 0},
+        "building": {"placed": True, "completed": True, "pad_spread": 0, "ground": {"changed": 30, "max": 90}},
+        "elevator": {"placed": True, "cursor_ok": True, "elevator_maps": [1, 2], "unlocked": True,
+                     "surface": dict(untouched), "underground": dict(untouched)},
+        "underground": {"current": True, "prepared": True, "failed": False, "back": True,
+                        "darkness": {"current": True, "environment": "Underground", "expanded": True,
+                                     "strength": 100, "mark": checks.MARK_FLAG, "status": {"marking": True}}},
+    }}
+
+
+class GameplayTest(unittest.TestCase):
+    def test_a_colony_played_as_a_player_does_passes(self):
+        self.assertEqual(checks.gameplay_problems(played_result()), [])
+
+    def test_each_player_action_that_goes_wrong_is_reported(self):
+        cases = [
+            (("landing", "after_landing"), {"changed": 12, "max": 900}, "ground under the pad changed"),
+            (("landing", "landed"), False, "did not land"),
+            (("building", "pad_spread"), 400, "pad is not flat"),
+            (("elevator", "surface"), {"changed": 3, "max": 50}, "surface end changed"),
+            (("elevator", "elevator_maps"), [1], "Elevator ends on maps"),
+            (("elevator", "unlocked"), False, "not unlocked"),
+            (("underground", "prepared"), False, "did not open a prepared underground"),
+            (("underground", "back"), False, "did not return"),
+        ]
+        for (step, key), value, expected in cases:
+            result = played_result()
+            result["steps"][step][key] = value
+            problems = checks.gameplay_problems(result)
+            self.assertTrue(any(expected in p for p in problems), (step, key, problems))
+
+    def test_a_step_that_errors_or_never_ran_is_reported(self):
+        result = played_result()
+        result["steps"]["elevator"] = {"error": "no linked surface passage"}
+        del result["steps"]["underground"]
+        self.assertEqual(checks.gameplay_problems(result),
+                         ["elevator: no linked surface passage", "underground: did not run"])
+        self.assertEqual(checks.gameplay_problems({"error": "boom"}), ["gameplay: boom"])
+
+    def test_the_underground_must_be_completely_dark(self):
+        result = played_result()
+        result["steps"]["underground"]["darkness"]["strength"] = 0
+        self.assertTrue(any("darkness strength" in p for p in checks.gameplay_problems(result)))
+
+    def test_main_menu_and_the_loaded_colony(self):
+        self.assertEqual(checks.main_menu_problems({"menu": True, "gameplay": False}), [])
+        self.assertTrue(checks.main_menu_problems({"menu": False, "gameplay": True}))
+        played = {"elevator_maps": [1, 2], "factories": 1, "unlocked": True, "underground_prepared": True,
+                  "landed_rockets": 1}
+        self.assertEqual(checks.played_problems(played), [])
+        for key, value in (("elevator_maps", []), ("factories", 0), ("underground_prepared", False),
+                           ("landed_rockets", 0)):
+            broken = dict(played, **{key: value})
+            self.assertTrue(checks.played_problems(broken), key)
+
+    def test_the_job_plays_saves_leaves_and_loads_in_one_game(self):
+        source = (HERE / "run.py").read_text(encoding="utf-8")
+        body = source[source.index("def job_gameplay"):source.index("def job_console_fallback")]
+        order = [body.index(name) for name in ('"gameplay.lua"', '"save_game.lua"', '"main_menu.lua"',
+                                               "self.load(", '"gameplay_loaded.lua"')]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(body.count("self.session("), 1)
+        script = (HERE / "lua" / "gameplay.lua").read_text(encoding="utf-8")
+        # The UI paths: placement as the construction mode's click does (from_ui), the HUD buttons.
+        self.assertIn("c:Place(nil, nil, nil, nil, true, true)", script)
+        self.assertIn("rocket:OnPinClicked(false)", script)
+        self.assertIn('IsKindOf(w, "HUDButtonMapSwitch")', script)
+        self.assertNotIn("ChangeCurrentMapSlot", script)
+
+
 class OrderAndFixtureTest(unittest.TestCase):
     def test_slowest_site_and_its_save_reload_come_first(self):
         jobs = run.default_jobs()
@@ -1040,12 +1115,12 @@ class OrderAndFixtureTest(unittest.TestCase):
         self.assertEqual(jobs[1:3], ["t1:57S168E", "decorations"])
         self.assertEqual(jobs[3:8], ["fresh-plain", "upgrade:1214-zoom500", "upgrade:1214", "upgrade:1213",
                                      "older-game-save"])
-        self.assertEqual(jobs[8:14], ["darkness", "notice", "options", "options-expanded", "zoom-new-colony",
-                                      "console-fallback"])
+        self.assertEqual(jobs[8:15], ["darkness", "gameplay", "notice", "options", "options-expanded",
+                                      "zoom-new-colony", "console-fallback"])
         # The release-executable order of 2026-12-06 (AGENTS.md).
-        self.assertEqual(jobs[14:19], ["t1:61N136W", "t1:17S11W", "t1:24S74W", "t1:45S120W", "t1:15S67E"])
+        self.assertEqual(jobs[15:20], ["t1:61N136W", "t1:17S11W", "t1:24S74W", "t1:45S120W", "t1:15S67E"])
         # Phobos (other mods) only after everything else.
-        self.assertEqual(jobs[19:], ["fresh-phobos"])
+        self.assertEqual(jobs[20:], ["fresh-phobos"])
 
     def test_each_build_upgrades_from_its_own_saves(self):
         # Steam 1.2 refuses saves from 405907 ("from an older version"): its upgrade jobs load saves
